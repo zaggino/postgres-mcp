@@ -75,7 +75,7 @@ function isEmptyPlan(plan: unknown): boolean {
 /** Represents a database index with size estimation and definition. */
 export class IndexRecommendation {
   private readonly definitionValue: IndexDefinition;
-  estimatedSizeBytes: number;
+  readonly estimatedSizeBytes: number;
   potentialProblematicReason: string | null;
 
   constructor(

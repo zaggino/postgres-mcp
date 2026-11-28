@@ -312,3 +312,7 @@ The `privileges` arrays in `src/tools/objects.ts` come from `has_table_privilege
 ## 2026-11-28 · Minor · Refactor · `src/sql/index-definition.ts` holds the CREATE INDEX parser and the value class
 
 `parseIndexStmt`, its field allowlists and `withoutLocations` (parse-tree shape validation used by `src/sql/safe-sql.ts` and `src/explain/hypothetical-index.ts`) sit above the unrelated `IndexDefinition` value class, so the restricted validator imports the value-class module to reach the parser. Move the parser to `src/sql/index-stmt.ts` and leave `IndexDefinition` and `namePart` where they are.
+
+## 2026-11-28 · Minor · Bug · Hypothetical indexes created through `execute_sql` stay on the pooled connection
+
+`hypopg_create_index` is allowlisted, so `execute_sql` can create hypothetical indexes, and nothing resets them: they stay on that pooled backend until it closes. A later plain `explain_query` or `execute_sql` `EXPLAIN` that lands on it plans against indexes that do not exist (the explain path with hypothetical indexes is safe, because it starts with `hypopg_reset()`). Across a pool of five, a client also cannot rely on reaching the same backend again. Either reset hypopg after every `execute_sql` call through the driver's `cleanup` option (`QueryOptions` in `src/sql/sql-driver.ts`) when hypopg is installed, or remove the hypopg functions from what `execute_sql` accepts and point callers to `explain_query`'s `hypothetical_indexes`.

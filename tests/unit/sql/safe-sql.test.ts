@@ -67,7 +67,7 @@ async function runsReadOnly(...queries: string[]): Promise<true | string> {
       return `rejected ${query}: ${String(error)}`;
     }
   }
-  const expected = queries.map((query) => [PREFIX + query, null, true]);
+  const expected = queries.map((query) => [PREFIX + query, null, true, {}]);
   return (
     isDeepStrictEqual(executeResultSet.mock.calls, expected) ||
     `unexpected calls: ${JSON.stringify(executeResultSet.mock.calls)}`

@@ -59,7 +59,7 @@ test('explain_query runs a plain EXPLAIN and returns the plan', async () => {
   const text = await explainQuery({ sql: 'SELECT * FROM users' });
 
   expect(text).toContain('Seq Scan');
-  expect(executeResultSet).toHaveBeenCalledWith('EXPLAIN (FORMAT JSON) SELECT * FROM users');
+  expect(executeResultSet.mock.calls.map(([query]) => query)).toContain('EXPLAIN (FORMAT JSON) SELECT * FROM users');
 });
 
 test('explain_query with analyze=true runs EXPLAIN ANALYZE and reports execution time', async () => {
@@ -70,7 +70,9 @@ test('explain_query with analyze=true runs EXPLAIN ANALYZE and reports execution
     analyze: true,
   });
 
-  expect(executeResultSet).toHaveBeenCalledWith('EXPLAIN (FORMAT JSON, ANALYZE) SELECT * FROM users');
+  expect(executeResultSet.mock.calls.map(([query]) => query)).toContain(
+    'EXPLAIN (FORMAT JSON, ANALYZE) SELECT * FROM users'
+  );
   expect(text).toContain('Execution Time: 1.300 ms');
 });
 
@@ -92,7 +94,7 @@ test('explain_query treats null hypothetical indexes as none and runs a plain EX
   const text = await explainQuery({ sql: 'SELECT * FROM users', hypothetical_indexes: null });
 
   expect(text).toContain('Seq Scan');
-  expect(executeResultSet).toHaveBeenCalledWith('EXPLAIN (FORMAT JSON) SELECT * FROM users');
+  expect(executeResultSet.mock.calls.map(([query]) => query)).toContain('EXPLAIN (FORMAT JSON) SELECT * FROM users');
 });
 
 test('explain_query creates each hypothetical index with its method, btree when none is given', async () => {

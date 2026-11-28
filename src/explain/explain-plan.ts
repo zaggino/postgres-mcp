@@ -196,9 +196,10 @@ export class ExplainPlanTool {
     dta?: DtaTracer
   ): Promise<unknown> {
     try {
-      // Create the indexes query
+      const hypothetical = indexes.length > 0;
+      // The leading reset clears indexes an execute_sql call left on this connection; the cleanup below clears ours.
       let createIndexesQuery = `${HYPOPG_RESET};`;
-      if (indexes.length > 0) {
+      if (hypothetical) {
         createIndexesQuery += SafeSqlDriver.paramSqlToQuery(
           'SELECT hypopg_create_index({});'.repeat(indexes.length),
           indexes.map((idx) => idx.definition)
@@ -210,17 +211,16 @@ export class ExplainPlanTool {
       if (useGenericPlan) {
         explainOptions.push('GENERIC_PLAN');
       }
-      if (indexes.length > 0) {
+      if (hypothetical) {
         explainOptions.push('COSTS TRUE');
       }
 
       const explainPlanQuery = `${createIndexesQuery}EXPLAIN (${explainOptions.join(', ')}) ${queryText}`;
       // hypopg's indexes live in the backend, not the transaction: reset them on the same connection afterwards.
-      const { rows: planResult } = await this.sqlDriver.executeResultSet(
+      const planResult = await queryRows(
+        this.sqlDriver,
         explainPlanQuery,
-        null,
-        false,
-        indexes.length > 0 ? { cleanup: HYPOPG_RESET } : {}
+        hypothetical ? { cleanup: HYPOPG_RESET } : {}
       );
 
       // The tracer is mandatory on every path that reaches the trace calls

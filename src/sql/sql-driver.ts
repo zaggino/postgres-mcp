@@ -3,7 +3,7 @@ import net from 'node:net';
 import pg from 'pg';
 
 import { errorMessage } from '../errors.ts';
-import { logLine } from '../log.ts';
+import { log, logLine } from '../log.ts';
 import type { QueuedPool } from './connection-queue.ts';
 import { PoolClosedError, queuedPool } from './connection-queue.ts';
 import { customTypes } from './type-parsers.ts';
@@ -396,15 +396,21 @@ async function runUserQuery<R>(
   }
 }
 
+/** The statements that open and close a call's transaction: a read-only one is rolled back. */
+function transactionStatements(forceReadonly: boolean): { begin: string; end: string } {
+  return forceReadonly ? { begin: 'BEGIN TRANSACTION READ ONLY', end: 'ROLLBACK' } : { begin: 'BEGIN', end: 'COMMIT' };
+}
+
 /** Runs the cleanup statement in a transaction of the call's kind; false if it failed. */
 async function runCleanup(client: ClientLike, cleanup: string, forceReadonly: boolean): Promise<boolean> {
+  const { begin, end } = transactionStatements(forceReadonly);
   try {
-    await client.query(forceReadonly ? 'BEGIN TRANSACTION READ ONLY' : 'BEGIN');
+    await client.query(begin);
     await client.query(cleanup);
-    await client.query(forceReadonly ? 'ROLLBACK' : 'COMMIT');
+    await client.query(end);
     return true;
   } catch (error) {
-    logLine(`Error running cleanup, closing the connection: ${errorMessage(error)}`);
+    log('ERROR', `Error running cleanup, closing the connection: ${errorMessage(error)}`);
     return false;
   }
 }
@@ -421,13 +427,14 @@ async function executeWithClient<R>(
   options: ExecutionOptions
 ): Promise<R | undefined> {
   const { forceReadonly, statementTimeoutSeconds, signal, cleanup } = options;
+  const { begin, end } = transactionStatements(forceReadonly);
   // node-postgres runs in autocommit, so a transaction is opened explicitly
   // for every query to keep the closing COMMIT/ROLLBACK meaningful.
   let transactionStarted = false;
   let queryStartedAt: number | null = null;
   let reusable = true;
   try {
-    await client.query(forceReadonly ? 'BEGIN TRANSACTION READ ONLY' : 'BEGIN');
+    await client.query(begin);
     transactionStarted = true;
 
     if (statementTimeoutSeconds > 0) {
@@ -442,7 +449,7 @@ async function executeWithClient<R>(
     });
     const result = results.at(-1);
 
-    await client.query(forceReadonly ? 'ROLLBACK' : 'COMMIT');
+    await client.query(end);
     transactionStarted = false;
 
     return result;

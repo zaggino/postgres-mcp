@@ -3,7 +3,7 @@ import { afterEach, expect, it as test, vi } from 'vitest';
 import type { RegistryOptions } from '../../../src/database-registry.ts';
 import { createServer } from '../../../src/server.ts';
 import { SafeSqlDriver } from '../../../src/sql/safe-sql.ts';
-import { fakeExecutor } from '../../support/fake-executor.ts';
+import { fakeExecutor, sentQueries } from '../../support/fake-executor.ts';
 import { callToolText, connectClient } from '../../support/mcp-client.ts';
 import { createTestRegistry } from '../../support/registry.ts';
 
@@ -59,7 +59,7 @@ test('explain_query runs a plain EXPLAIN and returns the plan', async () => {
   const text = await explainQuery({ sql: 'SELECT * FROM users' });
 
   expect(text).toContain('Seq Scan');
-  expect(executeResultSet).toHaveBeenCalledWith('EXPLAIN (FORMAT JSON) SELECT * FROM users');
+  expect(sentQueries(executeResultSet)).toContain('EXPLAIN (FORMAT JSON) SELECT * FROM users');
 });
 
 test('explain_query with analyze=true runs EXPLAIN ANALYZE and reports execution time', async () => {
@@ -70,7 +70,7 @@ test('explain_query with analyze=true runs EXPLAIN ANALYZE and reports execution
     analyze: true,
   });
 
-  expect(executeResultSet).toHaveBeenCalledWith('EXPLAIN (FORMAT JSON, ANALYZE) SELECT * FROM users');
+  expect(sentQueries(executeResultSet)).toContain('EXPLAIN (FORMAT JSON, ANALYZE) SELECT * FROM users');
   expect(text).toContain('Execution Time: 1.300 ms');
 });
 
@@ -83,7 +83,7 @@ test('explain_query with hypothetical indexes creates them before explaining', a
   });
 
   expect(text).toContain('Index Scan');
-  expect(executeResultSet.mock.calls.map(([query]) => query).join('\n')).toContain('hypopg_create_index');
+  expect(sentQueries(executeResultSet).join('\n')).toContain('hypopg_create_index');
 });
 
 test('explain_query treats null hypothetical indexes as none and runs a plain EXPLAIN', async () => {
@@ -92,7 +92,7 @@ test('explain_query treats null hypothetical indexes as none and runs a plain EX
   const text = await explainQuery({ sql: 'SELECT * FROM users', hypothetical_indexes: null });
 
   expect(text).toContain('Seq Scan');
-  expect(executeResultSet).toHaveBeenCalledWith('EXPLAIN (FORMAT JSON) SELECT * FROM users');
+  expect(sentQueries(executeResultSet)).toContain('EXPLAIN (FORMAT JSON) SELECT * FROM users');
 });
 
 test('explain_query creates each hypothetical index with its method, btree when none is given', async () => {
@@ -106,7 +106,7 @@ test('explain_query creates each hypothetical index with its method, btree when 
     ],
   });
 
-  const sent = executeResultSet.mock.calls.map(([query]) => query).join('\n');
+  const sent = sentQueries(executeResultSet).join('\n');
   expect(sent).toContain('ON users USING hash (email)');
   expect(sent).toContain('ON users USING btree (name)');
 });
@@ -158,7 +158,7 @@ test('explain_query names a hypothetical index on a schema-qualified table with 
     hypothetical_indexes: [{ table: 'public.users', columns: ['lower(email)'], using: 'BTREE' }],
   });
 
-  const sent = executeResultSet.mock.calls.map(([query]) => query).join('\n');
+  const sent = sentQueries(executeResultSet).join('\n');
   expect(sent).toContain('CREATE INDEX postgres_mcp_idx_public_users_lower_email_1 ON public.users USING btree');
 });
 
@@ -179,7 +179,7 @@ test('explain_query in restricted mode rejects a hypothetical index expression c
 
   expect(rejected).toContain('Function pg_read_file is not allowed');
   expect(accepted).not.toMatch(/^Error: /u);
-  expect(inner.executeResultSet.mock.calls.map(([query]) => query).join(' ')).toContain('(lower(email))');
+  expect(sentQueries(inner.executeResultSet).join(' ')).toContain('(lower(email))');
 });
 
 test('explain_query rejects analyze combined with hypothetical indexes', async () => {

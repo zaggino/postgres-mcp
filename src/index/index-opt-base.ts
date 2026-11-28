@@ -75,7 +75,7 @@ function isEmptyPlan(plan: unknown): boolean {
 /** Represents a database index with size estimation and definition. */
 export class IndexRecommendation {
   private readonly definitionValue: IndexDefinition;
-  estimatedSizeBytes: number;
+  readonly estimatedSizeBytes: number;
   potentialProblematicReason: string | null;
 
   constructor(
@@ -309,9 +309,6 @@ export abstract class IndexTuningBase implements DtaTracer {
 
     const recommendations = await this.generateRecommendations(queryWeights);
     session.recommendations = await this.formatRecommendations(queryWeights, recommendations);
-
-    // Reset HypoPG only once at the end
-    await queryRows(this.sqlDriver, 'SELECT hypopg_reset();');
     return session;
   }
 

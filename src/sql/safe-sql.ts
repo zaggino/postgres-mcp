@@ -13,7 +13,7 @@ import type { Identifier } from './literal.ts';
 import { paramSqlToQuery } from './literal.ts';
 import type { RawStmtJson } from './pg-ast.ts';
 import { asWrappedNode, parseSql, SqlParseError } from './pg-ast.ts';
-import type { DbConnPool, ResultSet, Row, Table } from './sql-driver.ts';
+import type { DbConnPool, QueryOptions, ResultSet, Row, Table } from './sql-driver.ts';
 import { QueryTimeoutError } from './sql-driver.ts';
 
 const PG_CATALOG_PATTERN = /^pg_catalog\.(?<name>.+)$/u;
@@ -35,7 +35,12 @@ export interface SqlExecutor {
   /** The connection pool behind the executor, when it has one; keys per-connection caches. */
   readonly pool?: DbConnPool;
   /** The last statement's columns and rows; no columns means it returned no result set. */
-  executeResultSet: (query: string, params?: readonly unknown[] | null, forceReadonly?: boolean) => Promise<ResultSet>;
+  executeResultSet: (
+    query: string,
+    params?: readonly unknown[] | null,
+    forceReadonly?: boolean,
+    options?: QueryOptions
+  ) => Promise<ResultSet>;
   /** Like executeResultSet without parameters, with rows as arrays so duplicate column names keep every value. */
   executeTable: (query: string, forceReadonly?: boolean) => Promise<Table>;
 }
@@ -49,8 +54,8 @@ export function poolCacheKey(executor: SqlExecutor): DbConnPool | SqlExecutor {
 }
 
 /** The rows of the last statement's result; empty when it returned no rows or no result set. */
-export async function queryRows(executor: SqlExecutor, query: string): Promise<Row[]> {
-  return (await executor.executeResultSet(query)).rows;
+export async function queryRows(executor: SqlExecutor, query: string, options?: QueryOptions): Promise<Row[]> {
+  return (await executor.executeResultSet(query, null, false, options)).rows;
 }
 
 function functionName(funcname: unknown): string {
@@ -220,6 +225,12 @@ export class QueryValidationError extends Error {
   }
 }
 
+/** The statement as restricted mode sends it, once it has passed validation. */
+async function checked(query: string): Promise<string> {
+  await validateQuery(query);
+  return `${SQL_COMMENT_PREFIX} ${query}`;
+}
+
 async function validateQuery(query: string): Promise<void> {
   let stmts: readonly RawStmtJson[];
   try {
@@ -254,13 +265,17 @@ export class SafeSqlDriver implements SqlExecutor {
   }
 
   // The third argument is accepted for interface compatibility but ignored:
-  // restricted mode always runs read-only.
+  // restricted mode always runs read-only. A cleanup statement passes the same checks as the query.
   async executeResultSet(
     query: string,
     params: readonly unknown[] | null = null,
-    _forceReadonly = true
+    _forceReadonly = true,
+    { cleanup }: QueryOptions = {}
   ): Promise<ResultSet> {
-    return await this.#restricted(query, (prefixed) => this.sqlDriver.executeResultSet(prefixed, params, true));
+    const options: QueryOptions = cleanup === undefined ? {} : { cleanup: await checked(cleanup) };
+    return await this.#restricted(query, (prefixed) =>
+      this.sqlDriver.executeResultSet(prefixed, params, true, options)
+    );
   }
 
   async executeTable(query: string): Promise<Table> {
@@ -268,9 +283,9 @@ export class SafeSqlDriver implements SqlExecutor {
   }
 
   async #restricted<T>(query: string, run: (prefixed: string) => Promise<T>): Promise<T> {
-    await validateQuery(query);
+    const prefixed = await checked(query);
     try {
-      return await run(`${SQL_COMMENT_PREFIX} ${query}`);
+      return await run(prefixed);
     } catch (error) {
       if (error instanceof QueryTimeoutError) {
         throw new RestrictedQueryTimeoutError(error.seconds, { cause: error.cause });

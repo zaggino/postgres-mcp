@@ -13,6 +13,7 @@ import type { Row } from '../sql/sql-driver.ts';
 
 const BIND_VARIABLE_PATTERN = /\$\d+/u;
 const LIKE_PATTERN = /\bLIKE\b/iu;
+const HYPOPG_RESET = 'SELECT hypopg_reset()';
 
 /** The part of the index advisor the explain tool needs for trace logging. */
 export interface DtaTracer {
@@ -195,9 +196,10 @@ export class ExplainPlanTool {
     dta?: DtaTracer
   ): Promise<unknown> {
     try {
-      // Create the indexes query
-      let createIndexesQuery = 'SELECT hypopg_reset();';
-      if (indexes.length > 0) {
+      const hypothetical = indexes.length > 0;
+      // The leading reset clears indexes an execute_sql call left on this connection; the cleanup below clears ours.
+      let createIndexesQuery = `${HYPOPG_RESET};`;
+      if (hypothetical) {
         createIndexesQuery += SafeSqlDriver.paramSqlToQuery(
           'SELECT hypopg_create_index({});'.repeat(indexes.length),
           indexes.map((idx) => idx.definition)
@@ -209,12 +211,17 @@ export class ExplainPlanTool {
       if (useGenericPlan) {
         explainOptions.push('GENERIC_PLAN');
       }
-      if (indexes.length > 0) {
+      if (hypothetical) {
         explainOptions.push('COSTS TRUE');
       }
 
       const explainPlanQuery = `${createIndexesQuery}EXPLAIN (${explainOptions.join(', ')}) ${queryText}`;
-      const planResult = await queryRows(this.sqlDriver, explainPlanQuery);
+      // hypopg's indexes live in the backend, not the transaction: reset them on the same connection afterwards.
+      const planResult = await queryRows(
+        this.sqlDriver,
+        explainPlanQuery,
+        hypothetical ? { cleanup: HYPOPG_RESET } : {}
+      );
 
       // The tracer is mandatory on every path that reaches the trace calls
       const trace = (message: string): void => {

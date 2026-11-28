@@ -2,7 +2,7 @@ import pg from 'pg';
 import { vi } from 'vitest';
 
 import type { SqlExecutor } from '../../src/sql/safe-sql.ts';
-import type { ResultSet, Row, Table } from '../../src/sql/sql-driver.ts';
+import type { QueryOptions, ResultSet, Row, Table } from '../../src/sql/sql-driver.ts';
 
 /** Rows, a full result set (to express columns with zero rows), or `undefined` for a statement with no result set. */
 export type FakeResult = Row[] | ResultSet | undefined;
@@ -18,11 +18,22 @@ function toResultSet(result: FakeResult): ResultSet {
   return result;
 }
 
+/** The query text of every call an `executeResultSet` spy received, in order. */
+export function sentQueries(executeResultSet: {
+  mock: { calls: readonly (readonly [string, ...unknown[]])[] };
+}): string[] {
+  return executeResultSet.mock.calls.map(([query]) => query);
+}
+
 /** An executor whose `executeResultSet` and `executeTable` are spies answering through `handler`. */
 export function fakeExecutor(handler: RowHandler) {
   const executeResultSet = vi.fn(
-    async (query: string, params?: readonly unknown[] | null, _forceReadonly?: boolean): Promise<ResultSet> =>
-      toResultSet(await handler(query, params))
+    async (
+      query: string,
+      params?: readonly unknown[] | null,
+      _forceReadonly?: boolean,
+      _options?: QueryOptions
+    ): Promise<ResultSet> => toResultSet(await handler(query, params))
   );
   const executeTable = vi.fn(async (query: string, _forceReadonly?: boolean): Promise<Table> => {
     const { columns, rows } = toResultSet(await handler(query, null));

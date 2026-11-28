@@ -72,6 +72,48 @@ test('a statement Postgres rejects is rolled back and keeps the pool and its con
   expect(fake.releases).toEqual([undefined, false, false]);
 });
 
+test('a cleanup statement runs on the same connection after the call commits and after it fails', async () => {
+  const { fake, driver } = driverFor(({ text }) => {
+    if (text === 'SELEC 1') {
+      throw databaseError('syntax error at or near "SELEC"', '42601');
+    }
+    return [noRowsResult];
+  });
+  const cleanup = { cleanup: 'SELECT reset()' };
+
+  await driver.executeResultSet('SELECT 2', null, false, cleanup);
+  await expect(driver.executeResultSet('SELEC 1', null, true, cleanup)).rejects.toThrow('syntax error');
+
+  expect(issued(fake)).toEqual([
+    'BEGIN',
+    'SELECT 2',
+    'COMMIT',
+    'BEGIN;\nSELECT reset()\n;COMMIT',
+    'BEGIN TRANSACTION READ ONLY',
+    'SELEC 1',
+    'ROLLBACK',
+    'BEGIN TRANSACTION READ ONLY;\nSELECT reset()\n;ROLLBACK',
+  ]);
+  expect(fake.releases).toEqual([undefined, false, false]);
+});
+
+test('a failed cleanup statement destroys the connection and keeps the call result', async () => {
+  const { fake, driver } = driverFor(({ text }) => {
+    if (text === 'SELECT 2') {
+      return [rowsResult(TWO_ROWS)];
+    }
+    if (text.includes('SELECT reset()')) {
+      throw databaseError('function reset() does not exist', '42883');
+    }
+    return [noRowsResult];
+  });
+
+  const result = await driver.executeResultSet('SELECT 2', null, true, { cleanup: 'SELECT reset()' });
+
+  expect(result.rows).toEqual(TWO_ROWS);
+  expect(fake.releases).toEqual([undefined, true]);
+});
+
 test('a lost connection destroys the client and makes the next call reconnect', async () => {
   let lost = true;
   const { fake, conn, driver } = driverFor(({ text }) => {

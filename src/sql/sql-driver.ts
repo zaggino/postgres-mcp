@@ -3,7 +3,7 @@ import net from 'node:net';
 import pg from 'pg';
 
 import { errorMessage } from '../errors.ts';
-import { logLine } from '../log.ts';
+import { log, logLine } from '../log.ts';
 import type { QueuedPool } from './connection-queue.ts';
 import { PoolClosedError, queuedPool } from './connection-queue.ts';
 import { customTypes } from './type-parsers.ts';
@@ -331,7 +331,19 @@ export function createPoolFactory(connectTimeoutMs = CONNECT_TIMEOUT_MS): PoolFa
 
 export const defaultPoolFactory: PoolFactory = createPoolFactory();
 
-interface ExecutionOptions {
+/** Per-call options of `SqlExecutor.executeResultSet` and `queryRows`. */
+export interface QueryOptions {
+  /**
+   * A statement run on the same connection once the call's transaction has ended, if the call's query was sent, whether
+   * it succeeded or failed, to undo session state the call left behind (such as hypopg's hypothetical indexes). If it
+   * fails, the connection is closed instead of returned to the pool; its failure never replaces the call's own result
+   * or error. It is not cancelled with the call, so it must be instant. Restricted mode validates and prefixes it like
+   * the query.
+   */
+  cleanup?: string;
+}
+
+interface ExecutionOptions extends QueryOptions {
   forceReadonly: boolean;
   statementTimeoutSeconds: number;
   signal: AbortSignal | undefined;
@@ -386,24 +398,50 @@ async function runUserQuery<R>(
   }
 }
 
+/** The statements that open and close a call's transaction: a read-only one is rolled back. */
+function transactionStatements(forceReadonly: boolean): { begin: string; end: string } {
+  return forceReadonly ? { begin: 'BEGIN TRANSACTION READ ONLY', end: 'ROLLBACK' } : { begin: 'BEGIN', end: 'COMMIT' };
+}
+
 /**
- * Runs the query in its own transaction on a checked-out client and releases the client. The client goes back to the
- * pool unless the connection may be unusable: a connection-level failure, a failed ROLLBACK, or a cancel after the
- * statement was sent (a late cancel request could hit the backend's next statement).
+ * Runs the cleanup statement in a transaction of the call's kind, as one round trip; false if it failed. A failure
+ * mid-batch leaves the transaction open, which is harmless because the connection is then closed. The line breaks end
+ * a trailing `--` comment in the cleanup, which would otherwise swallow the closing statement.
+ */
+async function runCleanup(
+  client: ClientLike,
+  cleanup: string,
+  { begin, end }: { begin: string; end: string }
+): Promise<boolean> {
+  try {
+    await client.query(`${begin};\n${cleanup}\n;${end}`);
+    return true;
+  } catch (error) {
+    log('ERROR', `Error running cleanup, closing the connection: ${errorMessage(error)}`);
+    return false;
+  }
+}
+
+/**
+ * Runs the query in its own transaction on a checked-out client, then the cleanup statement if any, and releases the
+ * client. The client goes back to the pool unless the connection may be unusable or still holds the call's session
+ * state: a connection-level failure, a failed ROLLBACK, a failed cleanup, or a cancel after the statement was sent (a
+ * late cancel request could hit the backend's next statement).
  */
 async function executeWithClient<R>(
   client: ClientLike,
   run: (client: ClientLike) => Promise<R[]>,
   options: ExecutionOptions
 ): Promise<R | undefined> {
-  const { forceReadonly, statementTimeoutSeconds, signal } = options;
+  const { forceReadonly, statementTimeoutSeconds, signal, cleanup } = options;
+  const { begin, end } = transactionStatements(forceReadonly);
   // node-postgres runs in autocommit, so a transaction is opened explicitly
   // for every query to keep the closing COMMIT/ROLLBACK meaningful.
   let transactionStarted = false;
   let queryStartedAt: number | null = null;
   let reusable = true;
   try {
-    await client.query(forceReadonly ? 'BEGIN TRANSACTION READ ONLY' : 'BEGIN');
+    await client.query(begin);
     transactionStarted = true;
 
     if (statementTimeoutSeconds > 0) {
@@ -418,7 +456,7 @@ async function executeWithClient<R>(
     });
     const result = results.at(-1);
 
-    await client.query(forceReadonly ? 'ROLLBACK' : 'COMMIT');
+    await client.query(end);
     transactionStarted = false;
 
     return result;
@@ -443,6 +481,11 @@ async function executeWithClient<R>(
     }
     throw mapped;
   } finally {
+    // A destroyed connection takes its session state with it, and a call whose query was never sent left none, so the
+    // cleanup runs only after a sent query on a connection going back to the pool.
+    if (reusable && cleanup !== undefined && queryStartedAt !== null) {
+      reusable = await runCleanup(client, cleanup, { begin, end });
+    }
     client.release(!reusable);
   }
 }
@@ -613,10 +656,16 @@ export class SqlDriver {
     return this.conn;
   }
 
-  async executeResultSet(query: string, params?: readonly unknown[] | null, forceReadonly = false): Promise<ResultSet> {
+  async executeResultSet(
+    query: string,
+    params?: readonly unknown[] | null,
+    forceReadonly = false,
+    options: QueryOptions = {}
+  ): Promise<ResultSet> {
     const last = await this.#execute(
       (client) => (params && params.length > 0 ? client.query(query, params) : client.query(query)),
-      forceReadonly
+      forceReadonly,
+      options
     );
     return {
       columns: last ? last.fields.map((field) => field.name) : [],
@@ -633,13 +682,18 @@ export class SqlDriver {
     };
   }
 
-  async #execute<R>(run: (client: ClientLike) => Promise<R[]>, forceReadonly: boolean): Promise<R | undefined> {
+  async #execute<R>(
+    run: (client: ClientLike) => Promise<R[]>,
+    forceReadonly: boolean,
+    options: QueryOptions = {}
+  ): Promise<R | undefined> {
     // Checking before connecting avoids opening a connection for a call that is already cancelled.
     throwIfCancelled(this.signal);
     const conn = this.conn ?? this.connect();
     const client = await this.#checkout(conn);
     try {
       const result = await executeWithClient(client, run, {
+        ...options,
         forceReadonly,
         statementTimeoutSeconds: this.statementTimeoutSeconds,
         signal: this.signal,

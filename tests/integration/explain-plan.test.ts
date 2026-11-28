@@ -2,7 +2,9 @@ import { afterEach, beforeEach, expect, test } from 'vitest';
 
 import { ErrorResult, ExplainPlanArtifact } from '../../src/artifacts.ts';
 import { ExplainPlanTool } from '../../src/explain/explain-plan.ts';
-import { queryRows } from '../../src/sql/safe-sql.ts';
+import * as cell from '../../src/sql/cells.ts';
+import { IndexDefinition } from '../../src/sql/index-definition.ts';
+import { SafeSqlDriver, queryRows } from '../../src/sql/safe-sql.ts';
 import { SqlDriver } from '../../src/sql/sql-driver.ts';
 import { describeWithPostgres } from '../support/postgres.ts';
 
@@ -223,5 +225,23 @@ describeWithPostgres('explain plan with a real database', (postgres) => {
 
     expect(result).toBeInstanceOf(ErrorResult);
     expect(result.value.toLowerCase()).toMatch(RELATION_NOT_EXIST);
+  });
+
+  test('leaves no hypothetical index on the connection after explaining with one', async () => {
+    await queryRows(sqlDriver, 'CREATE EXTENSION IF NOT EXISTS hypopg');
+    const backendPid = async () =>
+      cell.integer(cell.single(await queryRows(sqlDriver, 'SELECT pg_backend_pid() AS pid')), 'pid');
+    const pidBefore = await backendPid();
+
+    const result = await new ExplainPlanTool(new SafeSqlDriver(sqlDriver)).explainWithHypotheticalIndexes(
+      "SELECT * FROM test_orders WHERE status = 'pending'",
+      [new IndexDefinition('test_orders', ['status'])]
+    );
+
+    expect(result).toBeInstanceOf(ExplainPlanArtifact);
+    const left = cell.single(await queryRows(sqlDriver, 'SELECT count(*)::int AS n FROM hypopg_list_indexes'));
+    // Calls run one at a time, so the pool keeps reusing the one connection it opened: the explain ran on this backend.
+    await expect(backendPid()).resolves.toBe(pidBefore);
+    expect(cell.integer(left, 'n')).toBe(0);
   });
 });

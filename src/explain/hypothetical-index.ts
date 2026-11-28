@@ -1,72 +1,69 @@
 import { isDeepStrictEqual } from 'node:util';
 
 import { UsageError, errorMessage } from '../errors.ts';
-import { isJsonObject } from '../json.ts';
-import { IndexDefinition, parsePlainIndexStmt } from '../sql/index-definition.ts';
-import type { PlainIndexStmt } from '../sql/index-definition.ts';
+import { IndexDefinition, parseIndexStmt } from '../sql/index-definition.ts';
+import type { IndexStmtParts } from '../sql/index-definition.ts';
 import { loadParser } from '../sql/pg-ast.ts';
-import type { HypotheticalIndex } from './explain-plan.ts';
 
-/** The index access methods built into PostgreSQL, and `bloom`, the contrib method hypopg also supports. */
-const INDEX_METHODS: ReadonlySet<string> = new Set(['btree', 'hash', 'gist', 'spgist', 'gin', 'brin', 'bloom']);
-
-/** The parse tree without its source positions, which differ between the pieces and the whole definition. */
-function withoutLocations(value: unknown): unknown {
-  if (Array.isArray(value)) {
-    return value.map(withoutLocations);
-  }
-  if (!isJsonObject(value)) {
-    return value;
-  }
-  return Object.fromEntries(
-    Object.entries(value)
-      .filter(([key]) => key !== 'location')
-      .map(([key, field]) => [key, withoutLocations(field)])
-  );
+/** A hypothetical index as the `explain_query` input schema accepts it, before checkHypotheticalIndexes. */
+export interface HypotheticalIndex {
+  table: string;
+  columns: readonly string[];
+  using?: string;
 }
+
+/** The index access methods hypopg supports; `bloom` needs the bloom extension. */
+export const INDEX_METHODS: readonly string[] = ['btree', 'hash', 'brin', 'bloom'];
 
 /**
  * Checks one hypothetical index from the `explain_query` arguments and returns its definition, with the method in lower
- * case. The table and each column are parsed on their own, and the definition sent to hypopg must parse as a plain
- * `CREATE INDEX` with exactly that table, the given method and those elements, so no value can change the index
- * through the text around it (a `--` in `table` hiding the method and columns, a comment spanning two entries).
- * Restricted mode checks the elements' expressions itself, when the definition reaches the statement validator.
+ * case. The table and each column are parsed on their own in a reference statement, and must change nothing in it but
+ * the table or the one element; the definition sent to hypopg must then parse as that statement with this table,
+ * method and elements. So no value can change the index through the text around it (a `--` in `table` hiding the
+ * method and columns, a comment spanning two entries). Restricted mode checks the elements' expressions itself, when
+ * the definition reaches the statement validator.
  */
 function checkHypotheticalIndex({ table, columns, using: method = 'btree' }: HypotheticalIndex): IndexDefinition {
   const using = method.toLowerCase();
-  if (!INDEX_METHODS.has(using)) {
+  if (!INDEX_METHODS.includes(using)) {
     throw new UsageError(
-      `Unsupported index method "${method}" for a hypothetical index on ${table}; use one of ${[...INDEX_METHODS].join(', ')}`
+      `Unsupported index method "${method}" for a hypothetical index on ${table}; use one of ${INDEX_METHODS.join(', ')}`
     );
   }
-  const parse = (what: string, sql: string): PlainIndexStmt => {
+  const invalid = (what: string, reason: string) =>
+    new UsageError(`Invalid hypothetical index on ${table}: ${what}: ${reason}`);
+  const parse = (what: string, sql: string): IndexStmtParts => {
     try {
-      return parsePlainIndexStmt(sql);
+      return parseIndexStmt(sql);
     } catch (error) {
-      throw new UsageError(`Invalid hypothetical index on ${table}: ${what}: ${errorMessage(error)}`);
+      throw invalid(what, errorMessage(error));
     }
   };
 
-  const { relation } = parse('table', `CREATE INDEX i ON ${table} (c)`);
+  const reference = parse('reference', 'CREATE INDEX i ON t (c)');
+  const tableParts = parse('table', `CREATE INDEX i ON ${table} (c)`);
+  if (!isDeepStrictEqual({ ...tableParts, relation: reference.relation }, reference)) {
+    throw invalid('table', 'must be only a table name, optionally schema-qualified');
+  }
   const elements = columns.map((column) => {
-    const [element, ...rest] = parse(`column ${column}`, `CREATE INDEX i ON t (${column})`).elements;
-    if (!element || rest.length > 0) {
-      throw new UsageError(
-        `Invalid hypothetical index on ${table}: column ${column}: each entry must be exactly one column or expression`
-      );
+    const columnParts = parse(`column ${column}`, `CREATE INDEX i ON t (${column})`);
+    const [element, ...rest] = columnParts.elements;
+    if (
+      !element ||
+      rest.length > 0 ||
+      !isDeepStrictEqual({ ...columnParts, elements: reference.elements }, reference)
+    ) {
+      throw invalid(`column ${column}`, 'each entry must be exactly one column or expression');
     }
     return element;
   });
 
   const definition = new IndexDefinition(table, columns, using);
-  const parsed = parse('definition', definition.definition);
-  if (
-    parsed.accessMethod !== using ||
-    !isDeepStrictEqual(withoutLocations(parsed.relation), withoutLocations(relation)) ||
-    !isDeepStrictEqual(withoutLocations(parsed.elements), withoutLocations(elements))
-  ) {
-    throw new UsageError(
-      `Invalid hypothetical index on ${table}: table, columns and using must each be only a table, a column or expression, and an index method`
+  const expected = { ...reference, relation: tableParts.relation, accessMethod: using, elements };
+  if (!isDeepStrictEqual(parse('definition', definition.definition), expected)) {
+    throw invalid(
+      'definition',
+      'table, columns and using must each be only a table, a column or expression, and a method'
     );
   }
   return definition;

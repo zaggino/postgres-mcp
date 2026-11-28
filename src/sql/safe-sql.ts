@@ -8,7 +8,7 @@ import {
   ALLOWED_STMT_TYPES,
   STRUCT_FIELD_TYPES,
 } from './allowlists.ts';
-import { parsePlainIndexStmt } from './index-definition.ts';
+import { parseIndexStmt } from './index-definition.ts';
 import type { Identifier } from './literal.ts';
 import { paramSqlToQuery } from './literal.ts';
 import type { RawStmtJson } from './pg-ast.ts';
@@ -80,22 +80,31 @@ function checkLikePattern(fields: JsonObject): void {
   }
 }
 
+/** The string constant a call argument is, also when passed by name (`sql_order => '...'`), or undefined. */
+function constantStringArgument(arg: unknown): string | undefined {
+  const node = asWrappedNode(arg);
+  const value = node?.type === 'NamedArgExpr' ? asWrappedNode(node.fields.arg) : node;
+  return value?.type === 'A_Const' && isJsonObject(value.fields.sval) && typeof value.fields.sval.sval === 'string'
+    ? value.fields.sval.sval
+    : undefined;
+}
+
 /**
  * hypopg_create_index takes its CREATE INDEX as a string, which the walk would otherwise pass as an opaque constant:
- * it must be a constant plain CREATE INDEX (see parsePlainIndexStmt), and the expressions of its elements pass the same
- * allowlists as the statement around it.
+ * it must be one constant CREATE INDEX on a table (see parseIndexStmt), and the expressions of its elements and INCLUDE
+ * columns and its predicate pass the same allowlists as the statement around it.
  */
 function checkHypotheticalIndexDefinition(args: unknown): void {
   const list: readonly unknown[] = Array.isArray(args) ? args : [];
-  const constant = list.length === 1 ? asWrappedNode(list[0]) : undefined;
-  const definition =
-    constant?.type === 'A_Const' && isJsonObject(constant.fields.sval) ? constant.fields.sval.sval : undefined;
-  if (typeof definition !== 'string') {
+  const definition = list.length === 1 ? constantStringArgument(list[0]) : undefined;
+  if (definition === undefined) {
     throw new Error('hypopg_create_index takes one constant CREATE INDEX');
   }
-  for (const element of parsePlainIndexStmt(definition).elements) {
+  const { elements, including, whereClause } = parseIndexStmt(definition);
+  for (const element of [...elements, ...including]) {
     validateValue(element.expr);
   }
+  validateValue(whereClause);
 }
 
 function checkFunctionCall(fields: JsonObject): void {

@@ -52,13 +52,6 @@ function isTruthy(value: unknown): boolean {
   return Boolean(value);
 }
 
-/** A hypothetical index to simulate, as the `explain_query` input schema accepts it (unchecked: see checkHypotheticalIndexes). */
-export interface HypotheticalIndex {
-  table: string;
-  columns: readonly string[];
-  using?: string;
-}
-
 /** Tool for generating and analyzing PostgreSQL explain plans. */
 export class ExplainPlanTool {
   readonly sqlDriver: SqlExecutor;
@@ -105,7 +98,7 @@ export class ExplainPlanTool {
     return this.explain(sqlQuery, true);
   }
 
-  /** Generate an explain plan for a query as if certain indexes existed. */
+  /** Generate an explain plan for a query as if certain indexes existed; client input goes through checkHypotheticalIndexes first. */
   async explainWithHypotheticalIndexes(
     sqlQuery: string,
     hypotheticalIndexes: readonly IndexDefinition[]

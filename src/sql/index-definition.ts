@@ -11,8 +11,19 @@ function namePart(text: string): string {
   return text.replaceAll(NAME_UNSAFE, '_').replaceAll(CONSECUTIVE_UNDERSCORES, '_').replace(TRAILING_UNDERSCORES, '');
 }
 
-/** The fields of a plain `CREATE INDEX name ON table USING method (elements)`, of its table and of each element. */
-const INDEX_STMT_FIELDS: ReadonlySet<string> = new Set(['idxname', 'relation', 'accessMethod', 'indexParams']);
+/**
+ * The IndexStmt fields of `CREATE [UNIQUE] INDEX [name] ON table USING method (elements) [INCLUDE (...)] [WHERE ...]`,
+ * the fields of its table (`ONLY` sets `inh` to false; `relpersistence` is always present) and of each element.
+ */
+const INDEX_STMT_FIELDS: ReadonlySet<string> = new Set([
+  'idxname',
+  'relation',
+  'accessMethod',
+  'indexParams',
+  'indexIncludingParams',
+  'whereClause',
+  'unique',
+]);
 const RELATION_FIELDS: ReadonlySet<string> = new Set(['schemaname', 'relname', 'inh', 'relpersistence', 'location']);
 const INDEX_ELEM_FIELDS: ReadonlySet<string> = new Set([
   'name',
@@ -27,41 +38,75 @@ function hasOnlyFields(value: JsonObject, allowed: ReadonlySet<string>): boolean
   return Object.keys(value).every((key) => allowed.has(key));
 }
 
-/** A plain CREATE INDEX: its table, method and elements. */
-export interface PlainIndexStmt {
-  relation: JsonObject;
-  accessMethod: string;
-  /** The IndexElem fields of each element. */
-  elements: JsonObject[];
+/** The parse tree without its source positions, so two parses of the same index compare equal. */
+function withoutLocations(value: unknown): unknown {
+  if (Array.isArray(value)) {
+    return value.map(withoutLocations);
+  }
+  if (!isJsonObject(value)) {
+    return value;
+  }
+  return Object.fromEntries(
+    Object.entries(value)
+      .filter(([key]) => key !== 'location')
+      .map(([key, field]) => [key, withoutLocations(field)])
+  );
 }
 
-/**
- * Parses `sql` as exactly one plain `CREATE INDEX [name] ON [schema.]table USING method (elements)`: no predicate,
- * INCLUDE list, storage options, UNIQUE, ONLY or other clause, and no element options beyond collation, operator class
- * and ordering. Throws an Error naming what is wrong; the parser must be loaded (`loadParser`).
- */
-export function parsePlainIndexStmt(sql: string): PlainIndexStmt {
-  const { stmts } = parseSqlSync(sql);
-  const [raw] = stmts;
-  const stmt = stmts.length === 1 && raw ? asWrappedNode(raw.stmt) : undefined;
-  if (stmt?.type !== 'IndexStmt' || !hasOnlyFields(stmt.fields, INDEX_STMT_FIELDS)) {
-    throw new Error('not a single plain CREATE INDEX');
+function indexElements(params: unknown): JsonObject[] {
+  if (params === undefined) {
+    return [];
   }
-  const { relation, accessMethod, indexParams } = stmt.fields;
-  if (!(isJsonObject(relation) && hasOnlyFields(relation, RELATION_FIELDS) && relation.inh === true)) {
-    throw new Error('the table must be a table name, optionally schema-qualified');
+  if (!Array.isArray(params)) {
+    throw new TypeError('not a single CREATE INDEX');
   }
-  if (typeof accessMethod !== 'string' || !Array.isArray(indexParams)) {
-    throw new Error('not a single plain CREATE INDEX');
-  }
-  const elements = indexParams.map((param) => {
-    const elem = asWrappedNode(param);
+  return params.map((param) => {
+    const elem = asWrappedNode(withoutLocations(param));
     if (elem?.type !== 'IndexElem' || !hasOnlyFields(elem.fields, INDEX_ELEM_FIELDS)) {
       throw new Error('an index element has options other than collation, operator class and ordering');
     }
     return elem.fields;
   });
-  return { relation, accessMethod, elements };
+}
+
+/** A CREATE INDEX statement's parts, without source positions. */
+export interface IndexStmtParts {
+  relation: unknown;
+  accessMethod: string;
+  /** The IndexElem fields of each element. */
+  elements: JsonObject[];
+  /** The IndexElem fields of each INCLUDE column. */
+  including: JsonObject[];
+  /** The predicate of a partial index. */
+  whereClause: unknown;
+  unique: boolean;
+}
+
+/**
+ * Parses `sql` as exactly one `CREATE [UNIQUE] INDEX` on a table (optionally schema-qualified, not `ONLY`), with at
+ * most an INCLUDE list and a predicate besides its elements, and no element options beyond collation, operator class
+ * and ordering. Throws an Error naming what is wrong; the parser must be loaded (`loadParser`).
+ */
+export function parseIndexStmt(sql: string): IndexStmtParts {
+  const { stmts } = parseSqlSync(sql);
+  const [raw] = stmts;
+  const stmt = stmts.length === 1 && raw ? asWrappedNode(raw.stmt) : undefined;
+  const fields = stmt?.type === 'IndexStmt' && hasOnlyFields(stmt.fields, INDEX_STMT_FIELDS) ? stmt.fields : undefined;
+  if (typeof fields?.accessMethod !== 'string') {
+    throw new Error('not a single CREATE INDEX without storage options');
+  }
+  const { relation } = fields;
+  if (!(isJsonObject(relation) && hasOnlyFields(relation, RELATION_FIELDS) && relation.inh === true)) {
+    throw new Error('the table must be a table name, optionally schema-qualified');
+  }
+  return {
+    relation: withoutLocations(relation),
+    accessMethod: fields.accessMethod,
+    elements: indexElements(fields.indexParams),
+    including: indexElements(fields.indexIncludingParams),
+    whereClause: withoutLocations(fields.whereClause),
+    unique: fields.unique === true,
+  };
 }
 
 /** Immutable index configuration. */

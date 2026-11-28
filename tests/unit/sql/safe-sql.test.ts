@@ -318,9 +318,20 @@ describe(SafeSqlDriver, () => {
       )
     ).resolves.toBe(true);
     await expect(
+      runsReadOnly(
+        "SELECT * FROM hypopg_create_index(sql_order => 'CREATE UNIQUE INDEX i ON t (a) INCLUDE (b) WHERE a > 0')"
+      )
+    ).resolves.toBe(true);
+    await expect(
       blockedWith(
-        'not a single plain CREATE INDEX',
-        "SELECT hypopg_create_index('CREATE INDEX i ON t (a) WHERE a > 0')"
+        'Function pg_sleep is not allowed',
+        "SELECT hypopg_create_index('CREATE INDEX i ON t (a) WHERE pg_sleep(1) IS NOT NULL')"
+      )
+    ).resolves.toBe(true);
+    await expect(
+      blockedWith(
+        'without storage options',
+        "SELECT hypopg_create_index('CREATE INDEX i ON t (a) WITH (fillfactor = 50)')"
       )
     ).resolves.toBe(true);
     await expect(

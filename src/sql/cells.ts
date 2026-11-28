@@ -134,3 +134,12 @@ export function numberArray(row: Row, column: string): number[] {
 }
 
 export const nullableNumberArray = nullable(numberArray);
+
+/** A text array without NULL elements (text[], which pg parses to an array of strings). */
+export function textArray(row: Row, column: string): string[] {
+  const cell = value(row, column);
+  if (!Array.isArray(cell) || !cell.every((item): item is string => typeof item === 'string')) {
+    throw CellError.unexpected(column, 'array of text', cell);
+  }
+  return cell;
+}

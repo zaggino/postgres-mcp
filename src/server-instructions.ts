@@ -36,7 +36,7 @@ export function serverInstructions(registry: DatabaseRegistry): string {
     'An "Error:" result without isError is Postgres rejecting the statement; with isError the SQL got no answer from Postgres (restricted-mode refusal, invalid argument, missing extension or ANALYZE, connection, configuration or server failure). The index advisor tools set isError on every failure, a Postgres rejection included.',
     'analyze_db_health reports a failing check on its own line and still runs the others.',
     // oxlint-disable-next-line eslint/no-template-curly-in-string -- the literal ${VAR} names the config syntax
-    'On a failure, show the user the error first, then check likely causes: an unset ${VAR}, wrong credentials, an unreachable host, or missing grants (which also empty the listing tools). list_databases shows the last connection error of each database.',
+    'On a failure, show the user the error first, then check likely causes: an unset ${VAR}, wrong credentials, an unreachable host, or missing grants (the listing tools show the privileges held on each object). list_databases shows the last connection error of each database.',
     `Report any problem with this MCP server to the user (bugs, confusing output, missing tools or arguments) and suggest an issue at ${packageJson.bugs.url}.`,
   ];
   return clauses.filter((clause) => clause !== '').join(' ');

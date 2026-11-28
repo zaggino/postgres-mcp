@@ -40,7 +40,7 @@ export async function listSchemas(sqlDriver: SqlExecutor): Promise<CallToolResul
                 n.nspname AS schema_name,
                 pg_get_userbyid(n.nspowner) AS schema_owner,
                 CASE
-                    WHEN n.nspname LIKE 'pg_%' THEN 'System Schema'
+                    WHEN n.nspname LIKE 'pg\\_%' THEN 'System Schema'
                     WHEN n.nspname = 'information_schema' THEN 'System Information Schema'
                     ELSE 'User Schema'
                 END AS schema_type,
@@ -141,9 +141,9 @@ function tableKind(objectType: 'table' | 'view', tableType: string, relkinds: re
       if (!row) {
         return {};
       }
-      const { privileges } = toSummary(row);
       return {
-        basic: { schema: schemaName, name: objectName, type: objectType, privileges },
+        // The list summary with the object type as its label.
+        basic: { ...toSummary(row), type: objectType },
         ...(await tableContents(sqlDriver, cell.integer(row, 'oid'))),
       };
     },
@@ -157,28 +157,21 @@ const SEQUENCE_SELECT = `
                        ${SEQUENCE_PRIVILEGES} AS privileges
                 FROM pg_catalog.pg_sequence AS s
                 JOIN pg_catalog.pg_class AS c ON c.oid = s.seqrelid
-                JOIN pg_catalog.pg_namespace AS n ON n.oid = c.relnamespace`;
+                JOIN pg_catalog.pg_namespace AS n ON n.oid = c.relnamespace
+                WHERE n.nspname = {}`;
 
 const sequenceKind: ObjectKind = {
   async list(sqlDriver, schemaName) {
-    const rows = await SafeSqlDriver.executeParamQuery(
-      sqlDriver,
-      `${SEQUENCE_SELECT}
-                WHERE n.nspname = {}
-                ORDER BY c.relname
-                `,
-      [schemaName]
-    );
+    const rows = await SafeSqlDriver.executeParamQuery(sqlDriver, `${SEQUENCE_SELECT} ORDER BY c.relname`, [
+      schemaName,
+    ]);
     return rows.map(toSequenceSummary);
   },
   async details(sqlDriver, schemaName, objectName) {
-    const rows = await SafeSqlDriver.executeParamQuery(
-      sqlDriver,
-      `${SEQUENCE_SELECT}
-                WHERE n.nspname = {} AND c.relname = {}
-                `,
-      [schemaName, objectName]
-    );
+    const rows = await SafeSqlDriver.executeParamQuery(sqlDriver, `${SEQUENCE_SELECT} AND c.relname = {}`, [
+      schemaName,
+      objectName,
+    ]);
     const [row] = rows;
     return row ? toSequenceDetails(row) : {};
   },

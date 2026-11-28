@@ -308,3 +308,7 @@ With `POSTGRES_MCP_INCLUDE_LANGFUSE_TRACE=true`, `_langfuse_trace` is part of a 
 ## 2026-11-28 · Major · Bug · A failed array-type lookup reports an error for a committed `execute_sql` write
 
 `decodeArrayColumns` (`src/sql/array-types.ts`) runs its `pg_type` lookup after `executeTable` has committed the statement, and rethrows a cancellation or timeout of that lookup. An unrestricted `INSERT ... RETURNING my_enum[]` that commits and then has its lookup cancelled or timed out returns `isError`, although the write happened, so a caller may retry it. Run the lookup on the same client before COMMIT (a post-query hook in `executeWithClient` in `src/sql/sql-driver.ts`), so an error always means nothing committed.
+
+## 2026-11-28 · Minor · Feature · Object listings omit `MAINTAIN` and column-level privileges
+
+The `privileges` arrays in `src/tools/objects.ts` come from `has_table_privilege` on the relation for a fixed list of privileges. `MAINTAIN` (PostgreSQL 17) is left out because older servers reject it, and a role whose only grants are on columns gets `[]` although it can read those columns. Add `MAINTAIN` when the server is 17 or later (`getPostgresVersion` in `src/sql/extension-utils.ts`), and report column-level grants, for example as a per-column `privileges` array in `get_object_details`.

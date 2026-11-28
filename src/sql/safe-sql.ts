@@ -185,6 +185,15 @@ export class QueryValidationError extends Error {
   }
 }
 
+/** Checks a parse-tree fragment, such as an expression, against the same allowlists as a whole statement. */
+export function validateParseTreeFragment(value: unknown): void {
+  try {
+    validateValue(value);
+  } catch (error) {
+    throw new QueryValidationError(`Error validating query: ${errorMessage(error)}`, { cause: error });
+  }
+}
+
 async function validateQuery(query: string): Promise<void> {
   let stmts: readonly RawStmtJson[];
   try {

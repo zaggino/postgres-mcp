@@ -273,10 +273,6 @@ The per-sequence `SELECT … FROM <sequence>` in `src/database-health/sequence-h
 
 `ReplicationCalc` (`src/database-health/replication-calc.ts`) reads `server_version_num` itself and keeps `pg_last_xlog_*` and pre-9.4 slot branches. Decide the oldest supported server, delete the dead branches, and use `getPostgresVersion` (`src/sql/extension-utils.ts`) if a version check remains.
 
-## 2026-11-28 · Minor · Security · Hypothetical index definitions are built from unquoted input
-
-`IndexDefinition.definition` in `src/sql/index-definition.ts` interpolates `table`, `columns` and `using` into `CREATE INDEX ... ON <table> USING <using> (<columns>)` without quoting, and `explain_query` takes all three from the client (only typed as non-empty strings by the schema in `src/server.ts`). The text reaches Postgres as a quoted literal argument of `hypopg_create_index`, which builds a hypothetical index rather than running it, so no injection path is known; but restricted mode's allowlist walk sees only that literal, not the index expression inside it, and the values also feed the generated `postgres_mcp_idx_*` name. Harden by checking `table` as a (possibly schema-qualified) identifier, limiting `using` to the index methods (`btree`, `hash`, `gist`, `spgist`, `gin`, `brin`), and checking that each column parses as an index element.
-
 ## 2026-11-28 · Major · Bug · Hypothetical indexes stay on pooled connections
 
 `generateExplainPlanWithHypotheticalIndexes` (`src/explain/explain-plan.ts`) runs `hypopg_reset(); hypopg_create_index(...); EXPLAIN ...` as one statement and leaves the indexes on that backend, and the index advisor's closing `hypopg_reset()` (`analyzeWorkload` in `src/index/index-opt-base.ts`) is a separate checkout from a pool of five, so it can reach a different backend; a failed analysis does not reset at all. A later plain `explain_query`, `execute_sql` `EXPLAIN` or advisor run on that backend then plans against indexes that do not exist. Reset on the same client that created them, for example by letting the driver run the create, `EXPLAIN` and reset on one checkout and return the `EXPLAIN` result rather than the last one.

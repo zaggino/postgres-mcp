@@ -6,6 +6,7 @@ import { DatabaseHealthTool } from '../database-health/database-health.ts';
 import { UsageError } from '../errors.ts';
 import type { HypotheticalIndex } from '../explain/explain-plan.ts';
 import { ExplainPlanTool } from '../explain/explain-plan.ts';
+import { checkHypotheticalIndexes } from '../explain/hypothetical-index.ts';
 import { DatabaseTuningAdvisor } from '../index/dta-calc.ts';
 import { MAX_NUM_INDEX_TUNING_QUERIES } from '../index/index-opt-base.ts';
 import type { AdvisorOutput } from '../index/presentation.ts';
@@ -14,6 +15,7 @@ import { toJson } from '../json.ts';
 import { decodeArrayColumns } from '../sql/array-types.ts';
 import { requireHypopg } from '../sql/extension-utils.ts';
 import type { SqlExecutor } from '../sql/safe-sql.ts';
+import { SafeSqlDriver } from '../sql/safe-sql.ts';
 import { TopQueriesCalc } from '../top-queries/top-queries-calc.ts';
 import { formatError, formatTextResponse } from './result.ts';
 
@@ -31,8 +33,9 @@ export async function explainQuery(
     if (analyze) {
       return formatError('Cannot use analyze and hypothetical indexes together');
     }
+    const checked = await checkHypotheticalIndexes(hypotheticalIndexes, sqlDriver instanceof SafeSqlDriver);
     await requireHypopg(sqlDriver);
-    result = await explainTool.explainWithHypotheticalIndexes(sql, hypotheticalIndexes);
+    result = await explainTool.explainWithHypotheticalIndexes(sql, checked);
   } else if (analyze) {
     result = await explainTool.explainAnalyze(sql);
   } else {

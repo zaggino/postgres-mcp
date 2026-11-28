@@ -1,5 +1,11 @@
+const NAME_UNSAFE = /[^\p{L}\p{N}_]+/gu;
 const CONSECUTIVE_UNDERSCORES = /_{2,}/gu;
 const TRAILING_UNDERSCORES = /_+$/u;
+
+/** Text usable in an unquoted identifier: every run of other characters becomes one underscore. */
+function namePart(text: string): string {
+  return text.replaceAll(NAME_UNSAFE, '_').replaceAll(CONSECUTIVE_UNDERSCORES, '_');
+}
 
 /** Immutable index configuration. */
 export class IndexDefinition {
@@ -24,19 +30,11 @@ export class IndexDefinition {
   }
 
   get name(): string {
-    // Functional expressions like LOWER(col) must yield a valid index name
-    const cleanedColumns = this.columns.map((col) =>
-      col
-        .replaceAll('(', '_')
-        .replaceAll(')', '_')
-        .replaceAll(' ', '_')
-        .replaceAll(',', '_')
-        .replaceAll(CONSECUTIVE_UNDERSCORES, '_')
-        .replace(TRAILING_UNDERSCORES, '')
-    );
+    // A qualified or quoted table and expressions like LOWER(col) must still yield a valid unquoted index name
+    const cleanedColumns = this.columns.map((col) => namePart(col).replace(TRAILING_UNDERSCORES, ''));
     const columnPart = cleanedColumns.join('_');
-    const suffix = this.using === 'btree' ? '' : `_${this.using}`;
-    return `postgres_mcp_idx_${this.table}_${columnPart}_${this.columns.length}${suffix}`;
+    const suffix = this.using === 'btree' ? '' : `_${namePart(this.using)}`;
+    return `postgres_mcp_idx_${namePart(this.table)}_${columnPart}_${this.columns.length}${suffix}`;
   }
 
   toDict(): {

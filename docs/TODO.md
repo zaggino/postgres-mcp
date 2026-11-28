@@ -273,10 +273,6 @@ The per-sequence `SELECT … FROM <sequence>` in `src/database-health/sequence-h
 
 `ReplicationCalc` (`src/database-health/replication-calc.ts`) reads `server_version_num` itself and keeps `pg_last_xlog_*` and pre-9.4 slot branches. Decide the oldest supported server, delete the dead branches, and use `getPostgresVersion` (`src/sql/extension-utils.ts`) if a version check remains.
 
-## 2026-11-28 · Minor · Security · Hypothetical index definitions are built from unquoted input
-
-`IndexDefinition.definition` in `src/sql/index-definition.ts` interpolates `table`, `columns` and `using` into `CREATE INDEX ... ON <table> USING <using> (<columns>)` without quoting, and `explain_query` takes all three from the client (only typed as non-empty strings by the schema in `src/server.ts`). The text reaches Postgres as a quoted literal argument of `hypopg_create_index`, which builds a hypothetical index rather than running it, so no injection path is known; but restricted mode's allowlist walk sees only that literal, not the index expression inside it, and the values also feed the generated `postgres_mcp_idx_*` name. Harden by checking `table` as a (possibly schema-qualified) identifier, limiting `using` to the index methods (`btree`, `hash`, `gist`, `spgist`, `gin`, `brin`), and checking that each column parses as an index element.
-
 ## 2026-11-28 · Major · Bug · Hypothetical indexes stay on pooled connections
 
 `generateExplainPlanWithHypotheticalIndexes` (`src/explain/explain-plan.ts`) runs `hypopg_reset(); hypopg_create_index(...); EXPLAIN ...` as one statement and leaves the indexes on that backend, and the index advisor's closing `hypopg_reset()` (`analyzeWorkload` in `src/index/index-opt-base.ts`) is a separate checkout from a pool of five, so it can reach a different backend; a failed analysis does not reset at all. A later plain `explain_query`, `execute_sql` `EXPLAIN` or advisor run on that backend then plans against indexes that do not exist. Reset on the same client that created them, for example by letting the driver run the create, `EXPLAIN` and reset on one checkout and return the `EXPLAIN` result rather than the last one.
@@ -312,3 +308,15 @@ With `POSTGRES_MCP_INCLUDE_LANGFUSE_TRACE=true`, `_langfuse_trace` is part of a 
 ## 2026-11-28 · Minor · Feature · Object listings omit `MAINTAIN` and column-level privileges
 
 The `privileges` arrays in `src/tools/objects.ts` come from `has_table_privilege` on the relation for a fixed list of privileges. `MAINTAIN` (PostgreSQL 17) is left out because older servers reject it, and a role whose only grants are on columns gets `[]` although it can read those columns. Add `MAINTAIN` when the server is 17 or later (`getPostgresVersion` in `src/sql/extension-utils.ts`), and report column-level grants, for example as a per-column `privileges` array in `get_object_details`.
+
+## 2026-11-28 · Minor · Security · Restricted-mode parsing assumes `standard_conforming_strings` is on
+
+`SafeSqlDriver` (`src/sql/safe-sql.ts`) validates the parse tree `libpg-query` builds, which reads string literals as if `standard_conforming_strings` were on. If a role or database sets it off, the server reads a backslash in a literal as an escape, so text the validator saw inside a string constant can end up outside it on the server. This applies to every statement and to the `CREATE INDEX` inside `hypopg_create_index`. No working payload is known. Set `standard_conforming_strings = on` in each call's session alongside `statement_timeout` (`executeWithClient` in `src/sql/sql-driver.ts`), or reject backslashes in string constants in restricted mode.
+
+## 2026-11-28 · Minor · Refactor · The hypothetical index check compares each part and then the whole
+
+`checkHypotheticalIndex` in `src/explain/hypothetical-index.ts` parses a reference `CREATE INDEX i ON t (c)` on every call, compares the table and each column parse against it, and then compares the generated definition with the composition. The last comparison alone already proves hypopg gets exactly the requested index; the per-part comparisons only make the error name the table or the column. Keep only the one-element check per column and compare the definition with `{ relation, accessMethod, elements, including: [], whereClause: undefined, unique: false }`, accepting that some rejections then name the definition instead of the part.
+
+## 2026-11-28 · Minor · Refactor · `src/sql/index-definition.ts` holds the CREATE INDEX parser and the value class
+
+`parseIndexStmt`, its field allowlists and `withoutLocations` (parse-tree shape validation used by `src/sql/safe-sql.ts` and `src/explain/hypothetical-index.ts`) sit above the unrelated `IndexDefinition` value class, so the restricted validator imports the value-class module to reach the parser. Move the parser to `src/sql/index-stmt.ts` and leave `IndexDefinition` and `namePart` where they are.

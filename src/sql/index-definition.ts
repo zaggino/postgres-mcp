@@ -1,5 +1,108 @@
+import type { JsonObject } from '../json.ts';
+import { isJsonObject } from '../json.ts';
+import { asWrappedNode, parseSqlSync } from './pg-ast.ts';
+
+const NAME_UNSAFE = /[^\p{L}\p{N}_]+/gu;
 const CONSECUTIVE_UNDERSCORES = /_{2,}/gu;
 const TRAILING_UNDERSCORES = /_+$/u;
+
+/** Text usable in an unquoted identifier: every run of other characters becomes one underscore, none at the end. */
+function namePart(text: string): string {
+  return text.replaceAll(NAME_UNSAFE, '_').replaceAll(CONSECUTIVE_UNDERSCORES, '_').replace(TRAILING_UNDERSCORES, '');
+}
+
+/**
+ * The IndexStmt fields of `CREATE [UNIQUE] INDEX [name] ON table USING method (elements) [INCLUDE (...)] [WHERE ...]`,
+ * the fields of its table (`ONLY` sets `inh` to false; `relpersistence` is always present) and of each element.
+ */
+const INDEX_STMT_FIELDS: ReadonlySet<string> = new Set([
+  'idxname',
+  'relation',
+  'accessMethod',
+  'indexParams',
+  'indexIncludingParams',
+  'whereClause',
+  'unique',
+]);
+const RELATION_FIELDS: ReadonlySet<string> = new Set(['schemaname', 'relname', 'inh', 'relpersistence']);
+const INDEX_ELEM_FIELDS: ReadonlySet<string> = new Set([
+  'name',
+  'expr',
+  'collation',
+  'opclass',
+  'ordering',
+  'nulls_ordering',
+]);
+
+function hasOnlyFields(value: JsonObject, allowed: ReadonlySet<string>): boolean {
+  return Object.keys(value).every((key) => allowed.has(key));
+}
+
+/** The parse tree without its source positions, so two parses of the same index compare equal. */
+function withoutLocations(value: unknown): unknown {
+  if (Array.isArray(value)) {
+    return value.map(withoutLocations);
+  }
+  if (!isJsonObject(value)) {
+    return value;
+  }
+  return Object.fromEntries(
+    Object.entries(value)
+      .filter(([key]) => key !== 'location')
+      .map(([key, field]) => [key, withoutLocations(field)])
+  );
+}
+
+function indexElements(params: unknown): JsonObject[] {
+  const list: readonly unknown[] = Array.isArray(params) ? params : [];
+  return list.map((param) => {
+    const elem = asWrappedNode(param);
+    if (elem?.type !== 'IndexElem' || !hasOnlyFields(elem.fields, INDEX_ELEM_FIELDS)) {
+      throw new Error('an index element has options other than collation, operator class and ordering');
+    }
+    return elem.fields;
+  });
+}
+
+/** A CREATE INDEX statement's parts, without source positions. */
+export interface IndexStmtParts {
+  relation: JsonObject;
+  accessMethod: string;
+  /** The IndexElem fields of each element. */
+  elements: JsonObject[];
+  /** The IndexElem fields of each INCLUDE column. */
+  including: JsonObject[];
+  /** The predicate of a partial index. */
+  whereClause: unknown;
+  unique: boolean;
+}
+
+/**
+ * Parses `sql` as exactly one `CREATE [UNIQUE] INDEX` on a table (optionally schema-qualified, not `ONLY`), with at
+ * most an INCLUDE list and a predicate besides its elements, and no element options beyond collation, operator class
+ * and ordering. Throws an Error naming what is wrong; the parser must be loaded (`loadParser`).
+ */
+export function parseIndexStmt(sql: string): IndexStmtParts {
+  const { stmts } = parseSqlSync(sql);
+  const [raw] = stmts;
+  const stmt = stmts.length === 1 && raw ? asWrappedNode(withoutLocations(raw.stmt)) : undefined;
+  const fields = stmt?.type === 'IndexStmt' && hasOnlyFields(stmt.fields, INDEX_STMT_FIELDS) ? stmt.fields : undefined;
+  if (typeof fields?.accessMethod !== 'string') {
+    throw new Error('not a single CREATE INDEX without storage options');
+  }
+  const { relation } = fields;
+  if (!(isJsonObject(relation) && hasOnlyFields(relation, RELATION_FIELDS) && relation.inh === true)) {
+    throw new Error('the table must be a table name, optionally schema-qualified');
+  }
+  return {
+    relation,
+    accessMethod: fields.accessMethod,
+    elements: indexElements(fields.indexParams),
+    including: indexElements(fields.indexIncludingParams),
+    whereClause: fields.whereClause,
+    unique: fields.unique === true,
+  };
+}
 
 /** Immutable index configuration. */
 export class IndexDefinition {
@@ -24,19 +127,10 @@ export class IndexDefinition {
   }
 
   get name(): string {
-    // Functional expressions like LOWER(col) must yield a valid index name
-    const cleanedColumns = this.columns.map((col) =>
-      col
-        .replaceAll('(', '_')
-        .replaceAll(')', '_')
-        .replaceAll(' ', '_')
-        .replaceAll(',', '_')
-        .replaceAll(CONSECUTIVE_UNDERSCORES, '_')
-        .replace(TRAILING_UNDERSCORES, '')
-    );
-    const columnPart = cleanedColumns.join('_');
-    const suffix = this.using === 'btree' ? '' : `_${this.using}`;
-    return `postgres_mcp_idx_${this.table}_${columnPart}_${this.columns.length}${suffix}`;
+    // A qualified or quoted table and expressions like LOWER(col) must still yield a valid unquoted index name
+    const columnPart = this.columns.map(namePart).join('_');
+    const suffix = this.using === 'btree' ? '' : `_${namePart(this.using)}`;
+    return `postgres_mcp_idx_${namePart(this.table)}_${columnPart}_${this.columns.length}${suffix}`;
   }
 
   toDict(): {

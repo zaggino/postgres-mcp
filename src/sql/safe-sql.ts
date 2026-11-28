@@ -8,6 +8,7 @@ import {
   ALLOWED_STMT_TYPES,
   STRUCT_FIELD_TYPES,
 } from './allowlists.ts';
+import { parseIndexStmt } from './index-definition.ts';
 import type { Identifier } from './literal.ts';
 import { paramSqlToQuery } from './literal.ts';
 import type { RawStmtJson } from './pg-ast.ts';
@@ -68,9 +69,16 @@ function functionName(funcname: unknown): string {
     .toLowerCase();
 }
 
-function isStringConstant(value: unknown): boolean {
+/** The text of a string constant, or undefined when the value is not one. */
+function stringConstant(value: unknown): string | undefined {
   const node = asWrappedNode(value);
-  return node?.type === 'A_Const' && isJsonObject(node.fields.sval);
+  return node?.type === 'A_Const' && isJsonObject(node.fields.sval) && typeof node.fields.sval.sval === 'string'
+    ? node.fields.sval.sval
+    : undefined;
+}
+
+function isStringConstant(value: unknown): boolean {
+  return stringConstant(value) !== undefined;
 }
 
 function checkLikePattern(fields: JsonObject): void {
@@ -79,11 +87,38 @@ function checkLikePattern(fields: JsonObject): void {
   }
 }
 
+/** The string constant a call argument is, also when passed by name (`sql_order => '...'`), or undefined. */
+function constantStringArgument(arg: unknown): string | undefined {
+  const node = asWrappedNode(arg);
+  return stringConstant(node?.type === 'NamedArgExpr' ? node.fields.arg : arg);
+}
+
+/**
+ * hypopg_create_index takes its CREATE INDEX as a string, which the walk would otherwise pass as an opaque constant:
+ * it must be one constant CREATE INDEX on a table (see parseIndexStmt), and the expressions of its elements and INCLUDE
+ * columns and its predicate pass the same allowlists as the statement around it.
+ */
+function checkHypotheticalIndexDefinition(args: unknown): void {
+  const list: readonly unknown[] = Array.isArray(args) ? args : [];
+  const definition = list.length === 1 ? constantStringArgument(list[0]) : undefined;
+  if (definition === undefined) {
+    throw new Error('hypopg_create_index takes one constant CREATE INDEX');
+  }
+  const { elements, including, whereClause } = parseIndexStmt(definition);
+  for (const element of [...elements, ...including]) {
+    validateValue(element.expr);
+  }
+  validateValue(whereClause);
+}
+
 function checkFunctionCall(fields: JsonObject): void {
   const name = functionName(fields.funcname);
   const unqualified = PG_CATALOG_PATTERN.exec(name)?.groups?.name ?? name;
   if (!ALLOWED_FUNCTIONS.has(unqualified)) {
     throw new Error(`Function ${name} is not allowed`);
+  }
+  if (unqualified === 'hypopg_create_index') {
+    checkHypotheticalIndexDefinition(fields.args);
   }
 }
 

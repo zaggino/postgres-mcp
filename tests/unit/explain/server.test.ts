@@ -2,6 +2,7 @@ import { afterEach, expect, it as test, vi } from 'vitest';
 
 import type { RegistryOptions } from '../../../src/database-registry.ts';
 import { createServer } from '../../../src/server.ts';
+import { SafeSqlDriver } from '../../../src/sql/safe-sql.ts';
 import { fakeExecutor } from '../../support/fake-executor.ts';
 import { callToolText, connectClient } from '../../support/mcp-client.ts';
 import { createTestRegistry } from '../../support/registry.ts';
@@ -121,6 +122,64 @@ test.each([
 
   expect(text).toContain('hypothetical_indexes');
   expect(executeResultSet).not.toHaveBeenCalled();
+});
+
+test.each([
+  ['an unknown method', { table: 'users', columns: ['email'], using: 'ivfflat' }, 'Unsupported index method'],
+  ['a predicate in a column', { table: 'users', columns: ['email) WHERE (true'] }, 'column email) WHERE (true'],
+  ['two columns in one entry', { table: 'users', columns: ['email, name'] }, 'exactly one column'],
+  [
+    'a column that does not parse alone',
+    { table: 'users', columns: ['email, name /*', '*/'] },
+    'column email, name /*',
+  ],
+  ['a second statement in the table', { table: 'users (c); DROP TABLE users; --', columns: ['x'] }, 'table: not a'],
+  ['ONLY before the table', { table: 'ONLY users', columns: ['email'] }, 'the table must be a table name'],
+  [
+    'a comment in the table hiding the method and columns',
+    { table: 'users USING hash (id) --', columns: ['email'] },
+    'table: must be only a table name',
+  ],
+])('explain_query rejects a hypothetical index with %s, without querying', async (_case, index, message) => {
+  const executeResultSet = useExplainDriver(plan());
+
+  const text = await explainQuery({ sql: 'SELECT * FROM users', hypothetical_indexes: [index] });
+
+  expect(text).toMatch(/^Error: /u);
+  expect(text).toContain(message);
+  expect(executeResultSet).not.toHaveBeenCalled();
+});
+
+test('explain_query names a hypothetical index on a schema-qualified table with a valid identifier', async () => {
+  const executeResultSet = useExplainDriver(plan({}, { 'Node Type': 'Index Scan' }));
+
+  await explainQuery({
+    sql: 'SELECT * FROM public.users',
+    hypothetical_indexes: [{ table: 'public.users', columns: ['lower(email)'], using: 'BTREE' }],
+  });
+
+  const sent = executeResultSet.mock.calls.map(([query]) => query).join('\n');
+  expect(sent).toContain('CREATE INDEX postgres_mcp_idx_public_users_lower_email_1 ON public.users USING btree');
+});
+
+test('explain_query in restricted mode rejects a hypothetical index expression calling a function not on the allowlist', async () => {
+  const inner = fakeExecutor((query) =>
+    query.includes('pg_extension') ? [{ extversion: '1.4.1' }] : [{ 'QUERY PLAN': [plan()] }]
+  );
+  getSqlDriver = () => new SafeSqlDriver(inner);
+
+  const rejected = await explainQuery({
+    sql: 'SELECT * FROM users',
+    hypothetical_indexes: [{ table: 'users', columns: ['pg_read_file(email)'] }],
+  });
+  const accepted = await explainQuery({
+    sql: 'SELECT * FROM users',
+    hypothetical_indexes: [{ table: 'users', columns: ['lower(email)'] }],
+  });
+
+  expect(rejected).toContain('Function pg_read_file is not allowed');
+  expect(accepted).not.toMatch(/^Error: /u);
+  expect(inner.executeResultSet.mock.calls.map(([query]) => query).join(' ')).toContain('(lower(email))');
 });
 
 test('explain_query rejects analyze combined with hypothetical indexes', async () => {

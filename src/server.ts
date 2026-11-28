@@ -6,6 +6,7 @@ import packageJson from '../package.json' with { type: 'json' };
 import { HEALTH_TYPES } from './database-health/database-health.ts';
 import type { DatabaseRegistry } from './database-registry.ts';
 import { errorMessage, UsageError } from './errors.ts';
+import { INDEX_METHODS } from './explain/hypothetical-index.ts';
 import { advisorResultSchema } from './index/advisor-result.ts';
 import { toJson } from './json.ts';
 import { log } from './log.ts';
@@ -36,7 +37,13 @@ const hypotheticalIndexSchema = z.strictObject({
     .array(z.string().min(1))
     .min(1)
     .describe("Columns or expressions to index, in order, e.g. ['last_name', 'first_name'] or ['LOWER(email)']"),
-  using: z.string().min(1).optional().describe("Index method, 'btree' by default (also 'hash', 'gist', ...)"),
+  using: z
+    .string()
+    .min(1)
+    .optional()
+    .describe(
+      `Index method: ${INDEX_METHODS.join(', ')} (the methods hypopg supports; bloom needs its extension), 'btree' by default`
+    ),
 });
 
 const HEALTH_DESCRIPTION =

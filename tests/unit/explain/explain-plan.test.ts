@@ -4,6 +4,7 @@ import { ErrorResult, ExplainPlanArtifact } from '../../../src/artifacts.ts';
 import { ExplainPlanTool } from '../../../src/explain/explain-plan.ts';
 import { parseJsonLossless } from '../../../src/json.ts';
 import { resetPostgresVersionCache } from '../../../src/sql/extension-utils.ts';
+import { IndexDefinition } from '../../../src/sql/index-definition.ts';
 import type { SqlExecutor } from '../../../src/sql/safe-sql.ts';
 import type { ResultSet, Row } from '../../../src/sql/sql-driver.ts';
 import { fakeExecutor } from '../../support/fake-executor.ts';
@@ -280,9 +281,9 @@ describe(ExplainPlanTool, () => {
     `;
 
     const result = await new ExplainPlanTool(driver).explainWithHypotheticalIndexes(sqlQuery, [
-      { table: 'title_basics', columns: ['LOWER(primary_title)'] },
-      { table: 'title_basics', columns: ['LOWER(original_title)'] },
-      { table: 'title_basics', columns: ['start_year DESC'] },
+      new IndexDefinition('title_basics', ['LOWER(primary_title)']),
+      new IndexDefinition('title_basics', ['LOWER(original_title)']),
+      new IndexDefinition('title_basics', ['start_year DESC']),
     ]);
 
     expect(result).toBeInstanceOf(ExplainPlanArtifact);

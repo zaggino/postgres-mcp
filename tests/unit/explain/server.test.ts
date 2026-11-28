@@ -126,9 +126,16 @@ test.each([
 
 test.each([
   ['an unknown method', { table: 'users', columns: ['email'], using: 'ivfflat' }, 'Unsupported index method'],
-  ['a predicate in a column', { table: 'users', columns: ['email) WHERE (true'] }, 'single plain CREATE INDEX'],
+  ['a predicate in a column', { table: 'users', columns: ['email) WHERE (true'] }, 'not a single plain CREATE INDEX'],
   ['two columns in one entry', { table: 'users', columns: ['email, name'] }, 'exactly one column'],
-  ['a second statement in the table', { table: 'users (email); DROP TABLE users; --', columns: ['x'] }, 'Invalid'],
+  ['a comment spanning two entries', { table: 'users', columns: ['email, name /*', '*/'] }, 'column email, name /*'],
+  ['a second statement in the table', { table: 'users (c); DROP TABLE users; --', columns: ['x'] }, 'table: not a'],
+  ['ONLY before the table', { table: 'ONLY users', columns: ['email'] }, 'the table must be a table name'],
+  [
+    'a comment in the table hiding the method and columns',
+    { table: 'users USING hash (id) --', columns: ['email'] },
+    'must each be only a table',
+  ],
 ])('explain_query rejects a hypothetical index with %s, without querying', async (_case, index, message) => {
   const executeResultSet = useExplainDriver(plan());
 
@@ -166,8 +173,9 @@ test('explain_query in restricted mode rejects a hypothetical index expression c
     hypothetical_indexes: [{ table: 'users', columns: ['lower(email)'] }],
   });
 
-  expect(rejected).toContain('not allowed in restricted mode');
+  expect(rejected).toContain('Function pg_read_file is not allowed');
   expect(accepted).not.toMatch(/^Error: /u);
+  expect(inner.executeResultSet.mock.calls.map(([query]) => query).join(' ')).toContain('(lower(email))');
 });
 
 test('explain_query rejects analyze combined with hypothetical indexes', async () => {

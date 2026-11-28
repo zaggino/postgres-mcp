@@ -307,6 +307,27 @@ describe(SafeSqlDriver, () => {
     await expect(isBlocked(...queries)).resolves.toBe(true);
   });
 
+  it('checks the CREATE INDEX inside hypopg_create_index like the statement around it', async () => {
+    await expect(
+      runsReadOnly("SELECT hypopg_create_index('CREATE INDEX i ON t USING btree (lower(a))')")
+    ).resolves.toBe(true);
+    await expect(
+      blockedWith(
+        'Function pg_read_file is not allowed',
+        "SELECT hypopg_create_index('CREATE INDEX i ON t USING btree (pg_read_file(a))')"
+      )
+    ).resolves.toBe(true);
+    await expect(
+      blockedWith(
+        'not a single plain CREATE INDEX',
+        "SELECT hypopg_create_index('CREATE INDEX i ON t (a) WHERE a > 0')"
+      )
+    ).resolves.toBe(true);
+    await expect(
+      blockedWith('takes one constant CREATE INDEX', "SELECT hypopg_create_index('CREATE INDEX i ON t (' || 'a)')")
+    ).resolves.toBe(true);
+  });
+
   it('allows session info functions', async () => {
     await expect(runsReadOnly('SELECT current_user, current_database(), version()')).resolves.toBe(true);
   });

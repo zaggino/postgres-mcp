@@ -8,6 +8,7 @@ import {
   ALLOWED_STMT_TYPES,
   STRUCT_FIELD_TYPES,
 } from './allowlists.ts';
+import { parsePlainIndexStmt } from './index-definition.ts';
 import type { Identifier } from './literal.ts';
 import { paramSqlToQuery } from './literal.ts';
 import type { RawStmtJson } from './pg-ast.ts';
@@ -79,11 +80,32 @@ function checkLikePattern(fields: JsonObject): void {
   }
 }
 
+/**
+ * hypopg_create_index takes its CREATE INDEX as a string, which the walk would otherwise pass as an opaque constant:
+ * it must be a constant plain CREATE INDEX (see parsePlainIndexStmt), and the expressions of its elements pass the same
+ * allowlists as the statement around it.
+ */
+function checkHypotheticalIndexDefinition(args: unknown): void {
+  const list: readonly unknown[] = Array.isArray(args) ? args : [];
+  const constant = list.length === 1 ? asWrappedNode(list[0]) : undefined;
+  const definition =
+    constant?.type === 'A_Const' && isJsonObject(constant.fields.sval) ? constant.fields.sval.sval : undefined;
+  if (typeof definition !== 'string') {
+    throw new Error('hypopg_create_index takes one constant CREATE INDEX');
+  }
+  for (const element of parsePlainIndexStmt(definition).elements) {
+    validateValue(element.expr);
+  }
+}
+
 function checkFunctionCall(fields: JsonObject): void {
   const name = functionName(fields.funcname);
   const unqualified = PG_CATALOG_PATTERN.exec(name)?.groups?.name ?? name;
   if (!ALLOWED_FUNCTIONS.has(unqualified)) {
     throw new Error(`Function ${name} is not allowed`);
+  }
+  if (unqualified === 'hypopg_create_index') {
+    checkHypotheticalIndexDefinition(fields.args);
   }
 }
 
@@ -182,15 +204,6 @@ export class QueryValidationError extends Error {
   constructor(message: string, options?: { cause?: unknown }) {
     super(message, options);
     this.name = 'QueryValidationError';
-  }
-}
-
-/** Checks a parse-tree fragment, such as an expression, against the same allowlists as a whole statement. */
-export function validateParseTreeFragment(value: unknown): void {
-  try {
-    validateValue(value);
-  } catch (error) {
-    throw new QueryValidationError(`Error validating query: ${errorMessage(error)}`, { cause: error });
   }
 }
 

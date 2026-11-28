@@ -6,7 +6,7 @@ import { pyTypeName } from '../py-format.ts';
 import { SqlBindParams } from '../sql/bind-params.ts';
 import * as cell from '../sql/cells.ts';
 import { checkPostgresVersionRequirement } from '../sql/extension-utils.ts';
-import { IndexDefinition } from '../sql/index-definition.ts';
+import type { IndexDefinition } from '../sql/index-definition.ts';
 import type { SqlExecutor } from '../sql/safe-sql.ts';
 import { SafeSqlDriver, queryRows } from '../sql/safe-sql.ts';
 import type { Row } from '../sql/sql-driver.ts';
@@ -52,7 +52,7 @@ function isTruthy(value: unknown): boolean {
   return Boolean(value);
 }
 
-/** A hypothetical index to simulate, as validated by the `explain_query` input schema. */
+/** A hypothetical index to simulate, as the `explain_query` input schema accepts it (unchecked: see checkHypotheticalIndexes). */
 export interface HypotheticalIndex {
   table: string;
   columns: readonly string[];
@@ -108,14 +108,10 @@ export class ExplainPlanTool {
   /** Generate an explain plan for a query as if certain indexes existed. */
   async explainWithHypotheticalIndexes(
     sqlQuery: string,
-    hypotheticalIndexes: readonly HypotheticalIndex[]
+    hypotheticalIndexes: readonly IndexDefinition[]
   ): Promise<ExplainPlanArtifact | ErrorResult> {
     try {
-      const indexes = new Map<string, IndexDefinition>();
-      for (const { table, columns, using } of hypotheticalIndexes) {
-        const definition = new IndexDefinition(table, columns, using);
-        indexes.set(definition.key, definition);
-      }
+      const indexes = new Map(hypotheticalIndexes.map((definition) => [definition.key, definition]));
 
       // Check if the query contains bind variables
       const [modifiedSqlQuery, useGenericPlan] = await this.replaceQueryParametersIfNeeded(sqlQuery);

@@ -15,7 +15,6 @@ import { toJson } from '../json.ts';
 import { decodeArrayColumns } from '../sql/array-types.ts';
 import { requireHypopg } from '../sql/extension-utils.ts';
 import type { SqlExecutor } from '../sql/safe-sql.ts';
-import { SafeSqlDriver } from '../sql/safe-sql.ts';
 import { TopQueriesCalc } from '../top-queries/top-queries-calc.ts';
 import { formatError, formatTextResponse } from './result.ts';
 
@@ -33,7 +32,7 @@ export async function explainQuery(
     if (analyze) {
       return formatError('Cannot use analyze and hypothetical indexes together');
     }
-    const checked = await checkHypotheticalIndexes(hypotheticalIndexes, sqlDriver instanceof SafeSqlDriver);
+    const checked = await checkHypotheticalIndexes(hypotheticalIndexes);
     await requireHypopg(sqlDriver);
     result = await explainTool.explainWithHypotheticalIndexes(sql, checked);
   } else if (analyze) {

@@ -7,6 +7,9 @@ const text = (value: string) => value;
 test('parseArrayLiteral splits on the given delimiter, so box[] elements keep their commas', () => {
   expect(parseArrayLiteral('{(3,4),(1,2);(5,6),(0,0)}', ';', text)).toEqual(['(3,4),(1,2)', '(5,6),(0,0)']);
   expect(() => parseArrayLiteral('{a}b', ',', text)).toThrow('Malformed array literal');
+  expect(() => parseArrayLiteral('{"a', ',', text)).toThrow('Malformed array literal');
+  expect(parseArrayLiteral('{}', ',', text)).toEqual([]);
+  expect(parseArrayLiteral('{ a , b }', ',', text)).toEqual(['a', 'b']);
 });
 
 test('parseArrayLiteral reads quoted escapes, NULL versus "NULL", and ignores a dimension prefix', () => {

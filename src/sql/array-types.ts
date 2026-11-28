@@ -15,21 +15,18 @@ interface ArrayType {
 }
 
 /**
- * Per type OID of a column: the array's element type and delimiter, or null for a type that is not an array. A domain
- * over an array type counts as that array, and the element type of an array is resolved through one domain level too
- * (an array of a domain over int4 has element int4). The delimiter is the resolved element type's `typdelim`, where
- * Postgres keeps it (`box` uses `;`).
+ * One row per array type among the OIDs, with its element type and delimiter; a type with no row is not an array. A
+ * domain over an array type counts as that array, and the element type is resolved through one domain level too (an
+ * array of a domain over int4 has element int4). The delimiter is the element type's `typdelim`, where Postgres keeps
+ * it (`box` uses `;`); a domain copies its base type's.
  */
 const LOOKUP_SQL = `SELECT t.oid AS oid,
-  CASE WHEN a.typcategory = 'A' AND a.typelem <> 0 THEN
-    CASE WHEN e.typtype = 'd' THEN e.typbasetype ELSE e.oid END
-  END AS element_oid,
-  CASE WHEN e.typtype = 'd' THEN b.typdelim ELSE e.typdelim END AS delimiter
+  CASE WHEN e.typtype = 'd' THEN e.typbasetype ELSE e.oid END AS element_oid,
+  e.typdelim AS delimiter
 FROM pg_catalog.pg_type t
 JOIN pg_catalog.pg_type a ON a.oid = CASE WHEN t.typtype = 'd' THEN t.typbasetype ELSE t.oid END
-LEFT JOIN pg_catalog.pg_type e ON e.oid = a.typelem AND a.typcategory = 'A'
-LEFT JOIN pg_catalog.pg_type b ON b.oid = e.typbasetype AND e.typtype = 'd'
-WHERE t.oid = ANY({})`;
+JOIN pg_catalog.pg_type e ON e.oid = a.typelem
+WHERE a.typcategory = 'A' AND t.oid = ANY({})`;
 
 /** Scalar built-in types: never arrays, so a text cell of one needs no lookup. */
 const SCALAR_OIDS = new Set<number>(Object.values(pg.types.builtins));
@@ -49,11 +46,12 @@ function cacheFor(executor: SqlExecutor): Map<number, ArrayType | null> {
 
 async function lookUp(executor: SqlExecutor, oids: readonly number[], cache: Map<number, ArrayType | null>) {
   const rows = await SafeSqlDriver.executeParamQuery(executor, LOOKUP_SQL, [oids]);
-  const found = new Map<number, ArrayType | null>();
+  const found = new Map<number, ArrayType>();
   for (const row of rows) {
-    const elementOid = cell.nullableInteger(row, 'element_oid');
-    const delimiter = cell.nullableText(row, 'delimiter');
-    found.set(cell.integer(row, 'oid'), elementOid === null || delimiter === null ? null : { elementOid, delimiter });
+    found.set(cell.integer(row, 'oid'), {
+      elementOid: cell.integer(row, 'element_oid'),
+      delimiter: cell.text(row, 'delimiter'),
+    });
   }
   for (const oid of oids) {
     cache.set(oid, found.get(oid) ?? null);
@@ -95,23 +93,19 @@ export async function decodeArrayColumns(executor: SqlExecutor, table: Table): P
     const array = cache.get(column.typeOid);
     return array ? arrayLiteralParser(array.elementOid, array.delimiter) : null;
   });
-  if (decoders.every((decoder) => decoder === null)) {
-    return table;
-  }
   return {
     columns: table.columns,
     rows: table.rows.map((row) =>
       row.map((value, index) => {
         const decode = decoders[index];
-        // Postgres writes an array as `{...}` or, with non-default bounds, `[l:u]={...}`. int2vector and oidvector
-        // (typcategory 'A') are written space-separated, so they fail this test and stay text.
-        if (!decode || typeof value !== 'string' || !(value.startsWith('{') || value.startsWith('['))) {
+        if (!decode || typeof value !== 'string') {
           return value;
         }
         try {
           return decode(value);
         } catch {
-          // Deliberate: a literal that does not parse stays as the text Postgres sent.
+          // The text Postgres sent stays when it is not an array literal: int2vector and oidvector (typcategory 'A')
+          // are written space-separated.
           return value;
         }
       })

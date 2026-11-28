@@ -20,7 +20,10 @@ export function rowsResult(rows: Record<string, unknown>[]): QueryResultLike {
 
 /** A result with array rows, which can express duplicate column names; only `queryArrays` accepts it. */
 export function arrayRowsResult(names: string[], rows: unknown[][], typeOids: number[] = []): ArrayResultLike {
-  return { rows, fields: names.map((name, index) => ({ name, dataTypeID: typeOids[index] ?? 0 })) };
+  return {
+    rows,
+    fields: names.map((name, index) => ({ name, dataTypeID: typeOids[index] ?? pg.types.builtins.TEXT })),
+  };
 }
 
 function isArrayResult(result: QueryResultLike | ArrayResultLike): result is ArrayResultLike {
@@ -33,7 +36,7 @@ function toArrayResult(result: QueryResultLike | ArrayResultLike): ArrayResultLi
   }
   const names = result.fields.map((field) => field.name);
   return {
-    fields: result.fields.map((field) => ({ name: field.name, dataTypeID: 0 })),
+    fields: result.fields.map((field) => ({ name: field.name, dataTypeID: pg.types.builtins.TEXT })),
     rows: result.rows.map((row) => names.map((name) => row[name])),
   };
 }

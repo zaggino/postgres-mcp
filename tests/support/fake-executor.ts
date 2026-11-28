@@ -1,3 +1,4 @@
+import pg from 'pg';
 import { vi } from 'vitest';
 
 import type { SqlExecutor } from '../../src/sql/safe-sql.ts';
@@ -26,7 +27,7 @@ export function fakeExecutor(handler: RowHandler) {
   const executeTable = vi.fn(async (query: string, _forceReadonly?: boolean): Promise<Table> => {
     const { columns, rows } = toResultSet(await handler(query, null));
     return {
-      columns: columns.map((name) => ({ name, typeOid: 0 })),
+      columns: columns.map((name) => ({ name, typeOid: pg.types.builtins.TEXT })),
       rows: rows.map((row) => columns.map((name) => row[name])),
     };
   });

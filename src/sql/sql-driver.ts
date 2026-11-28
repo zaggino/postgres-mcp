@@ -365,7 +365,7 @@ function mapExecutionError(error: unknown, { statementTimeoutSeconds, signal, qu
 
 async function runUserQuery<R>(
   client: ClientLike,
-  run: () => Promise<R[]>,
+  run: (client: ClientLike) => Promise<R[]>,
   signal: AbortSignal | undefined,
   onSend: () => void
 ): Promise<R[]> {
@@ -376,7 +376,7 @@ async function runUserQuery<R>(
   signal?.addEventListener('abort', onAbort, { once: true });
   try {
     onSend();
-    const results = await run();
+    const results = await run(client);
     // A cancel request sent as the query finished can still land on the backend's next statement, so a
     // cancelled call fails here and its connection is destroyed instead of returning to the pool.
     throwIfCancelled(signal);
@@ -393,7 +393,7 @@ async function runUserQuery<R>(
  */
 async function executeWithClient<R>(
   client: ClientLike,
-  run: () => Promise<R[]>,
+  run: (client: ClientLike) => Promise<R[]>,
   options: ExecutionOptions
 ): Promise<R | undefined> {
   const { forceReadonly, statementTimeoutSeconds, signal } = options;
@@ -639,7 +639,7 @@ export class SqlDriver {
     const conn = this.conn ?? this.connect();
     const client = await this.#checkout(conn);
     try {
-      const result = await executeWithClient(client, () => run(client), {
+      const result = await executeWithClient(client, run, {
         forceReadonly,
         statementTimeoutSeconds: this.statementTimeoutSeconds,
         signal: this.signal,

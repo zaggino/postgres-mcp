@@ -3,6 +3,7 @@ import { afterEach, beforeEach, expect, it as test, vi } from 'vitest';
 import { ExplainPlanArtifact } from '../../../src/artifacts.ts';
 import type { RegistryOptions } from '../../../src/database-registry.ts';
 import { createServer } from '../../../src/server.ts';
+import { IndexDefinition } from '../../../src/sql/index-definition.ts';
 import type { SqlExecutor } from '../../../src/sql/safe-sql.ts';
 import { fakeExecutor } from '../../support/fake-executor.ts';
 import { callToolText, connectClient } from '../../support/mcp-client.ts';
@@ -92,7 +93,7 @@ test('explain_query with hypothetical indexes explains with them when hypopg is 
   expect(text).toContain('Seq Scan');
   expect(explainTool.explainWithHypotheticalIndexes).toHaveBeenCalledWith(
     "SELECT * FROM users WHERE email = 'test@example.com'",
-    [{ ...indexes[0], using: 'btree' }]
+    [new IndexDefinition('users', ['email'], 'btree')]
   );
 });
 

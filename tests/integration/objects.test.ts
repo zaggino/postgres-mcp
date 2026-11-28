@@ -40,11 +40,13 @@ describeWithPostgres('object listings', ({ connectionString }) => {
     await admin.query(`CREATE ROLE ${ROLE} LOGIN PASSWORD '${ROLE}'`);
     await admin.query(`
       CREATE SCHEMA inv;
+      CREATE DOMAIN inv.required_int AS int NOT NULL;
       CREATE TABLE inv.hidden (
         id serial PRIMARY KEY,
         code varchar(12) NOT NULL DEFAULT 'x',
         tags text[],
-        a int, b int,
+        a int CHECK (a > 0), b int,
+        r inv.required_int,
         CONSTRAINT hidden_ab_key UNIQUE (b, a)
       );
       CREATE TABLE inv.readable (id int);
@@ -110,19 +112,47 @@ describeWithPostgres('object listings', ({ connectionString }) => {
     });
 
     expect(details).toMatchObject({
-      basic: { schema: 'inv', name: 'hidden', type: 'table' },
+      basic: { schema: 'inv', name: 'hidden', type: 'table', privileges: [] },
       columns: [
         { column: 'id', data_type: 'integer', is_nullable: 'NO', default: "nextval('inv.hidden_id_seq'::regclass)" },
         { column: 'code', data_type: 'character varying(12)', is_nullable: 'NO', default: "'x'::character varying" },
         { column: 'tags', data_type: 'text[]', is_nullable: 'YES', default: null },
         { column: 'a', data_type: 'integer', is_nullable: 'YES', default: null },
         { column: 'b', data_type: 'integer', is_nullable: 'YES', default: null },
+        { column: 'r', data_type: 'inv.required_int', is_nullable: 'NO', default: null },
       ],
       constraints: [
+        { name: 'hidden_a_check', type: 'CHECK', columns: ['a'] },
         { name: 'hidden_ab_key', type: 'UNIQUE', columns: ['b', 'a'] },
         { name: 'hidden_pkey', type: 'PRIMARY KEY', columns: ['id'] },
       ],
     });
+  });
+
+  test('get_object_details gives a table its privileges and an object of another kind nothing', async () => {
+    const readable = await call('get_object_details', {
+      schema_name: 'inv',
+      object_name: 'readable',
+      object_type: 'table',
+    });
+    const view = await call('get_object_details', { schema_name: 'inv', object_name: 'v', object_type: 'view' });
+    const tableAsView = await call('get_object_details', {
+      schema_name: 'inv',
+      object_name: 'hidden',
+      object_type: 'view',
+    });
+
+    expect(readable).toEqual({
+      basic: { schema: 'inv', name: 'readable', type: 'table', privileges: ['SELECT'] },
+      columns: [{ column: 'id', data_type: 'integer', is_nullable: 'YES', default: null }],
+      constraints: [],
+      indexes: [],
+    });
+    expect(view).toMatchObject({
+      basic: { schema: 'inv', name: 'v', type: 'view', privileges: [] },
+      columns: [{ column: 'id', data_type: 'integer' }],
+    });
+    expect(tableAsView).toEqual({});
   });
 
   test('get_object_details shows a sequence the role cannot access', async () => {

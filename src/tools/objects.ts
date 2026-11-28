@@ -20,7 +20,16 @@ function privilegesSql(check: string, oid: string, privileges: readonly string[]
 }
 
 const SCHEMA_PRIVILEGES = privilegesSql('has_schema_privilege', 'n.oid', ['USAGE', 'CREATE']);
-const TABLE_PRIVILEGES = privilegesSql('has_table_privilege', 'c.oid', ['SELECT', 'INSERT', 'UPDATE', 'DELETE']);
+// MAINTAIN (PostgreSQL 17) is left out: has_table_privilege rejects it on older servers.
+const TABLE_PRIVILEGES = privilegesSql('has_table_privilege', 'c.oid', [
+  'SELECT',
+  'INSERT',
+  'UPDATE',
+  'DELETE',
+  'TRUNCATE',
+  'REFERENCES',
+  'TRIGGER',
+]);
 const SEQUENCE_PRIVILEGES = privilegesSql('has_sequence_privilege', 'c.oid', ['USAGE', 'SELECT', 'UPDATE']);
 
 export async function listSchemas(sqlDriver: SqlExecutor): Promise<CallToolResult> {
@@ -37,6 +46,8 @@ export async function listSchemas(sqlDriver: SqlExecutor): Promise<CallToolResul
                 END AS schema_type,
                 ${SCHEMA_PRIVILEGES} AS privileges
             FROM pg_catalog.pg_namespace AS n
+            -- TOAST and per-session temporary schemas hold no objects to work with.
+            WHERE n.nspname NOT LIKE 'pg\\_toast%' AND n.nspname NOT LIKE 'pg\\_temp\\_%'
             ORDER BY schema_type, schema_name
             `
   );
@@ -74,13 +85,6 @@ interface ExtensionInfo {
   relocatable: boolean;
 }
 
-const toTableSummary = (row: Row): TableSummary => ({
-  schema: cell.text(row, 'table_schema'),
-  name: cell.text(row, 'table_name'),
-  type: cell.text(row, 'table_type'),
-  privileges: cell.textArray(row, 'privileges'),
-});
-
 const toSequenceSummary = (row: Row): SequenceSummary => ({
   schema: cell.text(row, 'sequence_schema'),
   name: cell.text(row, 'sequence_name'),
@@ -108,27 +112,41 @@ interface ObjectKind {
 /**
  * Tables and views differ only in their `pg_class.relkind` values and the `type` label, which keeps the
  * information_schema `table_type` names. Partitioned tables count as tables; materialized views and foreign tables are
- * not listed.
+ * neither, so they are not listed and have no details.
  */
-function tableKind(objectType: 'table' | 'view', tableType: string, relkinds: string): ObjectKind {
-  return {
-    async list(sqlDriver, schemaName) {
-      const rows = await SafeSqlDriver.executeParamQuery(
-        sqlDriver,
-        `
-                SELECT n.nspname AS table_schema, c.relname AS table_name, {} AS table_type,
-                       ${TABLE_PRIVILEGES} AS privileges
+function tableKind(objectType: 'table' | 'view', tableType: string, relkinds: readonly string[]): ObjectKind {
+  const select = `
+                SELECT c.oid, n.nspname AS table_schema, c.relname AS table_name, ${TABLE_PRIVILEGES} AS privileges
                 FROM pg_catalog.pg_class AS c
                 JOIN pg_catalog.pg_namespace AS n ON n.oid = c.relnamespace
-                WHERE n.nspname = {} AND c.relkind IN (${relkinds})
-                ORDER BY c.relname
-                `,
-        [tableType, schemaName]
-      );
-      return rows.map(toTableSummary);
+                WHERE c.relkind IN (${relkinds.map((kind) => `'${kind}'`).join(', ')}) AND n.nspname = {}`;
+  const toSummary = (row: Row): TableSummary => ({
+    schema: cell.text(row, 'table_schema'),
+    name: cell.text(row, 'table_name'),
+    type: tableType,
+    privileges: cell.textArray(row, 'privileges'),
+  });
+
+  return {
+    async list(sqlDriver, schemaName) {
+      const rows = await SafeSqlDriver.executeParamQuery(sqlDriver, `${select} ORDER BY c.relname`, [schemaName]);
+      return rows.map(toSummary);
     },
-    details: (sqlDriver, schemaName, objectName) =>
-      tableDetails(sqlDriver, schemaName, objectName, objectType, relkinds),
+    async details(sqlDriver, schemaName, objectName) {
+      const rows = await SafeSqlDriver.executeParamQuery(sqlDriver, `${select} AND c.relname = {}`, [
+        schemaName,
+        objectName,
+      ]);
+      const [row] = rows;
+      if (!row) {
+        return {};
+      }
+      const { privileges } = toSummary(row);
+      return {
+        basic: { schema: schemaName, name: objectName, type: objectType, privileges },
+        ...(await tableContents(sqlDriver, cell.integer(row, 'oid'))),
+      };
+    },
   };
 }
 
@@ -195,8 +213,8 @@ const extensionKind: ObjectKind = {
 };
 
 const objectKinds: Record<string, ObjectKind> = {
-  table: tableKind('table', 'BASE TABLE', `'r', 'p'`),
-  view: tableKind('view', 'VIEW', `'v'`),
+  table: tableKind('table', 'BASE TABLE', ['r', 'p']),
+  view: tableKind('view', 'VIEW', ['v']),
   sequence: sequenceKind,
   extension: extensionKind,
 };
@@ -221,33 +239,25 @@ export async function listObjects(
   return await withObjectKind(objectType, (kind) => kind.list(sqlDriver, schemaName));
 }
 
-async function tableDetails(
-  sqlDriver: SqlExecutor,
-  schemaName: string,
-  objectName: string,
-  objectType: 'table' | 'view',
-  relkinds: string
-): Promise<unknown> {
-  // The relation's oid, or no row when it does not exist as this kind.
-  const relation = `
-                SELECT c.oid FROM pg_catalog.pg_class AS c
-                JOIN pg_catalog.pg_namespace AS n ON n.oid = c.relnamespace
-                WHERE n.nspname = {} AND c.relname = {} AND c.relkind IN (${relkinds})`;
-
-  // A generated column's expression is in pg_attrdef too, but it is not a default.
+/** The columns, constraints and indexes of the table or view with this oid. */
+async function tableContents(sqlDriver: SqlExecutor, oid: number) {
+  // A generated column's expression is in pg_attrdef too, but it is not a default. A column of a NOT NULL domain
+  // is not nullable, as information_schema reports it.
   const colRows = await SafeSqlDriver.executeParamQuery(
     sqlDriver,
     `
                 SELECT a.attname AS column_name,
                        format_type(a.atttypid, a.atttypmod) AS data_type,
-                       CASE WHEN a.attnotnull THEN 'NO' ELSE 'YES' END AS is_nullable,
+                       CASE WHEN a.attnotnull OR (t.typtype = 'd' AND t.typnotnull) THEN 'NO' ELSE 'YES' END
+                           AS is_nullable,
                        CASE WHEN a.attgenerated = '' THEN pg_get_expr(d.adbin, d.adrelid) END AS column_default
                 FROM pg_catalog.pg_attribute AS a
+                JOIN pg_catalog.pg_type AS t ON t.oid = a.atttypid
                 LEFT JOIN pg_catalog.pg_attrdef AS d ON d.adrelid = a.attrelid AND d.adnum = a.attnum
-                WHERE a.attrelid = (${relation}) AND a.attnum > 0 AND NOT a.attisdropped
+                WHERE a.attrelid = {}::oid AND a.attnum > 0 AND NOT a.attisdropped
                 ORDER BY a.attnum
                 `,
-    [schemaName, objectName]
+    [oid]
   );
   const columns = colRows.map((r) => ({
     column: cell.text(r, 'column_name'),
@@ -275,10 +285,10 @@ async function tableDetails(
                            ORDER BY array_position(con.conkey, a.attnum)
                        ) AS columns
                 FROM pg_catalog.pg_constraint AS con
-                WHERE con.conrelid = (${relation}) AND con.contype IN ('p', 'u', 'f', 'c', 'x')
+                WHERE con.conrelid = {}::oid AND con.contype IN ('p', 'u', 'f', 'c', 'x')
                 ORDER BY con.conname
                 `,
-    [schemaName, objectName]
+    [oid]
   );
   const constraints = conRows.map((r) => ({
     name: cell.text(r, 'constraint_name'),
@@ -289,23 +299,20 @@ async function tableDetails(
   const idxRows = await SafeSqlDriver.executeParamQuery(
     sqlDriver,
     `
-                SELECT indexname, indexdef
-                FROM pg_indexes
-                WHERE schemaname = {} AND tablename = {}
+                SELECT i.relname AS indexname, pg_get_indexdef(i.oid) AS indexdef
+                FROM pg_catalog.pg_index AS x
+                JOIN pg_catalog.pg_class AS i ON i.oid = x.indexrelid
+                WHERE x.indrelid = {}::oid
+                ORDER BY i.relname
                 `,
-    [schemaName, objectName]
+    [oid]
   );
   const indexes = idxRows.map((r) => ({
     name: cell.text(r, 'indexname'),
     definition: cell.text(r, 'indexdef'),
   }));
 
-  return {
-    basic: { schema: schemaName, name: objectName, type: objectType },
-    columns,
-    constraints,
-    indexes,
-  };
+  return { columns, constraints, indexes };
 }
 
 export async function getObjectDetails(

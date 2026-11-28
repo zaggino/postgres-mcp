@@ -10,6 +10,7 @@ test('parseArrayLiteral splits on the given delimiter, so box[] elements keep th
   expect(() => parseArrayLiteral('{"a', ',', text)).toThrow('Malformed array literal');
   expect(parseArrayLiteral('{}', ',', text)).toEqual([]);
   expect(parseArrayLiteral('{ a , b }', ',', text)).toEqual(['a', 'b']);
+  expect(parseArrayLiteral('{\u00A0x\u3000}', ',', text)).toEqual(['\u00A0x\u3000']);
 });
 
 test('parseArrayLiteral reads quoted escapes, NULL versus "NULL", and ignores a dimension prefix', () => {

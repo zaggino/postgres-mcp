@@ -114,6 +114,8 @@ const cases: ValueCase[] = [
   { expr: 'ARRAY[1,2]::vt_int_list', expected: '[{"v":[1,2]}]' },
   { expr: 'ARRAY[1,2]::vt_posint[]', expected: '[{"v":[1,2]}]' },
   { expr: "ARRAY['(3,4),(1,2)'::vt_box]", expected: '[{"v":["(3,4),(1,2)"]}]' },
+  // int2vector is an array type (typcategory 'A') written space-separated, so it stays the text Postgres sent.
+  { expr: "'1 2'::int2vector", expected: '[{"v":"1 2"}]' },
   { expr: "ARRAY[ROW(1,'x')::vt_composite]", expected: '[{"v":["(1,x)"]}]' },
   { expr: "ARRAY['[(0,0),(1,1)]'::lseg]", expected: '[{"v":["[(0,0),(1,1)]"]}]' },
   { expr: "ARRAY['x',NULL,'NULL']", expected: '[{"v":["x",null,"NULL"]}]' },

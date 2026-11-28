@@ -308,3 +308,7 @@ With `POSTGRES_MCP_INCLUDE_LANGFUSE_TRACE=true`, `_langfuse_trace` is part of a 
 ## 2026-11-28 · Minor · Refactor · The driver has two row paths
 
 `ClientLike` has `query` (object rows) and `queryArrays` (array rows, `execute_sql` only), with `QueryResultLike`/`ArrayResultLike` and a fake pool that tells the shapes apart (`tests/support/fake-pool.ts`). Make pg array row mode the only wire representation: `executeTable` becomes the one primitive and `executeResultSet` builds object rows from it (last duplicate wins, as pg does), which removes `queryArrays`, `QueryResultLike` and the shape sniffing in the fake pool. Not tagged breaking.
+
+## 2026-11-28 · Major · Bug · A failed array-type lookup reports an error for a committed `execute_sql` write
+
+`decodeArrayColumns` (`src/sql/array-types.ts`) runs its `pg_type` lookup after `executeTable` has committed the statement, and rethrows a cancellation or timeout of that lookup. An unrestricted `INSERT ... RETURNING my_enum[]` that commits and then has its lookup cancelled or timed out returns `isError`, although the write happened, so a caller may retry it. Run the lookup on the same client before COMMIT (a post-query hook in `executeWithClient` in `src/sql/sql-driver.ts`), so an error always means nothing committed.

@@ -14,6 +14,9 @@ function arrayOf(convert: TextParser): TextParser {
   return (value) => parseArrayLiteral(value, ',', convert);
 }
 
+/** The whitespace Postgres skips around array elements: ASCII only. */
+const ARRAY_SPACE = ' \t\n\r\v\f';
+
 /**
  * A Postgres array literal as nested JS arrays, for element types pg has no array parser for. Ignores a leading
  * `[l:u]=` dimension decoration; `convert` is applied to every element that is not NULL (an unquoted NULL). Throws on
@@ -25,8 +28,11 @@ export function parseArrayLiteral(text: string, delimiter: string, convert: Text
   const fail = (): never => {
     throw new Error(`Malformed array literal: ${text}`);
   };
+  // Postgres quotes an element only for ASCII whitespace (array_isspace), so only that is insignificant here; an
+  // unquoted element may start or end with other Unicode spaces that belong to it.
+  const isSpace = (char: string) => ARRAY_SPACE.includes(char);
   const skipSpace = () => {
-    while (pos < text.length && /\s/u.test(text.charAt(pos))) {
+    while (pos < text.length && isSpace(text.charAt(pos))) {
       pos += 1;
     }
   };
@@ -55,7 +61,11 @@ export function parseArrayLiteral(text: string, delimiter: string, convert: Text
       out += text.charAt(pos);
       pos += 1;
     }
-    return out.trim();
+    let { length } = out;
+    while (length > 0 && isSpace(out.charAt(length - 1))) {
+      length -= 1;
+    }
+    return out.slice(0, length);
   };
   const readElement = (): unknown => {
     skipSpace();

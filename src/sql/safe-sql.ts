@@ -13,7 +13,7 @@ import type { Identifier } from './literal.ts';
 import { paramSqlToQuery } from './literal.ts';
 import type { RawStmtJson } from './pg-ast.ts';
 import { asWrappedNode, parseSql, SqlParseError } from './pg-ast.ts';
-import type { DbConnPool, ResultSet, Row, Table } from './sql-driver.ts';
+import type { DbConnPool, QueryOptions, ResultSet, Row, Table } from './sql-driver.ts';
 import { QueryTimeoutError } from './sql-driver.ts';
 
 const PG_CATALOG_PATTERN = /^pg_catalog\.(?<name>.+)$/u;
@@ -35,7 +35,12 @@ export interface SqlExecutor {
   /** The connection pool behind the executor, when it has one; keys per-connection caches. */
   readonly pool?: DbConnPool;
   /** The last statement's columns and rows; no columns means it returned no result set. */
-  executeResultSet: (query: string, params?: readonly unknown[] | null, forceReadonly?: boolean) => Promise<ResultSet>;
+  executeResultSet: (
+    query: string,
+    params?: readonly unknown[] | null,
+    forceReadonly?: boolean,
+    options?: QueryOptions
+  ) => Promise<ResultSet>;
   /** Like executeResultSet without parameters, with rows as arrays so duplicate column names keep every value. */
   executeTable: (query: string, forceReadonly?: boolean) => Promise<Table>;
 }
@@ -254,13 +259,20 @@ export class SafeSqlDriver implements SqlExecutor {
   }
 
   // The third argument is accepted for interface compatibility but ignored:
-  // restricted mode always runs read-only.
+  // restricted mode always runs read-only. A cleanup statement passes the same checks as the query.
   async executeResultSet(
     query: string,
     params: readonly unknown[] | null = null,
-    _forceReadonly = true
+    _forceReadonly = true,
+    { cleanup }: QueryOptions = {}
   ): Promise<ResultSet> {
-    return await this.#restricted(query, (prefixed) => this.sqlDriver.executeResultSet(prefixed, params, true));
+    if (cleanup === undefined) {
+      return await this.#restricted(query, (prefixed) => this.sqlDriver.executeResultSet(prefixed, params, true));
+    }
+    await validateQuery(cleanup);
+    return await this.#restricted(query, (prefixed) =>
+      this.sqlDriver.executeResultSet(prefixed, params, true, { cleanup: `${SQL_COMMENT_PREFIX} ${cleanup}` })
+    );
   }
 
   async executeTable(query: string): Promise<Table> {

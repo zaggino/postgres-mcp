@@ -127,7 +127,7 @@ test('extract columns from a query with JOINs', async () => {
   });
 });
 
-test('generate candidates creates single-column candidates with estimated sizes', async () => {
+test('generate candidates creates single-column candidates', async () => {
   const driver = createDriver(
     sequential([
       // information_schema.columns
@@ -139,12 +139,6 @@ test('generate candidates creates single-column candidates with estimated sizes'
         avg_width: 30,
         potential_long_text: true,
       }),
-      // create index users.name
-      rows({ indexrelid: 123 }),
-      // hypopg_list_indexes
-      rows({ index_name: 'postgres_mcp_idx_users_name_1', index_size: 81_920 }),
-      // hypopg_reset
-      [],
     ])
   );
   const dta = createAdvisor(driver);
@@ -153,7 +147,6 @@ test('generate candidates creates single-column candidates with estimated sizes'
   const candidates = await dta.generateCandidates(queries, new Set());
 
   expect(tableColumns(candidates)).toContainEqual(['users', ['name']]);
-  expect(candidates[0]?.estimatedSizeBytes).toBe(10 * 8192);
 });
 
 test('analyze workload recommends indexes for the workload tables', async () => {
@@ -488,15 +481,6 @@ test('basic workload analysis recommends indexes for the queried columns', async
             potential_long_text: false,
           }
         ),
-        // hypopg_create_index (for users.name, orders.user_id)
-        rows({ indexrelid: 1554 }, { indexrelid: 1555 }),
-        // hypopg_list_indexes
-        rows(
-          { index_name: 'postgres_mcp_idx_users_name_1', index_size: 8000 },
-          { index_name: 'postgres_mcp_idx_orders_user_id_1', index_size: 4000 }
-        ),
-        // hypopg_reset
-        [],
         // EXPLAIN without indexes
         rows({ 'QUERY PLAN': [{ Plan: { 'Total Cost': 100 } }] }), // users.name
         rows({ 'QUERY PLAN': [{ Plan: { 'Total Cost': 150 } }] }), // orders.user_id
@@ -514,8 +498,6 @@ test('basic workload analysis recommends indexes for the queried columns', async
         // EXPLAIN with users.name and orders.user_id indexes
         rows({ 'QUERY PLAN': [{ Plan: { 'Total Cost': 50 } }] }), // users.name
         rows({ 'QUERY PLAN': [{ Plan: { 'Total Cost': 75 } }] }), // orders.user_id
-        // hypopg_reset (final cleanup)
-        [],
       ])
     ),
     {

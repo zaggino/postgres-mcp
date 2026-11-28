@@ -331,7 +331,17 @@ export function createPoolFactory(connectTimeoutMs = CONNECT_TIMEOUT_MS): PoolFa
 
 export const defaultPoolFactory: PoolFactory = createPoolFactory();
 
-interface ExecutionOptions {
+/** Per-call options of `SqlDriver.executeResultSet`. */
+export interface QueryOptions {
+  /**
+   * A statement run on the same connection once the call's transaction has ended, whether the call succeeded or failed,
+   * to undo session state the call left behind (such as hypopg's hypothetical indexes). If it fails, the connection is
+   * closed instead of returned to the pool; its failure never replaces the call's own result or error.
+   */
+  cleanup?: string;
+}
+
+interface ExecutionOptions extends QueryOptions {
   forceReadonly: boolean;
   statementTimeoutSeconds: number;
   signal: AbortSignal | undefined;
@@ -386,17 +396,31 @@ async function runUserQuery<R>(
   }
 }
 
+/** Runs the cleanup statement in a transaction of the call's kind; false if it failed. */
+async function runCleanup(client: ClientLike, cleanup: string, forceReadonly: boolean): Promise<boolean> {
+  try {
+    await client.query(forceReadonly ? 'BEGIN TRANSACTION READ ONLY' : 'BEGIN');
+    await client.query(cleanup);
+    await client.query(forceReadonly ? 'ROLLBACK' : 'COMMIT');
+    return true;
+  } catch (error) {
+    logLine(`Error running cleanup, closing the connection: ${errorMessage(error)}`);
+    return false;
+  }
+}
+
 /**
- * Runs the query in its own transaction on a checked-out client and releases the client. The client goes back to the
- * pool unless the connection may be unusable: a connection-level failure, a failed ROLLBACK, or a cancel after the
- * statement was sent (a late cancel request could hit the backend's next statement).
+ * Runs the query in its own transaction on a checked-out client, then the cleanup statement if any, and releases the
+ * client. The client goes back to the pool unless the connection may be unusable or still holds the call's session
+ * state: a connection-level failure, a failed ROLLBACK, a failed cleanup, or a cancel after the statement was sent (a
+ * late cancel request could hit the backend's next statement).
  */
 async function executeWithClient<R>(
   client: ClientLike,
   run: (client: ClientLike) => Promise<R[]>,
   options: ExecutionOptions
 ): Promise<R | undefined> {
-  const { forceReadonly, statementTimeoutSeconds, signal } = options;
+  const { forceReadonly, statementTimeoutSeconds, signal, cleanup } = options;
   // node-postgres runs in autocommit, so a transaction is opened explicitly
   // for every query to keep the closing COMMIT/ROLLBACK meaningful.
   let transactionStarted = false;
@@ -443,6 +467,10 @@ async function executeWithClient<R>(
     }
     throw mapped;
   } finally {
+    // A destroyed connection takes its session state with it, so the cleanup runs only on one going back to the pool.
+    if (reusable && cleanup !== undefined) {
+      reusable = await runCleanup(client, cleanup, forceReadonly);
+    }
     client.release(!reusable);
   }
 }
@@ -613,10 +641,16 @@ export class SqlDriver {
     return this.conn;
   }
 
-  async executeResultSet(query: string, params?: readonly unknown[] | null, forceReadonly = false): Promise<ResultSet> {
+  async executeResultSet(
+    query: string,
+    params?: readonly unknown[] | null,
+    forceReadonly = false,
+    options: QueryOptions = {}
+  ): Promise<ResultSet> {
     const last = await this.#execute(
       (client) => (params && params.length > 0 ? client.query(query, params) : client.query(query)),
-      forceReadonly
+      forceReadonly,
+      options
     );
     return {
       columns: last ? last.fields.map((field) => field.name) : [],
@@ -633,13 +667,18 @@ export class SqlDriver {
     };
   }
 
-  async #execute<R>(run: (client: ClientLike) => Promise<R[]>, forceReadonly: boolean): Promise<R | undefined> {
+  async #execute<R>(
+    run: (client: ClientLike) => Promise<R[]>,
+    forceReadonly: boolean,
+    options: QueryOptions = {}
+  ): Promise<R | undefined> {
     // Checking before connecting avoids opening a connection for a call that is already cancelled.
     throwIfCancelled(this.signal);
     const conn = this.conn ?? this.connect();
     const client = await this.#checkout(conn);
     try {
       const result = await executeWithClient(client, run, {
+        ...options,
         forceReadonly,
         statementTimeoutSeconds: this.statementTimeoutSeconds,
         signal: this.signal,

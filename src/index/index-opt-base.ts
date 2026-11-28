@@ -309,9 +309,6 @@ export abstract class IndexTuningBase implements DtaTracer {
 
     const recommendations = await this.generateRecommendations(queryWeights);
     session.recommendations = await this.formatRecommendations(queryWeights, recommendations);
-
-    // Reset HypoPG only once at the end
-    await queryRows(this.sqlDriver, 'SELECT hypopg_reset();');
     return session;
   }
 

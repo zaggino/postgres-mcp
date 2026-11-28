@@ -37,6 +37,19 @@ async function blockedWith(message: string, ...queries: string[]): Promise<true 
   return executeResultSet.mock.calls.length === 0 || 'driver was called';
 }
 
+it('validates and prefixes a cleanup statement like the query', async () => {
+  const { safeDriver, executeResultSet } = setup();
+
+  await safeDriver.executeResultSet('SELECT 1', null, true, { cleanup: 'SELECT hypopg_reset()' });
+  await expect(
+    safeDriver.executeResultSet('SELECT 1', null, true, { cleanup: "SELECT pg_read_file('x')" })
+  ).rejects.toThrow('Function pg_read_file is not allowed');
+
+  expect(executeResultSet.mock.calls).toEqual([
+    [`${PREFIX}SELECT 1`, null, true, { cleanup: `${PREFIX}SELECT hypopg_reset()` }],
+  ]);
+});
+
 function isBlocked(...queries: string[]): Promise<true | string> {
   return blockedWith('Error validating query', ...queries);
 }

@@ -13,6 +13,7 @@ import type { Row } from '../sql/sql-driver.ts';
 
 const BIND_VARIABLE_PATTERN = /\$\d+/u;
 const LIKE_PATTERN = /\bLIKE\b/iu;
+const HYPOPG_RESET = 'SELECT hypopg_reset()';
 
 /** The part of the index advisor the explain tool needs for trace logging. */
 export interface DtaTracer {
@@ -196,7 +197,7 @@ export class ExplainPlanTool {
   ): Promise<unknown> {
     try {
       // Create the indexes query
-      let createIndexesQuery = 'SELECT hypopg_reset();';
+      let createIndexesQuery = `${HYPOPG_RESET};`;
       if (indexes.length > 0) {
         createIndexesQuery += SafeSqlDriver.paramSqlToQuery(
           'SELECT hypopg_create_index({});'.repeat(indexes.length),
@@ -214,7 +215,13 @@ export class ExplainPlanTool {
       }
 
       const explainPlanQuery = `${createIndexesQuery}EXPLAIN (${explainOptions.join(', ')}) ${queryText}`;
-      const planResult = await queryRows(this.sqlDriver, explainPlanQuery);
+      // hypopg's indexes live in the backend, not the transaction: reset them on the same connection afterwards.
+      const { rows: planResult } = await this.sqlDriver.executeResultSet(
+        explainPlanQuery,
+        null,
+        false,
+        indexes.length > 0 ? { cleanup: HYPOPG_RESET } : {}
+      );
 
       // The tracer is mandatory on every path that reaches the trace calls
       const trace = (message: string): void => {

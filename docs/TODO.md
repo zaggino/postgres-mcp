@@ -263,7 +263,7 @@ Replace the tuples with `{ query, stmt, weight }`, `{ indexes, cost }` and `{ qu
 
 ## 2026-11-28 · Minor · Refactor · `SqlExecutor` carries parameters only `SafeSqlDriver` uses
 
-`executeResultSet(query, params?, forceReadonly?)` and `executeTable(query, forceReadonly?)` are the public seam, but only `SafeSqlDriver` passes `params` and `forceReadonly` to its inner driver, and `SafeSqlDriver` ignores the `forceReadonly` it receives. Type `SafeSqlDriver`'s inner driver as the concrete driver contract and shrink the public seam to `executeResultSet(query)` and `executeTable(query)`. Also move the static `SafeSqlDriver.executeParamQuery`, which works on any executor, to a free function next to `queryRows`.
+`executeResultSet(query, params?, forceReadonly?, options?)` and `executeTable(query, forceReadonly?)` are the public seam, but only `SafeSqlDriver` passes `params` and `forceReadonly` to its inner driver, and `SafeSqlDriver` ignores the `forceReadonly` it receives. Type `SafeSqlDriver`'s inner driver as the concrete driver contract and shrink the public seam to `executeResultSet(query, options?)` (`options.cleanup` is used by the explain tool) and `executeTable(query)`. Also move the static `SafeSqlDriver.executeParamQuery`, which works on any executor, to a free function next to `queryRows`.
 
 ## 2026-11-28 · Minor · Bug · One unreadable sequence fails the whole sequence check
 
@@ -272,10 +272,6 @@ The per-sequence `SELECT … FROM <sequence>` in `src/database-health/sequence-h
 ## 2026-11-28 · Minor · Refactor · Replication health keeps branches for servers before PostgreSQL 10
 
 `ReplicationCalc` (`src/database-health/replication-calc.ts`) reads `server_version_num` itself and keeps `pg_last_xlog_*` and pre-9.4 slot branches. Decide the oldest supported server, delete the dead branches, and use `getPostgresVersion` (`src/sql/extension-utils.ts`) if a version check remains.
-
-## 2026-11-28 · Major · Bug · Hypothetical indexes stay on pooled connections
-
-`generateExplainPlanWithHypotheticalIndexes` (`src/explain/explain-plan.ts`) runs `hypopg_reset(); hypopg_create_index(...); EXPLAIN ...` as one statement and leaves the indexes on that backend, and the index advisor's closing `hypopg_reset()` (`analyzeWorkload` in `src/index/index-opt-base.ts`) is a separate checkout from a pool of five, so it can reach a different backend; a failed analysis does not reset at all. A later plain `explain_query`, `execute_sql` `EXPLAIN` or advisor run on that backend then plans against indexes that do not exist. Reset on the same client that created them, for example by letting the driver run the create, `EXPLAIN` and reset on one checkout and return the `EXPLAIN` result rather than the last one.
 
 ## 2026-11-28 · Minor · Bug · A `pg_stat_statements` that is installed but not preloaded passes the extension check
 
@@ -288,10 +284,6 @@ With `POSTGRES_MCP_INCLUDE_LANGFUSE_TRACE=true`, `_langfuse_trace` is part of a 
 ## 2026-11-28 · Minor · Bug · A zero workload cost is reported as a base cost of 1
 
 `generateRecommendations` in `src/index/index-opt-base.ts` computes the base cost as `evaluateConfigurationCost(...) || 1`, so a workload the planner costs at 0 reports `base_cost: 1` in the advisor's `benefit_*` objects and summary, and its improvement multiple is computed against that 1. `costBenefit` (`src/index/advisor-result.ts`) already reports a zero cost as a null multiple; drop the fallback so the real cost reaches the output.
-
-## 2026-11-28 · Minor · Performance · The advisor computes hypopg index sizes it never reads
-
-`storeHypotheticalSizes` in `src/index/dta-calc.ts` runs a batched `hypopg_create_index`, a `hypopg_relation_size` read and a `hypopg_reset` per analysis and writes the size onto each candidate, but the greedy search and the result both size indexes with `estimateIndexSize` (the `pg_stats` formula). Either report the hypopg size as `index_size_bytes` or delete `storeHypotheticalSizes`.
 
 ## 2026-11-28 · Minor · Refactor · The outputSchema rule is held by convention, not types
 

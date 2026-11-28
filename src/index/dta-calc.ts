@@ -5,7 +5,7 @@ import * as cell from '../sql/cells.ts';
 import { literal } from '../sql/literal.ts';
 import { AstNode, loadParser, parseSqlSync } from '../sql/pg-ast.ts';
 import type { SqlExecutor } from '../sql/safe-sql.ts';
-import { SafeSqlDriver, queryRows } from '../sql/safe-sql.ts';
+import { queryRows } from '../sql/safe-sql.ts';
 import type { Row } from '../sql/sql-driver.ts';
 import type { IndexConfiguration, QueryWeight } from './index-opt-base.ts';
 import { candidateStr, IndexRecommendation, IndexTuningBase } from './index-opt-base.ts';
@@ -244,7 +244,6 @@ export class DatabaseTuningAdvisor extends IndexTuningBase {
     this.dtaTrace(`Filtered to ${filteredCandidates.length} after removing existing indexes.`);
     this.dtaTrace(`Filtered to ${conditionFiltered1.length} after removing unused columns.`);
     this.dtaTrace(`Filtered to ${conditionFiltered.length} after removing long text columns.`);
-    await this.storeHypotheticalSizes(conditionFiltered);
     return conditionFiltered;
   }
 
@@ -265,34 +264,6 @@ export class DatabaseTuningAdvisor extends IndexTuningBase {
       }
     }
     return tableColumnsUsage;
-  }
-
-  /** Batch create all hypothetical indexes and store their size estimates. */
-  private async storeHypotheticalSizes(candidates: readonly IndexRecommendation[]): Promise<void> {
-    if (candidates.length === 0) {
-      return;
-    }
-    const query = 'SELECT hypopg_create_index({});'.repeat(candidates.length);
-    await SafeSqlDriver.executeParamQuery(
-      this.sqlDriver,
-      query,
-      candidates.map((idx) => idx.definition)
-    );
-
-    // Get estimated sizes without resetting indexes yet
-    const result = await queryRows(
-      this.sqlDriver,
-      'SELECT index_name, hypopg_relation_size(indexrelid) as index_size FROM hypopg_list_indexes;'
-    );
-    const indexMap = new Map(result.map((r) => [cell.text(r, 'index_name'), cell.integer(r, 'index_size')]));
-    for (const idx of candidates) {
-      const size = indexMap.get(idx.name);
-      if (size !== undefined) {
-        idx.estimatedSizeBytes = size;
-      }
-    }
-
-    await queryRows(this.sqlDriver, 'SELECT hypopg_reset();');
   }
 
   /**

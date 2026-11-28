@@ -334,10 +334,11 @@ export const defaultPoolFactory: PoolFactory = createPoolFactory();
 /** Per-call options of `SqlExecutor.executeResultSet` and `queryRows`. */
 export interface QueryOptions {
   /**
-   * A statement run on the same connection once the call's transaction has ended, whether the call succeeded or failed,
-   * to undo session state the call left behind (such as hypopg's hypothetical indexes). If it fails, the connection is
-   * closed instead of returned to the pool; its failure never replaces the call's own result or error. It is not
-   * cancelled with the call, so it must be instant. Restricted mode validates and prefixes it like the query.
+   * A statement run on the same connection once the call's transaction has ended, if the call's query was sent, whether
+   * it succeeded or failed, to undo session state the call left behind (such as hypopg's hypothetical indexes). If it
+   * fails, the connection is closed instead of returned to the pool; its failure never replaces the call's own result
+   * or error. It is not cancelled with the call, so it must be instant. Restricted mode validates and prefixes it like
+   * the query.
    */
   cleanup?: string;
 }
@@ -404,12 +405,16 @@ function transactionStatements(forceReadonly: boolean): { begin: string; end: st
 
 /**
  * Runs the cleanup statement in a transaction of the call's kind, as one round trip; false if it failed. A failure
- * mid-batch leaves the transaction open, which is harmless because the connection is then closed.
+ * mid-batch leaves the transaction open, which is harmless because the connection is then closed. The line breaks end
+ * a trailing `--` comment in the cleanup, which would otherwise swallow the closing statement.
  */
-async function runCleanup(client: ClientLike, cleanup: string, forceReadonly: boolean): Promise<boolean> {
-  const { begin, end } = transactionStatements(forceReadonly);
+async function runCleanup(
+  client: ClientLike,
+  cleanup: string,
+  { begin, end }: { begin: string; end: string }
+): Promise<boolean> {
   try {
-    await client.query(`${begin}; ${cleanup}; ${end}`);
+    await client.query(`${begin};\n${cleanup}\n;${end}`);
     return true;
   } catch (error) {
     log('ERROR', `Error running cleanup, closing the connection: ${errorMessage(error)}`);
@@ -476,9 +481,10 @@ async function executeWithClient<R>(
     }
     throw mapped;
   } finally {
-    // A destroyed connection takes its session state with it, so the cleanup runs only on one going back to the pool.
-    if (reusable && cleanup !== undefined) {
-      reusable = await runCleanup(client, cleanup, forceReadonly);
+    // A destroyed connection takes its session state with it, and a call whose query was never sent left none, so the
+    // cleanup runs only after a sent query on a connection going back to the pool.
+    if (reusable && cleanup !== undefined && queryStartedAt !== null) {
+      reusable = await runCleanup(client, cleanup, { begin, end });
     }
     client.release(!reusable);
   }

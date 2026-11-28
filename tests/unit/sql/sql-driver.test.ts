@@ -88,11 +88,11 @@ test('a cleanup statement runs on the same connection after the call commits and
     'BEGIN',
     'SELECT 2',
     'COMMIT',
-    'BEGIN; SELECT reset(); COMMIT',
+    'BEGIN;\nSELECT reset()\n;COMMIT',
     'BEGIN TRANSACTION READ ONLY',
     'SELEC 1',
     'ROLLBACK',
-    'BEGIN TRANSACTION READ ONLY; SELECT reset(); ROLLBACK',
+    'BEGIN TRANSACTION READ ONLY;\nSELECT reset()\n;ROLLBACK',
   ]);
   expect(fake.releases).toEqual([undefined, false, false]);
 });
@@ -111,7 +111,7 @@ test('a failed cleanup statement destroys the connection and keeps the call resu
   const result = await driver.executeResultSet('SELECT 2', null, true, { cleanup: 'SELECT reset()' });
 
   expect(result.rows).toEqual(TWO_ROWS);
-  expect(fake.releases.at(-1)).toBe(true);
+  expect(fake.releases).toEqual([undefined, true]);
 });
 
 test('a lost connection destroys the client and makes the next call reconnect', async () => {

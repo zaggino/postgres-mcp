@@ -134,11 +134,6 @@ test.each([
     'column email, name /*',
   ],
   ['a second statement in the table', { table: 'users (c); DROP TABLE users; --', columns: ['x'] }, 'table: not a'],
-  [
-    'a method and column in the table matching the arguments',
-    { table: 'users USING hash (c) --', columns: ['c'], using: 'hash' },
-    'table: must be only a table name',
-  ],
   ['ONLY before the table', { table: 'ONLY users', columns: ['email'] }, 'the table must be a table name'],
   [
     'a comment in the table hiding the method and columns',

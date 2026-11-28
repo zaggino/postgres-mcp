@@ -24,7 +24,7 @@ const INDEX_STMT_FIELDS: ReadonlySet<string> = new Set([
   'whereClause',
   'unique',
 ]);
-const RELATION_FIELDS: ReadonlySet<string> = new Set(['schemaname', 'relname', 'inh', 'relpersistence', 'location']);
+const RELATION_FIELDS: ReadonlySet<string> = new Set(['schemaname', 'relname', 'inh', 'relpersistence']);
 const INDEX_ELEM_FIELDS: ReadonlySet<string> = new Set([
   'name',
   'expr',
@@ -54,14 +54,9 @@ function withoutLocations(value: unknown): unknown {
 }
 
 function indexElements(params: unknown): JsonObject[] {
-  if (params === undefined) {
-    return [];
-  }
-  if (!Array.isArray(params)) {
-    throw new TypeError('not a single CREATE INDEX');
-  }
-  return params.map((param) => {
-    const elem = asWrappedNode(withoutLocations(param));
+  const list: readonly unknown[] = Array.isArray(params) ? params : [];
+  return list.map((param) => {
+    const elem = asWrappedNode(param);
     if (elem?.type !== 'IndexElem' || !hasOnlyFields(elem.fields, INDEX_ELEM_FIELDS)) {
       throw new Error('an index element has options other than collation, operator class and ordering');
     }
@@ -71,7 +66,7 @@ function indexElements(params: unknown): JsonObject[] {
 
 /** A CREATE INDEX statement's parts, without source positions. */
 export interface IndexStmtParts {
-  relation: unknown;
+  relation: JsonObject;
   accessMethod: string;
   /** The IndexElem fields of each element. */
   elements: JsonObject[];
@@ -90,7 +85,7 @@ export interface IndexStmtParts {
 export function parseIndexStmt(sql: string): IndexStmtParts {
   const { stmts } = parseSqlSync(sql);
   const [raw] = stmts;
-  const stmt = stmts.length === 1 && raw ? asWrappedNode(raw.stmt) : undefined;
+  const stmt = stmts.length === 1 && raw ? asWrappedNode(withoutLocations(raw.stmt)) : undefined;
   const fields = stmt?.type === 'IndexStmt' && hasOnlyFields(stmt.fields, INDEX_STMT_FIELDS) ? stmt.fields : undefined;
   if (typeof fields?.accessMethod !== 'string') {
     throw new Error('not a single CREATE INDEX without storage options');
@@ -100,11 +95,11 @@ export function parseIndexStmt(sql: string): IndexStmtParts {
     throw new Error('the table must be a table name, optionally schema-qualified');
   }
   return {
-    relation: withoutLocations(relation),
+    relation,
     accessMethod: fields.accessMethod,
     elements: indexElements(fields.indexParams),
     including: indexElements(fields.indexIncludingParams),
-    whereClause: withoutLocations(fields.whereClause),
+    whereClause: fields.whereClause,
     unique: fields.unique === true,
   };
 }

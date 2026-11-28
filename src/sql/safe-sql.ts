@@ -69,9 +69,16 @@ function functionName(funcname: unknown): string {
     .toLowerCase();
 }
 
-function isStringConstant(value: unknown): boolean {
+/** The text of a string constant, or undefined when the value is not one. */
+function stringConstant(value: unknown): string | undefined {
   const node = asWrappedNode(value);
-  return node?.type === 'A_Const' && isJsonObject(node.fields.sval);
+  return node?.type === 'A_Const' && isJsonObject(node.fields.sval) && typeof node.fields.sval.sval === 'string'
+    ? node.fields.sval.sval
+    : undefined;
+}
+
+function isStringConstant(value: unknown): boolean {
+  return stringConstant(value) !== undefined;
 }
 
 function checkLikePattern(fields: JsonObject): void {
@@ -83,10 +90,7 @@ function checkLikePattern(fields: JsonObject): void {
 /** The string constant a call argument is, also when passed by name (`sql_order => '...'`), or undefined. */
 function constantStringArgument(arg: unknown): string | undefined {
   const node = asWrappedNode(arg);
-  const value = node?.type === 'NamedArgExpr' ? asWrappedNode(node.fields.arg) : node;
-  return value?.type === 'A_Const' && isJsonObject(value.fields.sval) && typeof value.fields.sval.sval === 'string'
-    ? value.fields.sval.sval
-    : undefined;
+  return stringConstant(node?.type === 'NamedArgExpr' ? node.fields.arg : arg);
 }
 
 /**

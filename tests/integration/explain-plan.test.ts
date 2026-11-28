@@ -240,7 +240,7 @@ describeWithPostgres('explain plan with a real database', (postgres) => {
 
     expect(result).toBeInstanceOf(ExplainPlanArtifact);
     const left = cell.single(await queryRows(sqlDriver, 'SELECT count(*)::int AS n FROM hypopg_list_indexes'));
-    // One call at a time reuses the pool's one connection, so the explain ran on this backend too.
+    // Calls run one at a time, so the pool keeps reusing the one connection it opened: the explain ran on this backend.
     await expect(backendPid()).resolves.toBe(pidBefore);
     expect(cell.integer(left, 'n')).toBe(0);
   });

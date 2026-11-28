@@ -18,6 +18,13 @@ function toResultSet(result: FakeResult): ResultSet {
   return result;
 }
 
+/** The query text of every call an `executeResultSet` spy received, in order. */
+export function sentQueries(executeResultSet: {
+  mock: { calls: readonly (readonly [string, ...unknown[]])[] };
+}): string[] {
+  return executeResultSet.mock.calls.map(([query]) => query);
+}
+
 /** An executor whose `executeResultSet` and `executeTable` are spies answering through `handler`. */
 export function fakeExecutor(handler: RowHandler) {
   const executeResultSet = vi.fn(

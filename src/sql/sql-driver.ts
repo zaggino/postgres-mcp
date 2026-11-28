@@ -331,12 +331,13 @@ export function createPoolFactory(connectTimeoutMs = CONNECT_TIMEOUT_MS): PoolFa
 
 export const defaultPoolFactory: PoolFactory = createPoolFactory();
 
-/** Per-call options of `SqlDriver.executeResultSet`. */
+/** Per-call options of `SqlExecutor.executeResultSet` and `queryRows`. */
 export interface QueryOptions {
   /**
    * A statement run on the same connection once the call's transaction has ended, whether the call succeeded or failed,
    * to undo session state the call left behind (such as hypopg's hypothetical indexes). If it fails, the connection is
-   * closed instead of returned to the pool; its failure never replaces the call's own result or error.
+   * closed instead of returned to the pool; its failure never replaces the call's own result or error. It is not
+   * cancelled with the call, so it must be instant. Restricted mode validates and prefixes it like the query.
    */
   cleanup?: string;
 }
@@ -401,13 +402,14 @@ function transactionStatements(forceReadonly: boolean): { begin: string; end: st
   return forceReadonly ? { begin: 'BEGIN TRANSACTION READ ONLY', end: 'ROLLBACK' } : { begin: 'BEGIN', end: 'COMMIT' };
 }
 
-/** Runs the cleanup statement in a transaction of the call's kind; false if it failed. */
+/**
+ * Runs the cleanup statement in a transaction of the call's kind, as one round trip; false if it failed. A failure
+ * mid-batch leaves the transaction open, which is harmless because the connection is then closed.
+ */
 async function runCleanup(client: ClientLike, cleanup: string, forceReadonly: boolean): Promise<boolean> {
   const { begin, end } = transactionStatements(forceReadonly);
   try {
-    await client.query(begin);
-    await client.query(cleanup);
-    await client.query(end);
+    await client.query(`${begin}; ${cleanup}; ${end}`);
     return true;
   } catch (error) {
     log('ERROR', `Error running cleanup, closing the connection: ${errorMessage(error)}`);

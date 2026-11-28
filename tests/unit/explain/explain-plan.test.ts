@@ -7,7 +7,7 @@ import { resetPostgresVersionCache } from '../../../src/sql/extension-utils.ts';
 import { IndexDefinition } from '../../../src/sql/index-definition.ts';
 import type { SqlExecutor } from '../../../src/sql/safe-sql.ts';
 import type { ResultSet, Row } from '../../../src/sql/sql-driver.ts';
-import { fakeExecutor } from '../../support/fake-executor.ts';
+import { fakeExecutor, sentQueries } from '../../support/fake-executor.ts';
 
 const bindParams = vi.hoisted(() => ({ replacement: '' }));
 
@@ -34,10 +34,6 @@ function createDriver(): {
 } {
   const driver = fakeExecutor(() => []);
   return { driver, executeResultSet: driver.executeResultSet };
-}
-
-function queries(executeResultSet: ReturnType<typeof vi.fn<ExecuteResultSet>>) {
-  return executeResultSet.mock.calls.map(([query]) => query);
 }
 
 const seqScanPlan = {
@@ -95,7 +91,7 @@ describe(ExplainPlanTool, () => {
     const result = await new ExplainPlanTool(driver).explain('SELECT * FROM users');
 
     expect(executeResultSet).toHaveBeenCalledOnce();
-    expect(queries(executeResultSet)[0]).toContain('EXPLAIN (FORMAT JSON) SELECT * FROM users');
+    expect(sentQueries(executeResultSet)[0]).toContain('EXPLAIN (FORMAT JSON) SELECT * FROM users');
     expect(result).toBeInstanceOf(ExplainPlanArtifact);
     expect(result).toMatchObject({
       value: JSON.stringify(seqScanPlan, null, 2),
@@ -128,7 +124,7 @@ describe(ExplainPlanTool, () => {
     const result = await new ExplainPlanTool(driver).explain('SELECT * FROM users WHERE id = $1');
 
     expect(result).toBeInstanceOf(ExplainPlanArtifact);
-    const explainCall = queries(executeResultSet).find((q) => q.includes('EXPLAIN'));
+    const explainCall = sentQueries(executeResultSet).find((q) => q.includes('EXPLAIN'));
     expect(explainCall).toContain('EXPLAIN (FORMAT JSON, GENERIC_PLAN) SELECT * FROM users WHERE id = $1');
   });
 
@@ -148,7 +144,7 @@ describe(ExplainPlanTool, () => {
     const result = await new ExplainPlanTool(driver).explain('SELECT * FROM users WHERE id = $1');
 
     expect(result).toBeInstanceOf(ExplainPlanArtifact);
-    const sent = queries(executeResultSet);
+    const sent = sentQueries(executeResultSet);
     expect(sent.some((q) => q.includes('server_version'))).toBe(true);
     const explainCall = sent.find((q) => q.includes('EXPLAIN'));
     expect(explainCall).toBeDefined();
@@ -171,7 +167,7 @@ describe(ExplainPlanTool, () => {
     const result = await new ExplainPlanTool(driver).explainAnalyze('SELECT * FROM users WHERE id = $1');
 
     expect(result).toBeInstanceOf(ExplainPlanArtifact);
-    const lastQuery = queries(executeResultSet).at(-1);
+    const lastQuery = sentQueries(executeResultSet).at(-1);
     expect(lastQuery).toContain('ANALYZE');
     expect(lastQuery).not.toContain('GENERIC_PLAN');
     expect(lastQuery).toContain('id = 42');
@@ -183,7 +179,7 @@ describe(ExplainPlanTool, () => {
 
     const result = await new ExplainPlanTool(driver).explainAnalyze('SELECT * FROM users');
 
-    expect(queries(executeResultSet).at(-1)).toContain('EXPLAIN (FORMAT JSON, ANALYZE) SELECT * FROM users');
+    expect(sentQueries(executeResultSet).at(-1)).toContain('EXPLAIN (FORMAT JSON, ANALYZE) SELECT * FROM users');
     expect(result).toBeInstanceOf(ExplainPlanArtifact);
     expect(result).toMatchObject({
       value: JSON.stringify(analyzedPlan, null, 2),
@@ -246,7 +242,7 @@ describe(ExplainPlanTool, () => {
     const result = await new ExplainPlanTool(driver).explain('SELECT * FROM users WHERE name LIKE $1');
 
     expect(result).toBeInstanceOf(ExplainPlanArtifact);
-    const sent = queries(executeResultSet);
+    const sent = sentQueries(executeResultSet);
     expect(sent.some((q) => q.includes('server_version'))).toBe(true);
     const explainCall = sent.find((q) => q.includes('EXPLAIN'));
     expect(explainCall).toBeDefined();
@@ -287,7 +283,7 @@ describe(ExplainPlanTool, () => {
     ]);
 
     expect(result).toBeInstanceOf(ExplainPlanArtifact);
-    const explainCalls = queries(executeResultSet).filter((q) => q.includes('EXPLAIN'));
+    const explainCalls = sentQueries(executeResultSet).filter((q) => q.includes('EXPLAIN'));
     expect(explainCalls).toHaveLength(1);
     const explainOptions = executeResultSet.mock.calls.find(([query]) => query.includes('EXPLAIN'))?.[3];
     expect(explainOptions).toEqual({ cleanup: 'SELECT hypopg_reset()' });

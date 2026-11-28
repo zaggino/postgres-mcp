@@ -88,15 +88,11 @@ test('a cleanup statement runs on the same connection after the call commits and
     'BEGIN',
     'SELECT 2',
     'COMMIT',
-    'BEGIN',
-    'SELECT reset()',
-    'COMMIT',
+    'BEGIN; SELECT reset(); COMMIT',
     'BEGIN TRANSACTION READ ONLY',
     'SELEC 1',
     'ROLLBACK',
-    'BEGIN TRANSACTION READ ONLY',
-    'SELECT reset()',
-    'ROLLBACK',
+    'BEGIN TRANSACTION READ ONLY; SELECT reset(); ROLLBACK',
   ]);
   expect(fake.releases).toEqual([undefined, false, false]);
 });
@@ -106,7 +102,7 @@ test('a failed cleanup statement destroys the connection and keeps the call resu
     if (text === 'SELECT 2') {
       return [rowsResult(TWO_ROWS)];
     }
-    if (text === 'SELECT reset()') {
+    if (text.includes('SELECT reset()')) {
       throw databaseError('function reset() does not exist', '42883');
     }
     return [noRowsResult];

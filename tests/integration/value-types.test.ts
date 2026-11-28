@@ -109,6 +109,10 @@ const cases: ValueCase[] = [
   // pg has no parser for these array types, so execute_sql decodes the array literal itself; the elements stay text.
   { expr: "ARRAY['a','b']::vt_enum[]", expected: '[{"v":["a","b"]}]' },
   { expr: "ARRAY['(3,4),(1,2)'::box, '(1,1),(0,0)'::box]", expected: '[{"v":["(3,4),(1,2)","(1,1),(0,0)"]}]' },
+  { expr: "ARRAY['((0,0),(1,1),(1,0))'::polygon]", expected: '[{"v":["((0,0),(1,1),(1,0))"]}]' },
+  // A domain over an array type, and an array of a domain: decoded one domain level deep, elements by their base type.
+  { expr: 'ARRAY[1,2]::vt_int_list', expected: '[{"v":[1,2]}]' },
+  { expr: 'ARRAY[1,2]::vt_posint[]', expected: '[{"v":[1,2]}]' },
   { expr: "ARRAY[ROW(1,'x')::vt_composite]", expected: '[{"v":["(1,x)"]}]' },
   { expr: "ARRAY['[(0,0),(1,1)]'::lseg]", expected: '[{"v":["[(0,0),(1,1)]"]}]' },
   { expr: "ARRAY['x',NULL,'NULL']", expected: '[{"v":["x",null,"NULL"]}]' },
@@ -138,10 +142,14 @@ describeWithPostgres('execute_sql value types', ({ connectionString, version }) 
     process.env.TZ = 'Pacific/Auckland';
 
     admin = new pg.Pool({ connectionString: connectionString() });
+    await admin.query('DROP DOMAIN IF EXISTS vt_int_list');
+    await admin.query('DROP DOMAIN IF EXISTS vt_posint');
     await admin.query('DROP TYPE IF EXISTS vt_composite');
     await admin.query('DROP TYPE IF EXISTS vt_enum');
     await admin.query("CREATE TYPE vt_enum AS ENUM ('a', 'b')");
     await admin.query('CREATE TYPE vt_composite AS (a int, b text)');
+    await admin.query('CREATE DOMAIN vt_int_list AS int[]');
+    await admin.query('CREATE DOMAIN vt_posint AS int CHECK (VALUE > 0)');
 
     registry = new DatabaseRegistry({
       accessMode: AccessMode.UNRESTRICTED,

@@ -49,19 +49,20 @@ export async function explainQuery(
  * One JSON key per column, in column order. The first column with a name keeps it; a later duplicate becomes
  * `<name>_N` with the lowest N >= 2 that is neither a column name of the result nor a key already assigned.
  */
-export function uniqueColumnKeys(names: readonly string[]): string[] {
+function uniqueColumnKeys(names: readonly string[]): string[] {
   const taken = new Set(names);
   const seen = new Set<string>();
   return names.map((name) => {
     let key = name;
     if (seen.has(key)) {
       let n = 2;
-      while (taken.has(`${name}_${n}`) || seen.has(`${name}_${n}`)) {
+      while (taken.has(`${name}_${n}`)) {
         n += 1;
       }
       key = `${name}_${n}`;
+      taken.add(key);
     }
-    seen.add(key);
+    seen.add(name);
     return key;
   });
 }

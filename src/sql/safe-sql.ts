@@ -39,6 +39,14 @@ export interface SqlExecutor {
   executeTable: (query: string, forceReadonly?: boolean) => Promise<Table>;
 }
 
+/**
+ * The key of a per-connection cache: the executor's pool; an executor without a pool is its own key. Read it after
+ * the first query too: a driver built from a URL creates its pool lazily.
+ */
+export function poolCacheKey(executor: SqlExecutor): DbConnPool | SqlExecutor {
+  return executor.pool ?? executor;
+}
+
 /** The rows of the last statement's result; empty when it returned no rows or no result set. */
 export async function queryRows(executor: SqlExecutor, query: string): Promise<Row[]> {
   return (await executor.executeResultSet(query)).rows;

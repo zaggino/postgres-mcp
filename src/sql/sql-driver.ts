@@ -391,12 +391,11 @@ async function runUserQuery<R>(
  * pool unless the connection may be unusable: a connection-level failure, a failed ROLLBACK, or a cancel after the
  * statement was sent (a late cancel request could hit the backend's next statement).
  */
-async function executeWithClient<R, T>(
+async function executeWithClient<R>(
   client: ClientLike,
   run: () => Promise<R[]>,
-  toResult: (last: R | undefined) => T,
   options: ExecutionOptions
-): Promise<T> {
+): Promise<R | undefined> {
   const { forceReadonly, statementTimeoutSeconds, signal } = options;
   // node-postgres runs in autocommit, so a transaction is opened explicitly
   // for every query to keep the closing COMMIT/ROLLBACK meaningful.
@@ -417,7 +416,7 @@ async function executeWithClient<R, T>(
     const results = await runUserQuery(client, run, signal, () => {
       queryStartedAt = performance.now();
     });
-    const result = toResult(results.at(-1));
+    const result = results.at(-1);
 
     await client.query(forceReadonly ? 'ROLLBACK' : 'COMMIT');
     transactionStarted = false;
@@ -615,39 +614,32 @@ export class SqlDriver {
   }
 
   async executeResultSet(query: string, params?: readonly unknown[] | null, forceReadonly = false): Promise<ResultSet> {
-    return await this.#execute(
+    const last = await this.#execute(
       (client) => (params && params.length > 0 ? client.query(query, params) : client.query(query)),
-      (last) => ({
-        columns: last ? last.fields.map((field) => field.name) : [],
-        rows: last ? last.rows : [],
-      }),
       forceReadonly
     );
+    return {
+      columns: last ? last.fields.map((field) => field.name) : [],
+      rows: last ? last.rows : [],
+    };
   }
 
   /** Like executeResultSet without parameters, with rows as arrays so duplicate column names keep every value. */
   async executeTable(query: string, forceReadonly = false): Promise<Table> {
-    return await this.#execute(
-      (client) => client.queryArrays(query),
-      (last) => ({
-        columns: last ? last.fields.map((field) => ({ name: field.name, typeOid: field.dataTypeID })) : [],
-        rows: last ? last.rows : [],
-      }),
-      forceReadonly
-    );
+    const last = await this.#execute((client) => client.queryArrays(query), forceReadonly);
+    return {
+      columns: last ? last.fields.map((field) => ({ name: field.name, typeOid: field.dataTypeID })) : [],
+      rows: last ? last.rows : [],
+    };
   }
 
-  async #execute<R, T>(
-    run: (client: ClientLike) => Promise<R[]>,
-    toResult: (last: R | undefined) => T,
-    forceReadonly: boolean
-  ): Promise<T> {
+  async #execute<R>(run: (client: ClientLike) => Promise<R[]>, forceReadonly: boolean): Promise<R | undefined> {
     // Checking before connecting avoids opening a connection for a call that is already cancelled.
     throwIfCancelled(this.signal);
     const conn = this.conn ?? this.connect();
     const client = await this.#checkout(conn);
     try {
-      const result = await executeWithClient(client, () => run(client), toResult, {
+      const result = await executeWithClient(client, () => run(client), {
         forceReadonly,
         statementTimeoutSeconds: this.statementTimeoutSeconds,
         signal: this.signal,

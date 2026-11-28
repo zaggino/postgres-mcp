@@ -3,6 +3,7 @@ import { expect, it as test } from 'vitest';
 import { createServer } from '../../src/server.ts';
 import { decodeArrayColumns } from '../../src/sql/array-types.ts';
 import { SafeSqlDriver } from '../../src/sql/safe-sql.ts';
+import { QueryCancelledError } from '../../src/sql/sql-driver.ts';
 import { fakeExecutor } from '../support/fake-executor.ts';
 import { arrayRowsResult, noRowsResult, rowsResult } from '../support/fake-pool.ts';
 import type { QueryHandler } from '../support/fake-pool.ts';
@@ -64,4 +65,25 @@ test('the array type lookup passes restricted mode', async () => {
   const decoded = await decodeArrayColumns(new SafeSqlDriver(executor), table);
 
   expect(decoded.rows).toEqual([[['x', 'y']]]);
+});
+
+test('execute_sql fails with the cancellation when the call is cancelled during the type lookup', async () => {
+  const { call } = await run(
+    handlerWith(() => {
+      throw new QueryCancelledError();
+    })
+  );
+
+  await expect(call()).resolves.toContain('Query cancelled');
+});
+
+test('execute_sql keeps every column of a result with duplicate column names, renaming the later ones', async () => {
+  const { registry } = createTestRegistry(['a'], {
+    handler: ({ text }) => [text.includes('AS a_2') ? arrayRowsResult(['a', 'a', 'a_2'], [[1, 2, 3]]) : noRowsResult],
+  });
+  const client = await connectClient(createServer(registry));
+
+  const text = await callToolText(client, 'execute_sql', { database: 'a', sql: 'SELECT 1 AS a, 2 AS a, 3 AS a_2' });
+
+  expect(text).toBe('[{"a":1,"a_3":2,"a_2":3}]');
 });

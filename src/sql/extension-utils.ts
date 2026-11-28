@@ -1,7 +1,7 @@
 import { UsageError } from '../errors.ts';
 import * as cell from './cells.ts';
 import type { SqlExecutor } from './safe-sql.ts';
-import { SafeSqlDriver, queryRows } from './safe-sql.ts';
+import { SafeSqlDriver, poolCacheKey, queryRows } from './safe-sql.ts';
 import type { DbConnPool } from './sql-driver.ts';
 
 export type MessageType = 'plain' | 'markdown';
@@ -16,13 +16,8 @@ export interface ExtensionStatus {
 
 const INTEGER = /^\s*[+-]?\d+\s*$/u;
 
-// Major version per connection pool; an executor without a pool is its own key.
+// Major version per connection pool (see poolCacheKey).
 let versions = new WeakMap<DbConnPool | SqlExecutor, number>();
-
-/** Read it after the first query too: a driver built from a URL creates its pool lazily. */
-function cacheKey(sqlDriver: SqlExecutor): DbConnPool | SqlExecutor {
-  return sqlDriver.pool ?? sqlDriver;
-}
 
 /** Reset the PostgreSQL version cache. Primarily used for testing. */
 export function resetPostgresVersionCache(): void {
@@ -33,7 +28,7 @@ export function resetPostgresVersionCache(): void {
  * Get the major PostgreSQL version as an integer (e.g. 16 for PostgreSQL 16.2).
  */
 export async function getPostgresVersion(sqlDriver: SqlExecutor): Promise<number> {
-  const cached = versions.get(cacheKey(sqlDriver));
+  const cached = versions.get(poolCacheKey(sqlDriver));
   if (cached !== undefined) {
     return cached;
   }
@@ -46,7 +41,7 @@ export async function getPostgresVersion(sqlDriver: SqlExecutor): Promise<number
   }
   const version = Number.parseInt(majorVersion, 10);
 
-  versions.set(cacheKey(sqlDriver), version);
+  versions.set(poolCacheKey(sqlDriver), version);
   return version;
 }
 

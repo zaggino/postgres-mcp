@@ -106,8 +106,18 @@ const cases: ValueCase[] = [
   { expr: "'<a>1</a>'::xml", expected: '[{"v":"<a>1</a>"}]' },
   { expr: "ROW(1,'x')::vt_composite", expected: '[{"v":"(1,x)"}]' },
   { expr: "'b'::vt_enum", expected: '[{"v":"b"}]' },
-  // pg has no parser for user-defined array types, so an enum array arrives as Postgres' array literal.
-  { expr: "ARRAY['a','b']::vt_enum[]", expected: '[{"v":"{a,b}"}]' },
+  // pg has no parser for these array types, so execute_sql decodes the array literal itself; the elements stay text.
+  { expr: "ARRAY['a','b']::vt_enum[]", expected: '[{"v":["a","b"]}]' },
+  { expr: "ARRAY['(3,4),(1,2)'::box, '(1,1),(0,0)'::box]", expected: '[{"v":["(3,4),(1,2)","(1,1),(0,0)"]}]' },
+  { expr: "ARRAY['((0,0),(1,1),(1,0))'::polygon]", expected: '[{"v":["((0,0),(1,1),(1,0))"]}]' },
+  // A domain over an array type, and an array of a domain: decoded one domain level deep, elements by their base type.
+  { expr: 'ARRAY[1,2]::vt_int_list', expected: '[{"v":[1,2]}]' },
+  { expr: 'ARRAY[1,2]::vt_posint[]', expected: '[{"v":[1,2]}]' },
+  { expr: "ARRAY['(3,4),(1,2)'::vt_box]", expected: '[{"v":["(3,4),(1,2)"]}]' },
+  // int2vector is an array type (typcategory 'A') written space-separated, so it stays the text Postgres sent.
+  { expr: "'1 2'::int2vector", expected: '[{"v":"1 2"}]' },
+  { expr: "ARRAY[ROW(1,'x')::vt_composite]", expected: '[{"v":["(1,x)"]}]' },
+  { expr: "ARRAY['[(0,0),(1,1)]'::lseg]", expected: '[{"v":["[(0,0),(1,1)]"]}]' },
   { expr: "ARRAY['x',NULL,'NULL']", expected: '[{"v":["x",null,"NULL"]}]' },
   { expr: 'ARRAY[true,false,NULL]', expected: '[{"v":[true,false,null]}]' },
   { expr: 'ARRAY[[1,2],[3,4]]', expected: '[{"v":[[1,2],[3,4]]}]' },
@@ -135,10 +145,16 @@ describeWithPostgres('execute_sql value types', ({ connectionString, version }) 
     process.env.TZ = 'Pacific/Auckland';
 
     admin = new pg.Pool({ connectionString: connectionString() });
+    await admin.query('DROP DOMAIN IF EXISTS vt_int_list');
+    await admin.query('DROP DOMAIN IF EXISTS vt_posint');
+    await admin.query('DROP DOMAIN IF EXISTS vt_box');
     await admin.query('DROP TYPE IF EXISTS vt_composite');
     await admin.query('DROP TYPE IF EXISTS vt_enum');
     await admin.query("CREATE TYPE vt_enum AS ENUM ('a', 'b')");
     await admin.query('CREATE TYPE vt_composite AS (a int, b text)');
+    await admin.query('CREATE DOMAIN vt_int_list AS int[]');
+    await admin.query('CREATE DOMAIN vt_posint AS int CHECK (VALUE > 0)');
+    await admin.query('CREATE DOMAIN vt_box AS box');
 
     registry = new DatabaseRegistry({
       accessMode: AccessMode.UNRESTRICTED,
@@ -177,5 +193,19 @@ describeWithPostgres('execute_sql value types', ({ connectionString, version }) 
     );
 
     expect(result).toEqual({ text: expected, isError: false });
+  });
+
+  test('renames a later duplicate column name to the lowest free suffix', async () => {
+    if (!client) {
+      throw new Error('Client was not set up');
+    }
+    const result = toolResult(
+      await client.callTool({
+        name: 'execute_sql',
+        arguments: { database: 'app', sql: 'SELECT 1 AS a, 2 AS a, 3 AS a_2' },
+      })
+    );
+
+    expect(result).toEqual({ text: '[{"a":1,"a_3":2,"a_2":3}]', isError: false });
   });
 });

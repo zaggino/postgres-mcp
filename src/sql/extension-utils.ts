@@ -1,3 +1,5 @@
+import pg from 'pg';
+
 import { UsageError } from '../errors.ts';
 import * as cell from './cells.ts';
 import type { SqlExecutor } from './safe-sql.ts';
@@ -159,6 +161,22 @@ export async function requirePgStatStatements(sqlDriver: SqlExecutor, purpose: s
       "**Is it safe?** Installing 'pg_stat_statements' is generally safe and a standard practice for performance " +
       'monitoring. It adds overhead by tracking statistics, but this is usually negligible unless under extreme load.'
   );
+}
+
+/** Runs a read of pg_stat_statements; a server that has not preloaded the extension fails it with 55000. */
+export async function readPgStatStatements<T>(read: () => Promise<T>): Promise<T> {
+  try {
+    return await read();
+  } catch (error) {
+    if (error instanceof pg.DatabaseError && error.code === '55000') {
+      throw new UsageError(
+        'The pg_stat_statements extension is installed in this database, but the server has not loaded it.\n\n' +
+          'Add `pg_stat_statements` to `shared_preload_libraries` and restart the server.',
+        { cause: error }
+      );
+    }
+    throw error;
+  }
 }
 
 /** Throws a UsageError with install instructions when HypoPG is not installed in the database. */

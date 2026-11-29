@@ -9,7 +9,10 @@ const extensionUtils = vi.hoisted(() => ({
   requirePgStatStatements: vi.fn(),
 }));
 
-vi.mock('../../../src/sql/extension-utils.ts', () => extensionUtils);
+vi.mock('../../../src/sql/extension-utils.ts', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../../../src/sql/extension-utils.ts')>()),
+  ...extensionUtils,
+}));
 
 type ExecuteResultSet = SqlExecutor['executeResultSet'];
 

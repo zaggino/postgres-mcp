@@ -184,6 +184,26 @@ test.each([
   }
 );
 
+test.each([
+  ['get_top_queries', {}, ['pg_stat_statements']],
+  ['analyze_workload_indexes', {}, ['pg_stat_statements', 'hypopg']],
+])(
+  '%s with pg_stat_statements installed but not preloaded returns the preload guidance with isError',
+  async (name, args, installed) => {
+    const base = withExtensions(...installed);
+    const { result, logged } = await callTool(name, args, (query) => {
+      if (query.text.includes('FROM pg_stat_statements')) {
+        throw databaseError('pg_stat_statements must be loaded via "shared_preload_libraries"', '55000');
+      }
+      return base(query);
+    });
+
+    expect(result.isError).toBe(true);
+    expect(JSON.stringify(result.content)).toContain('shared_preload_libraries');
+    expect(logged.filter((line) => line.startsWith('ERROR'))).toEqual([]);
+  }
+);
+
 test('analyze_query_indexes with nothing to recommend returns the empty structured result', async () => {
   const { result } = await callTool('analyze_query_indexes', { queries: ['SELECT 1'] }, withExtensions('hypopg'));
 

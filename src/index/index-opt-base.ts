@@ -6,7 +6,7 @@ import { isJsonObject } from '../json.ts';
 import { logLine } from '../log.ts';
 import { SqlBindParams, TableAliasVisitor } from '../sql/bind-params.ts';
 import * as cell from '../sql/cells.ts';
-import { requireHypopg, requirePgStatStatements } from '../sql/extension-utils.ts';
+import { readPgStatStatements, requireHypopg, requirePgStatStatements } from '../sql/extension-utils.ts';
 import { IndexDefinition } from '../sql/index-definition.ts';
 import { AstNode, parseSql } from '../sql/pg-ast.ts';
 import type { SqlExecutor } from '../sql/safe-sql.ts';
@@ -387,7 +387,9 @@ export abstract class IndexTuningBase {
         ORDER BY total_exec_time DESC
         LIMIT {}
         `;
-    const result = await SafeSqlDriver.executeParamQuery(this.sqlDriver, query, [minCalls, minAvgTimeMs, limit]);
+    const result = await readPgStatStatements(() =>
+      SafeSqlDriver.executeParamQuery(this.sqlDriver, query, [minCalls, minAvgTimeMs, limit])
+    );
     return result.flatMap((row) => toWorkloadQuery(row) ?? []);
   }
 

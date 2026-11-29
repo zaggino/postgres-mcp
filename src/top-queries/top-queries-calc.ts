@@ -1,5 +1,5 @@
 import { toJson } from '../json.ts';
-import { requirePgStatStatements } from '../sql/extension-utils.ts';
+import { readPgStatStatements, requirePgStatStatements } from '../sql/extension-utils.ts';
 import { literal } from '../sql/literal.ts';
 import type { SqlExecutor } from '../sql/safe-sql.ts';
 import { SafeSqlDriver, queryRows } from '../sql/safe-sql.ts';
@@ -32,7 +32,9 @@ export class TopQueriesCalc {
               ORDER BY ${orderByColumn} DESC
               LIMIT {};
           `;
-    const slowQueryRows = await SafeSqlDriver.executeParamQuery(this.sqlDriver, query, [limit]);
+    const slowQueryRows = await readPgStatStatements(() =>
+      SafeSqlDriver.executeParamQuery(this.sqlDriver, query, [limit])
+    );
 
     // Create result description based on sort criteria
     const criteria = sortBy === 'total' ? 'total execution time' : 'mean execution time per call';
@@ -99,7 +101,7 @@ export class TopQueriesCalc {
               ORDER BY total_exec_time DESC
           `;
 
-    const slowQueryRows = await queryRows(this.sqlDriver, query);
+    const slowQueryRows = await readPgStatStatements(() => queryRows(this.sqlDriver, query));
 
     return toJson(slowQueryRows);
   }

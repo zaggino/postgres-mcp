@@ -11,7 +11,7 @@ async function beginStatementFor(accessMode: AccessMode, forceReadonly?: boolean
 
   await driver.executeResultSet('SELECT 1', null, forceReadonly);
 
-  return fake.queries[1]?.text;
+  return fake.queries.find((q) => q.text.startsWith('BEGIN'))?.text;
 }
 
 test('unrestricted mode is not read-only by default', async () => {

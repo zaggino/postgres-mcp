@@ -357,8 +357,8 @@ export interface QueryOptions {
    */
   cleanup?: string;
   /**
-   * Sets `standard_conforming_strings = on` for the call (its transaction and its cleanup), so the server reads string
-   * literals the way a parser assuming the default does; restricted mode sets it.
+   * Sets `standard_conforming_strings = on` in the session before the call's transaction, so the server reads string
+   * literals in the query and the cleanup the way a parser assuming the default does; restricted mode sets it.
    */
   standardStrings?: boolean;
 }
@@ -463,10 +463,10 @@ function transactionStatements(forceReadonly: boolean): { begin: string; end: st
 }
 
 /**
- * The session settings a call applies, in order. They are session-level, not SET LOCAL: SET LOCAL ends with the
- * transaction, so unrestricted SQL such as `COMMIT; SELECT pg_sleep(100)` escaped the limit, while a session SET
- * survives a COMMIT the SQL issues itself. In a call that ends in ROLLBACK they revert with it, which is why the
- * cleanup batch re-issues them. Every call re-issues them.
+ * The session settings a call applies, in order. They are sent before BEGIN, in their own message, so they are
+ * session-level: SET LOCAL ends with the transaction, so unrestricted SQL such as `COMMIT; SELECT pg_sleep(100)` escaped
+ * the limit, and a SET inside the transaction reverts with a ROLLBACK, leaving the cleanup without it. Their own message
+ * because Postgres lexes a whole message before running any of it. Every call re-issues them.
  */
 function sessionSettings({
   statementTimeoutSeconds,
@@ -486,11 +486,10 @@ function sessionSettings({
 async function runCleanup(
   client: ClientLike,
   cleanup: string,
-  { begin, end }: { begin: string; end: string },
-  settings: string[]
+  { begin, end }: { begin: string; end: string }
 ): Promise<boolean> {
   try {
-    await client.query(`${[begin, ...settings].join('; ')};\n${cleanup}\n;${end}`);
+    await client.query(`${begin};\n${cleanup}\n;${end}`);
     return true;
   } catch (error) {
     log('ERROR', `Error running cleanup, closing the connection: ${errorMessage(error)}`);
@@ -518,12 +517,12 @@ async function executeWithClient<R>(
   let queryStartedAt: number | null = null;
   let reusable = true;
   try {
-    await client.query(begin);
-    transactionStarted = true;
-
     if (settings.length > 0) {
       await client.query(settings.join('; '));
     }
+
+    await client.query(begin);
+    transactionStarted = true;
 
     const result = await runUserQuery(client, run, signal, () => {
       queryStartedAt = performance.now();
@@ -557,7 +556,7 @@ async function executeWithClient<R>(
     // A destroyed connection takes its session state with it, and a call whose query was never sent left none, so the
     // cleanup runs only after a sent query on a connection going back to the pool.
     if (reusable && cleanup !== undefined && queryStartedAt !== null) {
-      reusable = await runCleanup(client, cleanup, { begin, end }, settings);
+      reusable = await runCleanup(client, cleanup, { begin, end });
     }
     client.release(!reusable);
   }
@@ -697,8 +696,8 @@ export interface SqlDriverOptions {
 
 /**
  * An executor bound to one checked-out client, so its queries run inside the call's transaction, and the one place a
- * query's last result is shaped. The transaction already decides read-only, so `forceReadonly` is ignored; `cleanup`
- * and `transform` have no meaning inside it and throw.
+ * query's last result is shaped. The transaction already decides read-only and the call already set the session, so
+ * `forceReadonly` and `standardStrings` are ignored; `cleanup` and `transform` have no meaning inside it and throw.
  */
 class ClientExecutor implements SqlExecutor {
   readonly pool: DbConnPool;

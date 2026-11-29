@@ -1,24 +1,14 @@
 import type { Client } from '@modelcontextprotocol/sdk/client/index.js';
-import { CallToolResultSchema } from '@modelcontextprotocol/sdk/types.js';
 import pg from 'pg';
 import { afterAll, beforeAll, expect, test } from 'vitest';
 
 import { DatabaseRegistry } from '../../src/database-registry.ts';
 import { createServer } from '../../src/server.ts';
 import { AccessMode } from '../../src/sql/driver-factory.ts';
-import { connectClient } from '../support/mcp-client.ts';
+import { callToolText, connectClient } from '../support/mcp-client.ts';
 import { describeWithPostgres } from '../support/postgres.ts';
 
 const DATABASE = 'restricted_session_defaults';
-
-function resultText(raw: unknown): string {
-  const { content, isError } = CallToolResultSchema.parse(raw);
-  const [item] = content;
-  if (item?.type !== 'text' || isError === true) {
-    throw new Error(`Expected a successful text result, got ${JSON.stringify(raw)}`);
-  }
-  return item.text;
-}
 
 describeWithPostgres('restricted mode session defaults', ({ connectionString }) => {
   let admin: pg.Pool | undefined;
@@ -62,10 +52,10 @@ describeWithPostgres('restricted mode session defaults', ({ connectionString }) 
     if (!client) {
       throw new Error('Client was not set up');
     }
-    return resultText(await client.callTool({ name: 'execute_sql', arguments: { database: 'app', sql } }));
+    return await callToolText(client, 'execute_sql', { database: 'app', sql });
   }
 
-  test('reads a backslash in a string literal as the validator does when the database turns standard_conforming_strings off', async () => {
+  test('reads backslashes in literals as the validator does when the database default is off', async () => {
     // With the setting off Postgres reads backslash-b as a backspace, so a call without the setting returns "a" + U+0008.
     await expect(executeSql(String.raw`SELECT 'a\b' AS v`)).resolves.toBe(String.raw`[{"v":"a\\b"}]`);
   });

@@ -69,6 +69,22 @@ test('a failed array-type lookup rolls back the execute_sql statement', async ()
   expect(lookup).toBeGreaterThan(statement);
   expect(sent.at(-1)).toBe('ROLLBACK');
   expect(sent).not.toContain('COMMIT');
+  expect(fakes.get('a')?.releases.at(-1)).toBe(false);
+});
+
+test('a malformed array-type lookup row rolls back the statement and keeps the connection', async () => {
+  const { callResult, fakes } = await run(
+    handlerWith(() => [rowsResult([{ oid: ARRAY_OID, element_oid: ELEMENT_OID }])])
+  );
+
+  const result = await callResult();
+
+  expect(result.isError).toBe(true);
+  expect(JSON.stringify(result.content)).toContain('The statement was rolled back');
+  const sent = fakes.get('a')?.queries.map((query) => query.text) ?? [];
+  expect(sent.at(-1)).toBe('ROLLBACK');
+  expect(sent).not.toContain('COMMIT');
+  expect(fakes.get('a')?.releases.at(-1)).toBe(false);
 });
 
 test('the array type lookup passes restricted mode', async () => {

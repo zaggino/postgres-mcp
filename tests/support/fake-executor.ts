@@ -2,7 +2,7 @@ import pg from 'pg';
 import { vi } from 'vitest';
 
 import type { SqlExecutor } from '../../src/sql/safe-sql.ts';
-import type { QueryOptions, ResultSet, Row, Table } from '../../src/sql/sql-driver.ts';
+import type { QueryOptions, ResultSet, Row, Table, TableOptions } from '../../src/sql/sql-driver.ts';
 
 /** Rows, a full result set (to express columns with zero rows), or `undefined` for a statement with no result set. */
 export type FakeResult = Row[] | ResultSet | undefined;
@@ -36,13 +36,15 @@ export function fakeExecutor(handler: RowHandler) {
     ): Promise<ResultSet> => toResultSet(await handler(query, params))
   );
   const executeTable = vi.fn(
-    async (query: string, _forceReadonly?: boolean, _options?: QueryOptions): Promise<Table> => {
+    async (query: string, _forceReadonly?: boolean, options?: TableOptions): Promise<Table> => {
       const { columns, rows } = toResultSet(await handler(query, null));
-      return {
+      const table = {
         columns: columns.map((name) => ({ name, typeOid: pg.types.builtins.TEXT })),
         rows: rows.map((row) => columns.map((name) => row[name])),
       };
+      return options?.transform ? await options.transform(table, executor) : table;
     }
   );
-  return { executeResultSet, executeTable } satisfies SqlExecutor;
+  const executor = { executeResultSet, executeTable } satisfies SqlExecutor;
+  return executor;
 }

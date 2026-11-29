@@ -1,9 +1,9 @@
 import pg from 'pg';
 
 import * as cell from './cells.ts';
-import type { SqlExecutor } from './safe-sql.ts';
-import { SafeSqlDriver, poolCacheKey } from './safe-sql.ts';
-import type { DbConnPool, Table } from './sql-driver.ts';
+import { SafeSqlDriver } from './safe-sql.ts';
+import type { DbConnPool, SqlExecutor, Table } from './sql-driver.ts';
+import { poolCacheKey } from './sql-driver.ts';
 import { arrayLiteralParser } from './type-parsers.ts';
 
 interface ArrayType {

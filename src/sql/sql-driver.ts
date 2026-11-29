@@ -120,6 +120,10 @@ export function isStatementError(error: unknown): error is pg.DatabaseError {
  * it is unclear whether the connection survived it is not reused.
  */
 function failureKind(error: unknown): 'answered' | 'cancelled' | 'connection' {
+  if (error instanceof TransformError) {
+    // Our own code failed, not the connection, unless the client threw the cause.
+    return error.fromClient ? failureKind(error.cause) : 'answered';
+  }
   if (isStatementError(error) || error instanceof QueryTimeoutError) {
     return 'answered';
   }
@@ -131,6 +135,17 @@ export class QueryCancelledError extends Error {
   constructor(options?: { cause?: unknown }) {
     super('Query cancelled', options);
     this.name = 'QueryCancelledError';
+  }
+}
+
+/** A failure of executeTable's transform; the statement was rolled back. `fromClient`: the client threw the cause. */
+export class TransformError extends Error {
+  readonly fromClient: boolean;
+
+  constructor(cause: unknown, fromClient: boolean) {
+    super(`The statement was rolled back because a query run after it failed: ${errorMessage(cause)}`, { cause });
+    this.name = 'TransformError';
+    this.fromClient = fromClient;
   }
 }
 
@@ -343,6 +358,18 @@ export interface QueryOptions {
   cleanup?: string;
 }
 
+/** Options of `executeTable`. */
+export interface TableOptions extends QueryOptions {
+  /**
+   * Replaces the result. It runs on the call's connection inside its transaction, after the query and before the
+   * closing COMMIT or ROLLBACK; queries it sends through `executor` share that transaction, the statement timeout and
+   * cancellation. If it throws, the transaction is rolled back and the call fails with a TransformError that says the
+   * statement was rolled back and carries the original as its cause; cancellation and timeouts are reported as such
+   * instead. The connection is kept unless the client itself reported a connection failure.
+   */
+  transform?: (table: Table, executor: SqlExecutor) => Promise<Table>;
+}
+
 /** What SafeSqlDriver wraps; a SqlDriver satisfies it. */
 export interface SqlExecutor {
   /** The connection pool behind the executor, when it has one; keys per-connection caches. */
@@ -366,18 +393,6 @@ export function poolCacheKey(executor: SqlExecutor): DbConnPool | SqlExecutor {
   return executor.pool ?? executor;
 }
 
-/** Options of `executeTable`. */
-export interface TableOptions extends QueryOptions {
-  /**
-   * Replaces the result. It runs on the call's connection inside its transaction, after the query and before the
-   * closing COMMIT or ROLLBACK; queries it sends through `executor` share that transaction, the statement timeout and
-   * cancellation. If it throws, the transaction is rolled back and the call fails: a statement error (Postgres
-   * rejecting a query it sent) is rethrown as an Error that says the statement was rolled back, with the original as
-   * its cause, so it is not mistaken for a rejection of the call's own statement; any other error is rethrown as is.
-   */
-  transform?: (table: Table, executor: SqlExecutor) => Promise<Table>;
-}
-
 interface ExecutionOptions extends QueryOptions {
   forceReadonly: boolean;
   statementTimeoutSeconds: number;
@@ -394,6 +409,13 @@ interface ErrorContext {
 function mapExecutionError(error: unknown, { statementTimeoutSeconds, signal, queryStartedAt }: ErrorContext): unknown {
   if (signal?.aborted) {
     return new QueryCancelledError({ cause: error });
+  }
+  if (error instanceof TransformError) {
+    if (!error.fromClient) {
+      return error;
+    }
+    const mapped = mapExecutionError(error.cause, { statementTimeoutSeconds, signal, queryStartedAt });
+    return mapped instanceof QueryCancelledError || mapped instanceof QueryTimeoutError ? mapped : error;
   }
   // A 57014 is a timeout only when the query ran at least the timeout; any other cancel (e.g. pg_cancel_backend
   // from elsewhere) passes through. Compared by elapsed time, not message text, so it is locale-independent.
@@ -423,11 +445,11 @@ async function runUserQuery<R>(
   signal?.addEventListener('abort', onAbort, { once: true });
   try {
     onSend();
-    const results = await run(client);
+    const result = await run(client);
     // A cancel request sent as the query finished can still land on the backend's next statement, so a
     // cancelled call fails here and its connection is destroyed instead of returning to the pool.
     throwIfCancelled(signal);
-    return results;
+    return result;
   } finally {
     signal?.removeEventListener('abort', onAbort);
   }
@@ -458,10 +480,10 @@ async function runCleanup(
 }
 
 /**
- * Runs the query in its own transaction on a checked-out client, then the cleanup statement if any, and releases the
- * client. The client goes back to the pool unless the connection may be unusable or still holds the call's session
- * state: a connection-level failure, a failed ROLLBACK, a failed cleanup, or a cancel after the statement was sent (a
- * late cancel request could hit the backend's next statement).
+ * Runs `run` (the query and, for executeTable, its transform) in its own transaction on a checked-out client, then
+ * the cleanup statement if any, and releases the client. The client goes back to the pool unless the connection may be
+ * unusable or still holds the call's session state: a connection-level failure, a failed ROLLBACK, a failed cleanup,
+ * or a cancel after the statement was sent (a late cancel request could hit the backend's next statement).
  */
 async function executeWithClient<R>(
   client: ClientLike,
@@ -664,10 +686,29 @@ export interface SqlDriverOptions {
 class ClientExecutor implements SqlExecutor {
   readonly pool: DbConnPool | undefined;
   readonly #client: ClientLike;
+  readonly #thrown = new WeakSet<object>();
 
   constructor(client: ClientLike, pool: DbConnPool | undefined) {
     this.#client = client;
     this.pool = pool;
+  }
+
+  /** Whether the client threw this error, as opposed to code around it. */
+  threw(error: unknown): boolean {
+    return typeof error === 'object' && error !== null && this.#thrown.has(error);
+  }
+
+  /** Sends a query through the client, remembering what it throws, and returns the last result. */
+  async #send<T>(options: TableOptions, send: () => Promise<T[]>): Promise<T | undefined> {
+    rejectCallOptions(options);
+    try {
+      return (await send()).at(-1);
+    } catch (error) {
+      if (typeof error === 'object' && error !== null) {
+        this.#thrown.add(error);
+      }
+      throw error;
+    }
   }
 
   async executeResultSet(
@@ -676,10 +717,9 @@ class ClientExecutor implements SqlExecutor {
     _forceReadonly = false,
     options: QueryOptions = {}
   ): Promise<ResultSet> {
-    rejectCallOptions(options);
-    const last = (
-      await (params && params.length > 0 ? this.#client.query(query, params) : this.#client.query(query))
-    ).at(-1);
+    const last = await this.#send(options, () =>
+      params && params.length > 0 ? this.#client.query(query, params) : this.#client.query(query)
+    );
     return {
       columns: last ? last.fields.map((field) => field.name) : [],
       rows: last ? last.rows : [],
@@ -687,8 +727,7 @@ class ClientExecutor implements SqlExecutor {
   }
 
   async executeTable(query: string, _forceReadonly = false, options: TableOptions = {}): Promise<Table> {
-    rejectCallOptions(options);
-    const last = (await this.#client.queryArrays(query)).at(-1);
+    const last = await this.#send(options, () => this.#client.queryArrays(query));
     return {
       columns: last ? last.fields.map((field) => ({ name: field.name, typeOid: field.dataTypeID })) : [],
       rows: last ? last.rows : [],
@@ -754,34 +793,21 @@ export class SqlDriver implements SqlExecutor {
     forceReadonly = false,
     { transform, ...options }: TableOptions = {}
   ): Promise<Table> {
-    // Wrapped here, after #execute has classified the original error: a wrapper thrown inside would count as a
-    // connection failure and close the connection.
-    let transformFailed = false;
-    try {
-      return await this.#execute(
-        async (tx) => {
-          const table = await tx.executeTable(query);
-          if (!transform) {
-            return table;
-          }
-          try {
-            return await transform(table, tx);
-          } catch (error) {
-            transformFailed = true;
-            throw error;
-          }
-        },
-        forceReadonly,
-        options
-      );
-    } catch (error) {
-      if (transformFailed && isStatementError(error)) {
-        throw new Error(`The statement was rolled back because a query run after it failed: ${errorMessage(error)}`, {
-          cause: error,
-        });
-      }
-      throw error;
-    }
+    return await this.#execute(
+      async (tx) => {
+        const table = await tx.executeTable(query);
+        if (!transform) {
+          return table;
+        }
+        try {
+          return await transform(table, tx);
+        } catch (error) {
+          throw new TransformError(error, tx.threw(error));
+        }
+      },
+      forceReadonly,
+      options
+    );
   }
 
   async #execute<R>(

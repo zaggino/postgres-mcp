@@ -267,6 +267,7 @@ export class SafeSqlDriver implements SqlExecutor {
       this.sqlDriver.executeTable(
         prefixed,
         true,
+        // The outer #restricted maps the timeout, so the nested SafeSqlDriver's errors need no mapping.
         transform
           ? { ...checkedOptions, transform: (table, executor) => transform(table, new SafeSqlDriver(executor)) }
           : checkedOptions

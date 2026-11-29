@@ -356,6 +356,11 @@ export interface QueryOptions {
    * the query.
    */
   cleanup?: string;
+  /**
+   * Sets `standard_conforming_strings = on` for the call (its transaction and its cleanup), so the server reads string
+   * literals the way a parser assuming the default does; restricted mode sets it.
+   */
+  standardStrings?: boolean;
 }
 
 /** Options of `executeTable`. */
@@ -396,7 +401,6 @@ export function poolCacheKey(executor: SqlExecutor): DbConnPool | SqlExecutor {
 interface ExecutionOptions extends QueryOptions {
   forceReadonly: boolean;
   statementTimeoutSeconds: number;
-  standardConformingStrings: boolean;
   signal: AbortSignal | undefined;
 }
 
@@ -459,6 +463,22 @@ function transactionStatements(forceReadonly: boolean): { begin: string; end: st
 }
 
 /**
+ * The session settings a call applies, in order. They are session-level, not SET LOCAL: SET LOCAL ends with the
+ * transaction, so unrestricted SQL such as `COMMIT; SELECT pg_sleep(100)` escaped the limit, while a session SET
+ * survives a COMMIT the SQL issues itself. In a call that ends in ROLLBACK they revert with it, which is why the
+ * cleanup batch re-issues them. Every call re-issues them.
+ */
+function sessionSettings({
+  statementTimeoutSeconds,
+  standardStrings,
+}: Pick<ExecutionOptions, 'statementTimeoutSeconds' | 'standardStrings'>): string[] {
+  return [
+    ...(statementTimeoutSeconds > 0 ? [`SET statement_timeout = ${statementTimeoutSeconds * 1000}`] : []),
+    ...(standardStrings ? ['SET standard_conforming_strings = on'] : []),
+  ];
+}
+
+/**
  * Runs the cleanup statement in a transaction of the call's kind, as one round trip; false if it failed. A failure
  * mid-batch leaves the transaction open, which is harmless because the connection is then closed. The line breaks end
  * a trailing `--` comment in the cleanup, which would otherwise swallow the closing statement.
@@ -466,10 +486,11 @@ function transactionStatements(forceReadonly: boolean): { begin: string; end: st
 async function runCleanup(
   client: ClientLike,
   cleanup: string,
-  { begin, end }: { begin: string; end: string }
+  { begin, end }: { begin: string; end: string },
+  settings: string[]
 ): Promise<boolean> {
   try {
-    await client.query(`${begin};\n${cleanup}\n;${end}`);
+    await client.query(`${[begin, ...settings].join('; ')};\n${cleanup}\n;${end}`);
     return true;
   } catch (error) {
     log('ERROR', `Error running cleanup, closing the connection: ${errorMessage(error)}`);
@@ -488,7 +509,8 @@ async function executeWithClient<R>(
   run: (client: ClientLike) => Promise<R>,
   options: ExecutionOptions
 ): Promise<R> {
-  const { forceReadonly, statementTimeoutSeconds, standardConformingStrings, signal, cleanup } = options;
+  const { forceReadonly, statementTimeoutSeconds, signal, cleanup } = options;
+  const settings = sessionSettings(options);
   const { begin, end } = transactionStatements(forceReadonly);
   // node-postgres runs in autocommit, so a transaction is opened explicitly
   // for every query to keep the closing COMMIT/ROLLBACK meaningful.
@@ -499,18 +521,8 @@ async function executeWithClient<R>(
     await client.query(begin);
     transactionStarted = true;
 
-    const sessionSettings: string[] = [];
-    if (statementTimeoutSeconds > 0) {
-      sessionSettings.push(`SET statement_timeout = ${statementTimeoutSeconds * 1000}`);
-    }
-    if (standardConformingStrings) {
-      sessionSettings.push('SET standard_conforming_strings = on');
-    }
-    if (sessionSettings.length > 0) {
-      // Session-level, not SET LOCAL: SET LOCAL ends with the transaction, so unrestricted SQL such as
-      // `COMMIT; SELECT pg_sleep(100)` escaped the limit. A session SET survives a user COMMIT within the call,
-      // and the same holds for standard_conforming_strings. Every call re-issues both.
-      await client.query(sessionSettings.join('; '));
+    if (settings.length > 0) {
+      await client.query(settings.join('; '));
     }
 
     const result = await runUserQuery(client, run, signal, () => {
@@ -545,7 +557,7 @@ async function executeWithClient<R>(
     // A destroyed connection takes its session state with it, and a call whose query was never sent left none, so the
     // cleanup runs only after a sent query on a connection going back to the pool.
     if (reusable && cleanup !== undefined && queryStartedAt !== null) {
-      reusable = await runCleanup(client, cleanup, { begin, end });
+      reusable = await runCleanup(client, cleanup, { begin, end }, settings);
     }
     client.release(!reusable);
   }
@@ -681,11 +693,6 @@ export interface SqlDriverOptions {
   signal?: AbortSignal;
   /** Server-side statement_timeout per query; 0 or undefined means none. */
   statementTimeoutSeconds?: number;
-  /**
-   * Set `standard_conforming_strings = on` in every call's session, so the server reads string literals the way
-   * restricted-mode validation parsed them.
-   */
-  standardConformingStrings?: boolean;
 }
 
 /**
@@ -761,11 +768,9 @@ export class SqlDriver implements SqlExecutor {
   readonly engineUrl: string | undefined;
   readonly signal: AbortSignal | undefined;
   readonly statementTimeoutSeconds: number;
-  readonly standardConformingStrings: boolean;
 
-  constructor({ conn, engineUrl, signal, statementTimeoutSeconds, standardConformingStrings }: SqlDriverOptions) {
+  constructor({ conn, engineUrl, signal, statementTimeoutSeconds }: SqlDriverOptions) {
     this.signal = signal;
-    this.standardConformingStrings = standardConformingStrings ?? false;
     this.statementTimeoutSeconds = statementTimeoutSeconds ?? 0;
     if (conn) {
       this.conn = conn;
@@ -837,7 +842,6 @@ export class SqlDriver implements SqlExecutor {
         ...options,
         forceReadonly,
         statementTimeoutSeconds: this.statementTimeoutSeconds,
-        standardConformingStrings: this.standardConformingStrings,
         signal: this.signal,
       });
       conn.markReachable();

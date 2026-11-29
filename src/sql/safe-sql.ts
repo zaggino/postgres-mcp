@@ -281,7 +281,10 @@ export class SafeSqlDriver implements SqlExecutor {
     { cleanup }: QueryOptions,
     run: (prefixed: string, options: QueryOptions) => Promise<T>
   ): Promise<T> {
-    const options: QueryOptions = cleanup === undefined ? {} : { cleanup: await checked(cleanup) };
+    const options: QueryOptions = {
+      standardStrings: true,
+      ...(cleanup === undefined ? {} : { cleanup: await checked(cleanup) }),
+    };
     const prefixed = await checked(query);
     try {
       return await run(prefixed, options);

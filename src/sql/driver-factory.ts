@@ -30,12 +30,7 @@ export function getSqlDriver(
   conn: DbConnPool,
   { signal, statementTimeoutSeconds }: SqlDriverFactoryOptions
 ): SqlExecutor {
-  const baseDriver = new SqlDriver({
-    conn,
-    signal,
-    statementTimeoutSeconds,
-    standardConformingStrings: accessMode === AccessMode.RESTRICTED,
-  });
+  const baseDriver = new SqlDriver({ conn, signal, statementTimeoutSeconds });
 
   if (accessMode === AccessMode.RESTRICTED) {
     return new SafeSqlDriver(baseDriver);

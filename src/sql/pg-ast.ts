@@ -46,7 +46,9 @@ export function asWrappedNode(value: unknown): WrappedNode | undefined {
  * Fields that libpg-query serialises as a bare struct (no node-type wrapper
  * key) instead of a `{ NodeType: {...} }` node, by owning node type. pglast
  * exposes these as nodes, so the visitor and the restricted-mode validator
- * both need the struct's type.
+ * both need the struct's type. An entry also decides what restricted mode
+ * accepts: the validator rejects a bare struct with no entry, and checks one
+ * with an entry against the node allowlist as the listed type.
  */
 const STRUCT_FIELD_TYPES: ReadonlyMap<string, ReadonlyMap<string, string>> = new Map([
   [
@@ -92,12 +94,11 @@ const STRUCT_FIELD_TYPES: ReadonlyMap<string, ReadonlyMap<string, string>> = new
   ['IndexStmt', new Map([['relation', 'RangeVar']])],
 ]);
 
-/** The node type of the bare struct that field `field` of a `owner` node holds, if it holds one. */
-export function structFieldType(owner: string, field: string): string | undefined {
-  return STRUCT_FIELD_TYPES.get(owner)?.get(field);
-}
-
-/** What a field value of a parse tree is; see {@link classifyAstValue}. */
+/**
+ * What a parse-tree value is: a scalar, a list, a node (a `{ NodeType: {...} }`
+ * wrapper, or a bare struct whose type its owning field gives), an empty object
+ * (a NULL list item), or a non-empty bare struct of unknown type.
+ */
 export type AstValue =
   | { readonly kind: 'scalar' }
   | { readonly kind: 'list'; readonly items: readonly unknown[] }
@@ -105,15 +106,7 @@ export type AstValue =
   | { readonly fields: JsonObject; readonly kind: 'node'; readonly type: string }
   | { readonly fields: JsonObject; readonly kind: 'struct' };
 
-/**
- * Classifies a parse-tree value: a scalar, a list, a node (a `{ NodeType: {...} }`
- * wrapper, or a bare struct when `structType` names its type, from
- * {@link structFieldType}), an empty object (a NULL list item), or a non-empty
- * bare struct of unknown type. The visitor and the restricted-mode validator
- * both walk the tree through this one rule, each with its own policy for an
- * unknown struct.
- */
-export function classifyAstValue(value: unknown, structType?: string): AstValue {
+function classify(value: unknown, structType: string | undefined): AstValue {
   if (Array.isArray(value)) {
     return { kind: 'list', items: value };
   }
@@ -130,30 +123,37 @@ export function classifyAstValue(value: unknown, structType?: string): AstValue 
   return Object.keys(value).length > 0 ? { kind: 'struct', fields: value } : { kind: 'empty' };
 }
 
+/**
+ * Classifies the value of field `name` of an `owner` node, typing a bare struct
+ * from STRUCT_FIELD_TYPES. The visitor (AstNode) and the restricted-mode
+ * validator both walk the tree through this and {@link classifyItem}, each with
+ * its own policy for a bare struct of unknown type.
+ */
+export function classifyField(owner: string, name: string, value: unknown): AstValue {
+  return classify(value, STRUCT_FIELD_TYPES.get(owner)?.get(name));
+}
+
+/** Classifies a value no field owns, such as a list item: a bare struct in it is never typed. */
+export function classifyItem(value: unknown): AstValue {
+  return classify(value, undefined);
+}
+
 const UNKNOWN_NODE_TYPE = '';
 
-/**
- * Appends the nodes of a field value: the node it is, or the nodes of a list.
- * A bare struct of unknown type becomes an untyped node only when `untyped` is
- * set (a struct held directly by a field, which pglast exposes as a node); one
- * inside a list is skipped.
- */
-function collectNodes(value: unknown, structType: string | undefined, out: AstNode[], untyped: boolean): void {
-  const classified = classifyAstValue(value, structType);
-  if (classified.kind === 'list') {
-    for (const item of classified.items) {
-      collectNodes(item, undefined, out, false);
+/** The nodes of a list's items, nested lists flattened; a bare struct of unknown type is skipped. */
+function listNodes(items: readonly unknown[]): AstNode[] {
+  return items.flatMap((item) => {
+    const classified = classifyItem(item);
+    if (classified.kind === 'list') {
+      return listNodes(classified.items);
     }
-  } else if (classified.kind === 'node') {
-    out.push(new AstNode(classified.type, classified.fields));
-  } else if (classified.kind === 'struct' && untyped) {
-    out.push(new AstNode(UNKNOWN_NODE_TYPE, classified.fields));
-  }
+    return classified.kind === 'node' ? [new AstNode(classified.type, classified.fields)] : [];
+  });
 }
 
 /**
  * A parse-tree node: a `{ NodeType: {...} }` wrapper, or a bare struct whose
- * type is known from its owning field ({@link structFieldType}), as pglast exposes
+ * type is known from its owning field ({@link classifyField}), as pglast exposes
  * both. Accessors return `undefined` for omitted (false/empty/zero) fields.
  */
 export class AstNode {
@@ -186,22 +186,21 @@ export class AstNode {
 
   /** A single child node (wrapped, or a bare struct of a known type). */
   node(name: string): AstNode | undefined {
-    const out: AstNode[] = [];
-    const value = this.fields[name];
-    if (!Array.isArray(value)) {
-      collectNodes(value, structFieldType(this.type, name), out, false);
-    }
-    return out[0];
+    const classified = classifyField(this.type, name, this.fields[name]);
+    return classified.kind === 'node' ? new AstNode(classified.type, classified.fields) : undefined;
   }
 
   /** The nodes of a list field; empty when the field is absent. */
   nodes(name: string): AstNode[] {
-    const out: AstNode[] = [];
     const value = this.fields[name];
-    if (Array.isArray(value)) {
-      collectNodes(value, undefined, out, false);
-    }
-    return out;
+    return Array.isArray(value) ? listNodes(value) : [];
+  }
+
+  /** The `sval`s of the String nodes of a list field. */
+  strings(name: string): string[] {
+    return this.nodes(name)
+      .filter((item) => item.is('String'))
+      .map((item) => item.string('sval') ?? '');
   }
 
   /** A field that is either one node or a list of nodes (e.g. `A_Expr.rexpr`); empty list is undefined. */
@@ -217,9 +216,16 @@ export class AstNode {
   children(): AstNode[] {
     const out: AstNode[] = [];
     for (const [name, value] of Object.entries(this.fields)) {
-      // pglast exposes every bare struct held by a field as a node, listed or
-      // not; an unlisted one is an untyped node that dispatches no visit method.
-      collectNodes(value, structFieldType(this.type, name), out, true);
+      const classified = classifyField(this.type, name, value);
+      if (classified.kind === 'list') {
+        out.push(...listNodes(classified.items));
+      } else if (classified.kind === 'node') {
+        out.push(new AstNode(classified.type, classified.fields));
+      } else if (classified.kind === 'struct') {
+        // pglast exposes every bare struct held by a field as a node, listed or
+        // not; an unlisted one is an untyped node that dispatches no visit method.
+        out.push(new AstNode(UNKNOWN_NODE_TYPE, classified.fields));
+      }
     }
     return out;
   }

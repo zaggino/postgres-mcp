@@ -5,8 +5,8 @@ import { ALLOWED_EXTENSIONS, ALLOWED_FUNCTIONS, ALLOWED_NODE_TYPES, ALLOWED_STMT
 import { parseIndexStmt } from './index-definition.ts';
 import type { Identifier } from './literal.ts';
 import { paramSqlToQuery } from './literal.ts';
-import type { RawStmtJson } from './pg-ast.ts';
-import { asWrappedNode, classifyAstValue, parseSql, SqlParseError, structFieldType } from './pg-ast.ts';
+import type { AstValue, RawStmtJson } from './pg-ast.ts';
+import { asWrappedNode, classifyField, classifyItem, parseSql, SqlParseError } from './pg-ast.ts';
 import type { DbConnPool, QueryOptions, ResultSet, Row, SqlExecutor, Table, TableOptions } from './sql-driver.ts';
 import { QueryTimeoutError } from './sql-driver.ts';
 
@@ -85,9 +85,9 @@ function checkHypotheticalIndexDefinition(args: unknown): void {
   }
   const { elements, including, whereClause } = parseIndexStmt(definition);
   for (const element of [...elements, ...including]) {
-    validateValue(element.expr);
+    validateValue(classifyItem(element.expr));
   }
-  validateValue(whereClause);
+  validateValue(classifyItem(whereClause));
 }
 
 function checkFunctionCall(fields: JsonObject): void {
@@ -152,19 +152,18 @@ function validateNode(type: string, fields: JsonObject): void {
     checkNodeRules(type, fields);
   }
   for (const [name, value] of Object.entries(fields)) {
-    validateValue(value, structFieldType(type, name));
+    validateValue(classifyField(type, name, value));
   }
 }
 
 /**
- * Validates a field value at any depth, as {@link classifyAstValue} classifies
- * it. A bare struct of unknown type is rejected, never skipped.
+ * Validates a classified parse-tree value at any depth. A bare struct of
+ * unknown type is rejected, never skipped.
  */
-function validateValue(value: unknown, structType?: string): void {
-  const classified = classifyAstValue(value, structType);
+function validateValue(classified: AstValue): void {
   if (classified.kind === 'list') {
     for (const item of classified.items) {
-      validateValue(item);
+      validateValue(classifyItem(item));
     }
   } else if (classified.kind === 'node') {
     validateNode(classified.type, classified.fields);

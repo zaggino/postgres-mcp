@@ -20,7 +20,7 @@ Its agent instructions require the file itself to be updated in the same change 
 
 ## 2026-11-26 · Minor · Bug · Bind-parameter collector has a dead `AEXPR_OP` branch and may miss `IN (SELECT ...)`
 
-The `A_Expr` visitor in `src/sql/bind-params.ts` ends with a branch for `kind === "AEXPR_OP"` with a `SelectStmt` right-hand side, ported from upstream's `kind == 0` whose comment meant `IN`. The block just above already visits any `SelectStmt` right-hand side in its own scope, so the branch only repeats that visit. `libpg-query` parses `x IN (SELECT ...)` as a `SubLink` (`ANY_SUBLINK`), not an `A_Expr`, and `x IN (1, 2)` as `AEXPR_IN` with a `List`, so neither form reaches the branch. Delete it, and check whether the columns of an `IN (SELECT ...)` subquery are collected in the subquery's scope.
+The `A_Expr` visitor of `ColumnCollector` in `src/sql/column-collector.ts` ends with a branch for `kind === "AEXPR_OP"` with a `SelectStmt` right-hand side, ported from upstream's `kind == 0` whose comment meant `IN`. The block just above already visits any `SelectStmt` right-hand side in its own scope, so the branch only repeats that visit. `libpg-query` parses `x IN (SELECT ...)` as a `SubLink` (`ANY_SUBLINK`), not an `A_Expr`, and `x IN (1, 2)` as `AEXPR_IN` with a `List`, so neither form reaches the branch. Delete it, and check whether the columns of an `IN (SELECT ...)` subquery are collected in the subquery's scope.
 
 ## 2026-11-26 · Minor · Bug · Workload SQL is lowercased wholesale
 
@@ -48,11 +48,11 @@ The node allowlist in `src/sql/allowlists.ts` includes types that appear only in
 
 ## 2026-11-26 · Minor · Bug · Column collection stops after a nested SELECT
 
-`ColumnCollector` in `src/sql/bind-params.ts` resets its `inside_select` state when it leaves a nested SELECT, so columns after a subquery in the same scope are not collected.
+`ColumnCollector` in `src/sql/column-collector.ts` resets its `inside_select` state when it leaves a nested SELECT, so columns after a subquery in the same scope are not collected.
 
 ## 2026-11-26 · Minor · Bug · Derived-table aliases are treated as table names
 
-`TableAliasVisitor` in `src/sql/bind-params.ts` records a subquery alias as a table. The statistics lookup then queries `pg_stats` for a table that does not exist, and the fallback key `most_common_vals` is never selected by the stats query.
+`TableAliasVisitor` in `src/sql/column-collector.ts` records a subquery alias as a table. The statistics lookup then queries `pg_stats` for a table that does not exist, and the fallback key `most_common_vals` is never selected by the stats query.
 
 ## 2026-11-26 · Minor · Bug · Parameter replacement works on the original query and mishandles `$10`
 
@@ -60,7 +60,7 @@ The node allowlist in `src/sql/allowlists.ts` includes types that appear only in
 
 ## 2026-11-26 · Minor · Bug · Unqualified columns are assigned to the first table in scope
 
-`src/sql/bind-params.ts` attributes every unqualified column to the first table in the query. In joins this looks up statistics for the wrong table.
+`ColumnCollector` in `src/sql/column-collector.ts` attributes every unqualified column to the first table in the query. In joins this looks up statistics for the wrong table.
 
 ## 2026-11-26 · Minor · Bug · Column names are embedded unescaped in regular expressions
 

@@ -1,5 +1,3 @@
-import { isJsonObject } from '../json.ts';
-import { stringList } from '../sql/bind-params.ts';
 import * as cell from '../sql/cells.ts';
 import { literal } from '../sql/literal.ts';
 import { AstNode, loadParser, parseSqlSync } from '../sql/pg-ast.ts';
@@ -565,13 +563,13 @@ export class DatabaseTuningAdvisor extends IndexTuningBase {
   /** Convert an AST expression (like FuncCall) to a string, e.g. "lower(name)". */
   astExprToString(expr: AstNode): string {
     if (expr.is('FuncCall')) {
-      const names = stringList(expr, 'funcname');
+      const names = expr.strings('funcname');
       const funcName = names.length > 0 ? names.join('.') : 'unknown_func';
       const args = expr.nodes('args').map((arg) => this.astExprToString(arg));
       return `${funcName}(${args.join(',')})`;
     }
     if (expr.is('ColumnRef')) {
-      const fields = stringList(expr, 'fields');
+      const fields = expr.strings('fields');
       return fields.length > 0 ? fields.join('.') : 'unknown_column';
     }
     if (expr.is('A_Const')) {
@@ -579,14 +577,14 @@ export class DatabaseTuningAdvisor extends IndexTuningBase {
       if (sval !== undefined) {
         return sval;
       }
-      const { ival } = expr.fields;
-      if (isJsonObject(ival)) {
+      const ival = expr.node('ival');
+      if (ival) {
         // libpg-query omits ival.ival when the integer is 0
-        return typeof ival.ival === 'number' ? String(ival.ival) : '0';
+        return String(ival.number('ival') ?? 0);
       }
-      const { fval } = expr.fields;
-      if (isJsonObject(fval) && typeof fval.fval === 'string') {
-        return fval.fval;
+      const fval = expr.node('fval')?.string('fval');
+      if (fval !== undefined) {
+        return fval;
       }
     }
     // Other expressions never equal a plain column name

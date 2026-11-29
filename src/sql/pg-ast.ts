@@ -118,9 +118,9 @@ function classify(value: unknown, structType: string | undefined): AstValue {
   if (!isJsonObject(value)) {
     return { kind: 'scalar' };
   }
-  const wrapped = asWrappedNode(value);
+  const wrapped = AstNode.from(value);
   if (wrapped) {
-    return { kind: 'node', node: new AstNode(wrapped.type, wrapped.fields) };
+    return { kind: 'node', node: wrapped };
   }
   if (structType !== undefined) {
     return { kind: 'node', node: new AstNode(structType, value) };
@@ -190,13 +190,13 @@ export class AstNode {
 
   /** A single child node (wrapped, or a bare struct of a known type). */
   node(name: string): AstNode | undefined {
-    const classified = classifyField(this.type, name, this.fields[name]);
+    const classified = this.classified(name);
     return classified.kind === 'node' ? classified.node : undefined;
   }
 
   /** The nodes of a list field; empty when the field is absent. */
   nodes(name: string): AstNode[] {
-    const classified = classifyField(this.type, name, this.fields[name]);
+    const classified = this.classified(name);
     return classified.kind === 'list' ? listNodes(classified.items) : [];
   }
 
@@ -209,11 +209,16 @@ export class AstNode {
 
   /** A field that is either one node or a list of nodes (e.g. `A_Expr.rexpr`); empty list is undefined. */
   operand(name: string): AstNode | AstNode[] | undefined {
-    if (Array.isArray(this.fields[name])) {
-      const list = this.nodes(name);
+    const classified = this.classified(name);
+    if (classified.kind === 'list') {
+      const list = listNodes(classified.items);
       return list.length > 0 ? list : undefined;
     }
-    return this.node(name);
+    return classified.kind === 'node' ? classified.node : undefined;
+  }
+
+  private classified(name: string): AstValue {
+    return classifyField(this.type, name, this.fields[name]);
   }
 
   /** Child nodes in field (slot) order, lists flattened. */

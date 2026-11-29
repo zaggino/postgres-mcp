@@ -155,10 +155,11 @@ export class ColumnCollector extends Visitor {
       return;
     }
 
-    const scope = this.contextStack.at(-1) ?? {
-      tables: new Set<string>(),
-      aliases: new Map<string, string>(),
-    };
+    // insideSelect is set only while a SelectStmt's scope is on the stack.
+    const scope = this.contextStack.at(-1);
+    if (!scope) {
+      return;
+    }
 
     if (fields.length === 2 && first !== undefined && second !== undefined) {
       // Qualified column (e.g., u.name)

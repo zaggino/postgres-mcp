@@ -31,12 +31,12 @@ export class ConditionColumnCollector extends Visitor {
       node.node('havingClause'),
       ...node.nodes('sortClause').map((sortItem) => sortItem.node('node')),
     ];
-    const cached = this.inCondition;
+    const wasInCondition = this.inCondition;
     this.inCondition = true;
     for (const condition of conditions) {
       this.visit(condition);
     }
-    this.inCondition = cached;
+    this.inCondition = wasInCondition;
 
     this.scopes.pop();
   }

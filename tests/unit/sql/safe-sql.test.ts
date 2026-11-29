@@ -712,4 +712,18 @@ describe('SafeSqlDriver.executeTable', () => {
 
     expect(inner.executeTable.mock.calls).toEqual([[`${PREFIX}SELECT 1`, true, {}]]);
   });
+
+  it('validates and prefixes a cleanup statement like the query', async () => {
+    const inner = fakeExecutor(() => []);
+    const safeDriver = new SafeSqlDriver(inner);
+
+    await safeDriver.executeTable('SELECT 1', true, { cleanup: 'SELECT hypopg_reset()' });
+    await expect(safeDriver.executeTable('SELECT 1', true, { cleanup: "SELECT pg_read_file('x')" })).rejects.toThrow(
+      'Function pg_read_file is not allowed'
+    );
+
+    expect(inner.executeTable.mock.calls).toEqual([
+      [`${PREFIX}SELECT 1`, true, { cleanup: `${PREFIX}SELECT hypopg_reset()` }],
+    ]);
+  });
 });

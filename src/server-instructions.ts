@@ -32,7 +32,7 @@ export function serverInstructions(registry: DatabaseRegistry): string {
     prefixed ? "Discovered names carry their server's prefix; inside the database the name is unprefixed." : '',
     accessModeClause(registry),
     'Cancelling a call cancels its running statement.',
-    'Hypothetical indexes created through execute_sql last only for that call.',
+    'execute_sql resets hypothetical indexes after a call that names a hypopg function.',
     offersCancelQuery(registry) ? 'Call cancel_query to list running calls or cancel one by call_id.' : '',
     'An "Error:" result without isError is Postgres rejecting the statement; with isError the call failed for another reason (restricted-mode refusal, invalid argument, an extension missing or not preloaded, missing ANALYZE, connection, configuration or server failure). The index advisor tools set isError on every failure, a Postgres rejection included.',
     'analyze_db_health reports a failing check on its own line and still runs the others.',

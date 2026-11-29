@@ -228,10 +228,11 @@ describeWithPostgres('explain plan with a real database', (postgres) => {
     expect(result.value.toLowerCase()).toMatch(RELATION_NOT_EXIST);
   });
 
+  const backendPid = async () =>
+    cell.integer(cell.single(await queryRows(sqlDriver, 'SELECT pg_backend_pid() AS pid')), 'pid');
+
   test('leaves no hypothetical index on the connection after explaining with one', async () => {
     await queryRows(sqlDriver, 'CREATE EXTENSION IF NOT EXISTS hypopg');
-    const backendPid = async () =>
-      cell.integer(cell.single(await queryRows(sqlDriver, 'SELECT pg_backend_pid() AS pid')), 'pid');
     const pidBefore = await backendPid();
 
     const result = await new ExplainPlanTool(new SafeSqlDriver(sqlDriver)).explainWithHypotheticalIndexes(
@@ -248,8 +249,6 @@ describeWithPostgres('explain plan with a real database', (postgres) => {
 
   test('leaves no hypothetical index on the connection after execute_sql creates one', async () => {
     await queryRows(sqlDriver, 'CREATE EXTENSION IF NOT EXISTS hypopg');
-    const backendPid = async () =>
-      cell.integer(cell.single(await queryRows(sqlDriver, 'SELECT pg_backend_pid() AS pid')), 'pid');
     const pidBefore = await backendPid();
 
     const result = await executeSql(

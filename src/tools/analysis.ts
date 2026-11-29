@@ -13,7 +13,7 @@ import { MAX_NUM_INDEX_TUNING_QUERIES } from '../index/index-opt-base.ts';
 import { TextPresentation } from '../index/presentation.ts';
 import { toJson } from '../json.ts';
 import { decodeArrayColumns } from '../sql/array-types.ts';
-import { HYPOPG_RESET, checkExtension, requireHypopg } from '../sql/extension-utils.ts';
+import { hypopgResetOptions, requireHypopg } from '../sql/extension-utils.ts';
 import type { SqlExecutor } from '../sql/safe-sql.ts';
 import { TopQueriesCalc } from '../top-queries/top-queries-calc.ts';
 import { formatError, formatTextResponse } from './result.ts';
@@ -69,12 +69,8 @@ function uniqueColumnKeys(names: readonly string[]): string[] {
   });
 }
 
-// Only SQL that names hypopg can create hypothetical indexes in restricted mode, so the text gate saves a catalog query per call.
-const HYPOPG_MENTION = /hypopg/iu;
-
 export async function executeSql(sqlDriver: SqlExecutor, sql: string): Promise<CallToolResult> {
-  const cleanup = HYPOPG_MENTION.test(sql) && (await checkExtension(sqlDriver, 'hypopg', false)).isInstalled;
-  const table = await sqlDriver.executeTable(sql, false, cleanup ? { cleanup: HYPOPG_RESET } : {});
+  const table = await sqlDriver.executeTable(sql, false, await hypopgResetOptions(sqlDriver, sql));
   const { columns, rows } = await decodeArrayColumns(sqlDriver, table);
   if (columns.length === 0) {
     return formatTextResponse('No results');

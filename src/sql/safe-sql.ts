@@ -270,23 +270,29 @@ export class SafeSqlDriver implements SqlExecutor {
     query: string,
     params: readonly unknown[] | null = null,
     _forceReadonly = true,
-    { cleanup }: QueryOptions = {}
+    options: QueryOptions = {}
   ): Promise<ResultSet> {
-    const options: QueryOptions = cleanup === undefined ? {} : { cleanup: await checked(cleanup) };
-    return await this.#restricted(query, (prefixed) =>
-      this.sqlDriver.executeResultSet(prefixed, params, true, options)
+    return await this.#restricted(query, options, (prefixed, checkedOptions) =>
+      this.sqlDriver.executeResultSet(prefixed, params, true, checkedOptions)
     );
   }
 
-  async executeTable(query: string, _forceReadonly = true, { cleanup }: QueryOptions = {}): Promise<Table> {
-    const options: QueryOptions = cleanup === undefined ? {} : { cleanup: await checked(cleanup) };
-    return await this.#restricted(query, (prefixed) => this.sqlDriver.executeTable(prefixed, true, options));
+  async executeTable(query: string, _forceReadonly = true, options: QueryOptions = {}): Promise<Table> {
+    return await this.#restricted(query, options, (prefixed, checkedOptions) =>
+      this.sqlDriver.executeTable(prefixed, true, checkedOptions)
+    );
   }
 
-  async #restricted<T>(query: string, run: (prefixed: string) => Promise<T>): Promise<T> {
+  /** Checks the cleanup and the query, then runs the query with both prefixed. */
+  async #restricted<T>(
+    query: string,
+    { cleanup }: QueryOptions,
+    run: (prefixed: string, options: QueryOptions) => Promise<T>
+  ): Promise<T> {
+    const options: QueryOptions = cleanup === undefined ? {} : { cleanup: await checked(cleanup) };
     const prefixed = await checked(query);
     try {
-      return await run(prefixed);
+      return await run(prefixed, options);
     } catch (error) {
       if (error instanceof QueryTimeoutError) {
         throw new RestrictedQueryTimeoutError(error.seconds, { cause: error.cause });

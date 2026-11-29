@@ -24,6 +24,8 @@ export class CatalogColumns {
   private readonly executor: SqlExecutor;
   /** Table name to its column names; null when the catalog has no such visible table. */
   private readonly cache = new Map<string, Set<string> | null>();
+  /** Set once a read failed; the catalog is not queried again by this instance. */
+  private failed = false;
 
   constructor(executor: SqlExecutor) {
     this.executor = executor;
@@ -31,8 +33,8 @@ export class CatalogColumns {
 
   /**
    * The `columns` map plus each unresolved column added to every candidate table that has it. A column no candidate
-   * table has (an output column of a derived table, say) is dropped. When the catalog cannot be read, a column whose
-   * scope has one table goes to it and one with several tables is dropped.
+   * table has (an output column of a derived table, say) is dropped, unless exactly one candidate has unknown columns
+   * (a table the catalog does not show, or a catalog that cannot be read): it gets the column.
    */
   async resolve(
     columns: ReadonlyMap<string, ReadonlySet<string>>,
@@ -48,26 +50,33 @@ export class CatalogColumns {
       return resolved;
     }
 
-    const loaded = await this.load(new Set(unresolved.flatMap((entry) => entry.tables)));
+    await this.load(new Set(unresolved.flatMap((entry) => entry.tables)));
     for (const { column, tables } of unresolved) {
-      if (loaded) {
-        for (const table of tables) {
-          if (this.cache.get(table)?.has(column)) {
-            addColumn(resolved, table, column);
-          }
-        }
-      } else if (tables.length === 1 && tables[0] !== undefined) {
-        addColumn(resolved, tables[0], column);
+      for (const table of this.owners(column, tables)) {
+        addColumn(resolved, table, column);
       }
     }
     return resolved;
   }
 
-  /** Reads the columns of the tables not cached yet in one query; false when that query failed. */
-  private async load(tables: ReadonlySet<string>): Promise<boolean> {
+  /**
+   * The candidates that have `column` according to the catalog. When none does, the one candidate whose columns are
+   * unknown (not visible to the catalog, or the read failed), if there is exactly one.
+   */
+  private owners(column: string, candidates: readonly string[]): string[] {
+    const known = candidates.filter((table) => this.cache.get(table)?.has(column));
+    if (known.length > 0) {
+      return known;
+    }
+    const unknown = candidates.filter((table) => !this.cache.get(table));
+    return unknown.length === 1 ? unknown : [];
+  }
+
+  /** Reads the columns of the tables not cached yet in one query; a failed query is remembered. */
+  private async load(tables: ReadonlySet<string>): Promise<void> {
     const missing = [...tables].filter((table) => !this.cache.has(table));
-    if (missing.length === 0) {
-      return true;
+    if (missing.length === 0 || this.failed) {
+      return;
     }
     try {
       const rows = await SafeSqlDriver.executeParamQuery(this.executor, COLUMNS_QUERY, [missing]);
@@ -78,10 +87,12 @@ export class CatalogColumns {
       for (const table of missing) {
         this.cache.set(table, found.get(table) ?? null);
       }
-      return true;
     } catch (error) {
-      log('WARNING', `Error reading the columns of ${missing.join(', ')} from the catalog: ${errorMessage(error)}`);
-      return false;
+      log(
+        'WARNING',
+        `Error reading the columns of ${JSON.stringify(missing)} from the catalog: ${errorMessage(error)}`
+      );
+      this.failed = true;
     }
   }
 }

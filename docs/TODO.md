@@ -228,3 +228,23 @@ Each call sends its session settings (`statement_timeout`, and in restricted mod
 ## 2026-11-29 · Minor · Tests · SqlBindParams tests spy on its internals
 
 The `replace parameters` tests in `tests/unit/index/dta-calc.test.ts` spy on `extractStmtColumns`/`identifyParameterColumn`/`getColumnStatistics` and hand-build `ColumnStats`; move them to `tests/unit/sql/bind-params.test.ts` on the `statsDriver` seam and make those methods private.
+
+## 2026-11-29 · Major · Refactor · Column collectors patch the visitor instead of walking scopes
+
+Both collectors (`src/sql/column-collector.ts`, `src/index/condition-column-collector.ts`) subclass the always-descending `Visitor` and hand-walk clauses, so each SelectStmt is processed 2^depth times and the code needs `inNestedSelect` guards, the two-lookup `CteVisibility`, the `addUnresolved` dedupe and per-visit query levels. The two collectors are one algorithm with different clause lists, and callers must merge `columns` with `unresolved` and resolve them (`SqlBindParams.extractStmtColumns` vs inline in `dta-calc.ts`); `SqlBindParams`'s default `CatalogColumns` forfeits the shared cache. Remedy: one recursive collector with a parent scope chain, parameterised by a clause list, behind one `collectColumns(stmt, clauses, catalog)` entry point with a required `CatalogColumns`; one walk could feed both `countColumnUsage` and `filterCandidatesByQueryConditions`.
+
+## 2026-11-29 · Minor · Bug · Target-list aliases are shared across query levels
+
+The alias map is keyed by name only and a subquery is visited at different levels by different walks, so in `SELECT a AS x FROM t WHERE k IN (SELECT b AS x FROM u) ORDER BY x` the inner `x` overwrites the outer before ORDER BY, and `ConditionColumnCollector` drops `a`.
+
+## 2026-11-29 · Minor · Bug · Unqualified outer columns in a correlated subquery are dropped
+
+An unqualified column inside a subquery gets only the subquery's tables as candidates, so an outer column referenced without a qualifier is lost.
+
+## 2026-11-29 · Minor · Bug · A scope's tables include those of its FROM subqueries
+
+`scopeOf` walks FROM items with the unbounded `TableAliasVisitor`, so `FROM (SELECT … FROM inner_t) d JOIN t` lists `inner_t` as a candidate for outer unqualified columns, and a nested WITH's names apply to every RangeVar visited later in that walk.
+
+## 2026-11-29 · Minor · Bug · The catalog column lookup keys tables by bare name
+
+Collectors drop the schema, so two tables of the same name in different schemas are conflated, and a table outside `search_path` is unknown to `CatalogColumns` (handled only by the single-candidate fallback).

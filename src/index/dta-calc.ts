@@ -319,7 +319,6 @@ export class DatabaseTuningAdvisor extends IndexTuningBase {
 
       // Add the best index and update metrics
       currentIndexes.add(bestIndex);
-      candidateIndexes.delete(bestIndex);
       candidatesByKey.delete(bestIndex.indexDefinition.key);
 
       currentTime = bestTime;

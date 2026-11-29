@@ -806,6 +806,16 @@ test('condition column collector includes JOIN condition columns', async () => {
   });
 });
 
+test('condition column collector credits a correlated reference to the enclosing query table', async () => {
+  const parsed = await parseStatement(
+    'SELECT o.a FROM orders o WHERE EXISTS (SELECT 1 FROM items i WHERE i.oid = o.id)'
+  );
+
+  const conditions = new ConditionColumnCollector();
+  conditions.visit(parsed);
+  expect(toRecord(conditions.conditionColumns)).toEqual({ orders: ['id'], items: ['oid'] });
+});
+
 test('condition column collector resolves column aliases in conditions', async () => {
   const parsed = await parseStatement(`
     SELECT u.name, u.age, COUNT(o.id) as order_count , o.order_date as begin_order_date, o.status as order_status

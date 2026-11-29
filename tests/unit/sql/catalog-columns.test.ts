@@ -67,3 +67,26 @@ test('the columns of a table are read once', async () => {
 
   expect(sentQueries(executor.executeResultSet).filter(isCatalogQuery)).toHaveLength(1);
 });
+
+test('a single-table scope credits its column when the catalog does not show the table', async () => {
+  const catalog = new CatalogColumns(catalogExecutor({ users: ['id'] }));
+
+  await expect(resolveColumns(catalog, 'SELECT 1 FROM other_schema_orders WHERE total > 10')).resolves.toEqual({
+    other_schema_orders: ['total'],
+  });
+});
+
+test('after a failed catalog read the catalog is not queried again', async () => {
+  const executor = fakeExecutor((query) => {
+    if (isCatalogQuery(query)) {
+      throw new Error('permission denied');
+    }
+    return [];
+  });
+  const catalog = new CatalogColumns(executor);
+
+  await resolveColumns(catalog, 'SELECT 1 FROM orders WHERE total > 10');
+  await resolveColumns(catalog, 'SELECT 1 FROM items WHERE qty > 10');
+
+  expect(sentQueries(executor.executeResultSet).filter(isCatalogQuery)).toHaveLength(1);
+});

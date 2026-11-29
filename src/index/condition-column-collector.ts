@@ -7,6 +7,7 @@ import {
   CteVisibility,
   inNestedSelect,
   scopeOf,
+  tableForQualifier,
 } from '../sql/column-collector.ts';
 import type { AstNode } from '../sql/pg-ast.ts';
 import { Visitor } from '../sql/pg-ast.ts';
@@ -83,12 +84,11 @@ export class ConditionColumnCollector extends Visitor {
     const fields = node.strings('fields');
     const [first, second] = fields;
     if (fields.length === 2 && first !== undefined && second !== undefined) {
-      // Table.column format: resolve alias to the actual table. A derived table or CTE has its columns collected
-      // in its own subquery's scope.
-      if (scope.derived.has(first) && !scope.aliases.has(first)) {
-        return;
+      // Table.column format: resolve alias to the actual table, possibly of an enclosing query.
+      const table = tableForQualifier(this.scopes, first);
+      if (table !== undefined) {
+        addColumn(this.conditionColumns, table, second);
       }
-      addColumn(this.conditionColumns, scope.aliases.get(first) ?? first, second);
     } else if (fields.length === 1 && first !== undefined) {
       addUnresolved(this.unresolved, first, scope);
     }

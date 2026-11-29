@@ -38,6 +38,11 @@ async function analyse(sql: string): Promise<Analysis> {
   };
 }
 
+/** The columns of a statement, compared exactly. */
+async function columnsOf(sql: string): Promise<Record<string, string[]>> {
+  return (await analyse(sql)).columns;
+}
+
 test('a single table with WHERE and ORDER BY collects both columns', async () => {
   await expect(analyse("SELECT * FROM users WHERE name = 'Alice' ORDER BY age")).resolves.toEqual({
     tables: ['users'],
@@ -76,36 +81,41 @@ test('a subquery in FROM is scanned and its alias is no table', async () => {
 
 test('a CTE name is no table and its body is collected', async () => {
   await expect(
-    analyse('WITH recent AS (SELECT id, total FROM orders WHERE total > 10) SELECT r.id FROM recent r')
-  ).resolves.toMatchObject({
-    columns: { orders: ['id', 'total'] },
-  });
+    columnsOf('WITH recent AS (SELECT id, total FROM orders WHERE total > 10) SELECT r.id FROM recent r')
+  ).resolves.toEqual({ orders: ['id', 'total'] });
 });
 
 test('a column after a scalar subquery in the select list is still collected', async () => {
   await expect(
-    analyse('SELECT (SELECT max(x) FROM t2), u.name FROM users u WHERE u.id = 1 ORDER BY u.created')
-  ).resolves.toMatchObject({
-    columns: { users: ['created', 'id', 'name'], t2: ['x'] },
-  });
+    columnsOf('SELECT (SELECT max(x) FROM t2), u.name FROM users u WHERE u.id = 1 ORDER BY u.created')
+  ).resolves.toEqual({ users: ['created', 'id', 'name'], t2: ['x'] });
 });
 
 test('GROUP BY, DISTINCT ON and a named window collect their columns', async () => {
-  await expect(analyse('SELECT count(*) FROM orders GROUP BY status')).resolves.toMatchObject({
-    columns: { orders: ['status'] },
-  });
-  await expect(analyse('SELECT DISTINCT ON (region) 1 FROM orders')).resolves.toMatchObject({
-    columns: { orders: ['region'] },
-  });
+  await expect(columnsOf('SELECT count(*) FROM orders GROUP BY status')).resolves.toEqual({ orders: ['status'] });
+  await expect(columnsOf('SELECT DISTINCT ON (region) 1 FROM orders')).resolves.toEqual({ orders: ['region'] });
   await expect(
-    analyse('SELECT sum(x) OVER w FROM orders WINDOW w AS (PARTITION BY region ORDER BY created)')
-  ).resolves.toMatchObject({ columns: { orders: ['created', 'region', 'x'] } });
+    columnsOf('SELECT sum(x) OVER w FROM orders WINDOW w AS (PARTITION BY region ORDER BY created)')
+  ).resolves.toEqual({ orders: ['created', 'region', 'x'] });
 });
 
 test('IN (SELECT ...) collects the subquery column under the subquery table', async () => {
-  await expect(analyse('SELECT id FROM t1 WHERE id IN (SELECT y FROM t2)')).resolves.toMatchObject({
-    columns: { t1: ['id'], t2: ['y'] },
+  await expect(columnsOf('SELECT id FROM t1 WHERE id IN (SELECT y FROM t2)')).resolves.toEqual({
+    t1: ['id'],
+    t2: ['y'],
   });
+});
+
+test('a correlated reference is credited to the enclosing query table, not to a table named by its alias', async () => {
+  await expect(
+    columnsOf('SELECT o.a FROM orders o WHERE EXISTS (SELECT 1 FROM items i WHERE i.oid = o.id)')
+  ).resolves.toEqual({ orders: ['a', 'id'], items: ['oid'] });
+});
+
+test('a table inside a non-recursive CTE body of the same name is the real table', async () => {
+  await expect(
+    columnsOf('WITH orders AS (SELECT * FROM orders WHERE status = 1) SELECT * FROM orders')
+  ).resolves.toEqual({ orders: ['status'] });
 });
 
 test('GROUP BY, HAVING and an ORDER BY on a select alias collect the underlying column', async () => {

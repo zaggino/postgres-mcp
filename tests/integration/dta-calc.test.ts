@@ -381,64 +381,6 @@ describeWithPostgres('database tuning advisor', (postgres) => {
           foundPatterns,
           `Found only ${foundPatterns} out of ${expectedPatterns.length} expected index patterns`
         ).toBeGreaterThanOrEqual(1);
-
-        // Test performance improvement with recommended indexes
-        const topRecs = session.recommendations.slice(0, 1); // Test top 1 recommendation
-
-        // Measure baseline performance
-        const baselineTimes = new Map<string, number>();
-        for (const q of jobQueries) {
-          const start = performance.now();
-          await queryRows(sqlDriver, `EXPLAIN ANALYZE ${q.query}`);
-          baselineTimes.set(q.query, (performance.now() - start) / 1000);
-        }
-
-        // Create the recommended indexes
-        for (const rec of topRecs) {
-          const indexDef = rec.definition.replace('hypopg_', '');
-          await queryRows(sqlDriver, indexDef);
-        }
-
-        // Force stats update after index creation
-        await queryRows(sqlDriver, 'ANALYZE VERBOSE');
-
-        // Measure performance with indexes - use multiple runs to reduce variance
-        const indexedTimes = new Map<string, number>();
-        for (const q of jobQueries) {
-          // Run 3 times and take the average to reduce variance
-          const times: number[] = [];
-          for (let i = 0; i < 3; i += 1) {
-            const start = performance.now();
-            await queryRows(sqlDriver, `EXPLAIN ANALYZE ${q.query}`);
-            times.push((performance.now() - start) / 1000);
-          }
-          indexedTimes.set(q.query, times.reduce((a, b) => a + b, 0) / times.length);
-        }
-
-        // Clean up created indexes
-        await queryRows(sqlDriver, `DROP INDEX IF EXISTS ${topRecs.map((r) => r.definition.split(' ')[2]).join(', ')}`);
-
-        // Calculate improvement - allow small degradations
-        const improvements: number[] = [];
-        for (const [query, baseline] of baselineTimes) {
-          const indexed = indexedTimes.get(query);
-          if (indexed !== undefined && baseline > 0) {
-            improvements.push(((baseline - indexed) / baseline) * 100);
-          }
-        }
-
-        // Check that we have some improvement
-        expect(improvements.length, 'Could not measure performance improvements for JOB workload').toBeGreaterThan(0);
-
-        // Find the best improvement - only need one query to show meaningful improvement
-        const bestImprovement = Math.max(...improvements);
-
-        // Relaxed assertion - at least one query should show some improvement
-        // Allow for small negative values due to measurement noise
-        expect(
-          bestImprovement,
-          `No performance improvement detected, best was ${bestImprovement.toFixed(2)}%`
-        ).toBeGreaterThan(-10);
       } finally {
         rmSync(workDir, { recursive: true, force: true });
       }

@@ -1,4 +1,5 @@
-import { AstNode, Visitor } from './pg-ast.ts';
+import type { AstNode } from './pg-ast.ts';
+import { Visitor } from './pg-ast.ts';
 
 /** Extracts table aliases and names from the SQL AST. */
 export class TableAliasVisitor extends Visitor {
@@ -73,23 +74,40 @@ function cteNamesOf(select: AstNode): string[] {
   );
 }
 
+/** What {@link CteVisibility} remembers of a SelectStmt: the CTE names it inherits, those it defines, and both. */
+interface VisibleCtes {
+  readonly inherited: ReadonlySet<string>;
+  readonly own: readonly string[];
+  readonly names: ReadonlySet<string>;
+  readonly recursive: boolean;
+}
+
 /**
  * Tracks the CTE names visible at each SelectStmt: its own and those of the enclosing ones. A SelectStmt reached by
  * the outer walk's descent (a CTE body, a FROM subquery) finds them through its nearest SelectStmt ancestor; one
- * reached by a nested `visit` call, which starts a new walk, through the SelectStmt being processed.
+ * reached by a nested `visit` call, which starts a new walk, through the SelectStmt being processed. The body of a
+ * non-recursive CTE sees the names its parent inherits plus the CTEs defined before it, not its own name or later
+ * ones, so a table of the same name inside the body is the real table; in a recursive WITH every name is visible.
  */
 export class CteVisibility {
-  private readonly visible = new WeakMap<object, ReadonlySet<string>>();
-  private readonly stack: ReadonlySet<string>[] = [];
+  private readonly visible = new WeakMap<object, VisibleCtes>();
+  private readonly stack: VisibleCtes[] = [];
 
   /** Enters `select` and returns the CTE names visible in it; pair with {@link leave}. */
   enter(ancestors: readonly AstNode[], select: AstNode): ReadonlySet<string> {
     const parent = ancestors.findLast((ancestor) => ancestor.is('SelectStmt'));
-    const inherited = (parent && this.visible.get(parent.fields)) ?? this.stack.at(-1) ?? new Set<string>();
+    const parentEntry = (parent && this.visible.get(parent.fields)) ?? this.stack.at(-1);
+    const cte = ancestors.at(-1);
+    let inherited = parentEntry?.names ?? new Set<string>();
+    if (parentEntry && parent && cte?.is('CommonTableExpr') && !parentEntry.recursive) {
+      const before = parentEntry.own.slice(0, cteNamesOf(parent).indexOf(cte.string('ctename') ?? ''));
+      inherited = new Set([...parentEntry.inherited, ...before]);
+    }
     const own = cteNamesOf(select);
     const names = own.length === 0 ? inherited : new Set([...inherited, ...own]);
-    this.visible.set(select.fields, names);
-    this.stack.push(names);
+    const entry = { inherited, own, names, recursive: select.node('withClause')?.fields.recursive === true };
+    this.visible.set(select.fields, entry);
+    this.stack.push(entry);
     return names;
   }
 
@@ -132,6 +150,28 @@ export function collectColumnAliases(select: AstNode, level: number, into: Map<s
  */
 export function inNestedSelect(ancestors: readonly AstNode[]): boolean {
   return ancestors.some((ancestor) => ancestor.is('SelectStmt'));
+}
+
+/**
+ * The table a column qualifier names: the innermost scope of `scopes` (innermost last) that has it as a table alias or
+ * a table decides, so a correlated reference reaches the enclosing query's table. Undefined for a derived-table or CTE
+ * name, whose columns are collected in its own subquery's scope, and for a qualifier no scope knows: the walk that
+ * holds the enclosing scope credits it.
+ */
+export function tableForQualifier(scopes: readonly Scope[], qualifier: string): string | undefined {
+  for (const scope of scopes.toReversed()) {
+    const aliased = scope.aliases.get(qualifier);
+    if (aliased !== undefined) {
+      return aliased;
+    }
+    if (scope.tables.has(qualifier)) {
+      return qualifier;
+    }
+    if (scope.derived.has(qualifier)) {
+      return undefined;
+    }
+  }
+  return undefined;
 }
 
 /** Adds `column` to the set of `table` in a by-table column map. */
@@ -264,56 +304,13 @@ export class ColumnCollector extends Visitor {
     }
 
     if (fields.length === 2 && first !== undefined && second !== undefined) {
-      // Qualified column (e.g., u.name). One of a derived table or CTE is collected in its own subquery's scope.
-      if (scope.derived.has(first) && !scope.aliases.has(first)) {
-        return;
+      // Qualified column (e.g., u.name), possibly of an enclosing query (a correlated reference).
+      const table = tableForQualifier(this.contextStack, first);
+      if (table !== undefined) {
+        addColumn(this.columns, table, second);
       }
-      addColumn(this.columns, scope.aliases.get(first) ?? first, second);
     } else if (fields.length === 1 && first !== undefined) {
       addUnresolved(this.unresolved, first, scope);
-    }
-  }
-
-  /** Visit an A_Expr node (arithmetic or comparison expression). */
-  visitAExpr(ancestors: readonly AstNode[], node: AstNode): void {
-    if (!this.insideSelect || inNestedSelect(ancestors)) {
-      return;
-    }
-    const lexpr = node.operand('lexpr');
-    if (lexpr) {
-      this.visit(lexpr);
-    }
-
-    const rexpr = node.operand('rexpr');
-    if (rexpr) {
-      if (rexpr instanceof AstNode && rexpr.is('SelectStmt')) {
-        this.visitInScope(rexpr);
-      } else {
-        this.visit(rexpr);
-      }
-    }
-  }
-
-  private visitInScope(subquery: AstNode): void {
-    this.contextStack.push(scopeOf([subquery]));
-    this.visit(subquery);
-    this.contextStack.pop();
-  }
-
-  /** Visit a JoinExpr node to handle JOIN conditions. */
-  visitJoinExpr(ancestors: readonly AstNode[], node: AstNode): void {
-    if (!this.insideSelect || inNestedSelect(ancestors)) {
-      return;
-    }
-    this.visit(node.node('larg'));
-    this.visit(node.node('rarg'));
-    this.visit(node.node('quals'));
-  }
-
-  /** Visit a SortBy node (ORDER BY expression). */
-  visitSortBy(ancestors: readonly AstNode[], node: AstNode): void {
-    if (this.insideSelect && !inNestedSelect(ancestors)) {
-      this.visit(node.node('node'));
     }
   }
 }

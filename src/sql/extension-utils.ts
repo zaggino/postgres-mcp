@@ -1,3 +1,5 @@
+import pg from 'pg';
+
 import { UsageError } from '../errors.ts';
 import * as cell from './cells.ts';
 import type { SqlExecutor } from './safe-sql.ts';
@@ -146,7 +148,7 @@ export async function checkExtension(
 export const PG_STAT_STATEMENTS = 'pg_stat_statements';
 
 /** Throws a UsageError with install instructions when pg_stat_statements is not installed in the database. */
-export async function requirePgStatStatements(sqlDriver: SqlExecutor, purpose: string): Promise<void> {
+async function requirePgStatStatements(sqlDriver: SqlExecutor, purpose: string): Promise<void> {
   if ((await checkExtension(sqlDriver, PG_STAT_STATEMENTS, false)).isInstalled) {
     return;
   }
@@ -159,6 +161,31 @@ export async function requirePgStatStatements(sqlDriver: SqlExecutor, purpose: s
       "**Is it safe?** Installing 'pg_stat_statements' is generally safe and a standard practice for performance " +
       'monitoring. It adds overhead by tracking statistics, but this is usually negligible unless under extreme load.'
   );
+}
+
+/**
+ * Runs `read`, which must only read the pg_stat_statements view, after checking that the extension is installed.
+ * Throws a UsageError with install instructions when it is not installed, and with the preload guidance when the
+ * server has not loaded it (the read then fails with SQLSTATE 55000).
+ */
+export async function readPgStatStatements<T>(
+  sqlDriver: SqlExecutor,
+  purpose: string,
+  read: () => Promise<T>
+): Promise<T> {
+  await requirePgStatStatements(sqlDriver, purpose);
+  try {
+    return await read();
+  } catch (error) {
+    if (error instanceof pg.DatabaseError && error.code === '55000') {
+      throw new UsageError(
+        'The pg_stat_statements extension is installed in this database, but the server has not loaded it.\n\n' +
+          'Add `pg_stat_statements` to `shared_preload_libraries` and restart the server.',
+        { cause: error }
+      );
+    }
+    throw error;
+  }
 }
 
 /** Throws a UsageError with install instructions when HypoPG is not installed in the database. */

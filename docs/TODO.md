@@ -257,10 +257,6 @@ Replace the tuples with `{ query, stmt, weight }`, `{ indexes, cost }` and `{ qu
 
 The per-sequence `SELECT … FROM <sequence>` in `src/database-health/sequence-health-calc.ts` errors with "permission denied" before `has_sequence_privilege` is consulted, so a role that cannot read one sequence gets no sequence report. Skip, or report, an unreadable sequence instead.
 
-## 2026-11-28 · Minor · Bug · A `pg_stat_statements` that is installed but not preloaded passes the extension check
-
-`requirePgStatStatements` (`src/sql/extension-utils.ts`) only looks in `pg_extension`. When the extension is created but missing from `shared_preload_libraries`, `get_top_queries` and `analyze_workload_indexes` pass the check and then fail on reading the view with SQLSTATE 55000, which comes back without the install guidance (and, from `get_top_queries`, as a statement rejection without `isError`). Treat 55000 on that read as the missing prerequisite.
-
 ## 2026-11-28 · Minor · Bug · A zero workload cost is reported as a base cost of 1
 
 `generateRecommendations` in `src/index/index-opt-base.ts` computes the base cost as `evaluateConfigurationCost(...) || 1`, so a workload the planner costs at 0 reports `base_cost: 1` in the advisor's `benefit_*` objects and summary, and its improvement multiple is computed against that 1. `costBenefit` (`src/index/advisor-result.ts`) already reports a zero cost as a null multiple; drop the fallback so the real cost reaches the output.

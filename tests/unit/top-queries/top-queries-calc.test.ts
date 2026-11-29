@@ -1,27 +1,29 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { describe, expect, it } from 'vitest';
 
 import type { SqlExecutor } from '../../../src/sql/safe-sql.ts';
 import type { Row } from '../../../src/sql/sql-driver.ts';
 import { TopQueriesCalc } from '../../../src/top-queries/top-queries-calc.ts';
+import type { RowHandler } from '../../support/fake-executor.ts';
 import { fakeExecutor } from '../../support/fake-executor.ts';
 
-const extensionUtils = vi.hoisted(() => ({
-  requirePgStatStatements: vi.fn(),
-}));
-
-vi.mock('../../../src/sql/extension-utils.ts', () => extensionUtils);
-
-type ExecuteResultSet = SqlExecutor['executeResultSet'];
+type ExecuteResultSetSpy = ReturnType<typeof fakeExecutor>['executeResultSet'];
 
 function row(cells: Row): Row {
   return cells;
 }
 
+/** A fake executor that answers the extension check as installed, and every other query through `handler`. */
+function pgStatStatementsExecutor(handler: RowHandler) {
+  return fakeExecutor((query, params) =>
+    query.includes('FROM pg_extension') ? [row({ extversion: '1.11' })] : handler(query, params)
+  );
+}
+
 function createDriver(): {
   driver: SqlExecutor;
-  executeResultSet: ReturnType<typeof vi.fn<ExecuteResultSet>>;
+  executeResultSet: ExecuteResultSetSpy;
 } {
-  const driver = fakeExecutor((query) =>
+  const driver = pgStatStatementsExecutor((query) =>
     query.includes('pg_stat_statements')
       ? [
           row({
@@ -51,16 +53,11 @@ function createDriver(): {
   return { driver, executeResultSet: driver.executeResultSet };
 }
 
-function executedQuery(executeResultSet: ReturnType<typeof vi.fn<ExecuteResultSet>>): string {
+function executedQuery(executeResultSet: ExecuteResultSetSpy): string {
   return String(executeResultSet.mock.lastCall?.[0]);
 }
 
 describe(TopQueriesCalc, () => {
-  beforeEach(() => {
-    vi.clearAllMocks();
-    extensionUtils.requirePgStatStatements.mockResolvedValue(undefined);
-  });
-
   it('sorts by total_exec_time when sorting by total', async () => {
     const { driver, executeResultSet } = createDriver();
 
@@ -84,7 +81,7 @@ describe(TopQueriesCalc, () => {
   });
 
   it('writes a call count above 2^53 exactly and a NaN time as a string', async () => {
-    const driver = fakeExecutor((query) =>
+    const driver = pgStatStatementsExecutor((query) =>
       query.includes('pg_stat_statements')
         ? [
             row({

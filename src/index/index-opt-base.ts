@@ -6,7 +6,7 @@ import { isJsonObject } from '../json.ts';
 import { logLine } from '../log.ts';
 import { SqlBindParams, TableAliasVisitor } from '../sql/bind-params.ts';
 import * as cell from '../sql/cells.ts';
-import { requireHypopg, requirePgStatStatements } from '../sql/extension-utils.ts';
+import { readPgStatStatements, requireHypopg } from '../sql/extension-utils.ts';
 import { IndexDefinition } from '../sql/index-definition.ts';
 import { AstNode, parseSql } from '../sql/pg-ast.ts';
 import type { SqlExecutor } from '../sql/safe-sql.ts';
@@ -256,11 +256,11 @@ export abstract class IndexTuningBase {
       session.workload = this.getWorkloadFromFile(sqlFile);
     } else {
       session.workloadSource = 'query_store';
-      await requirePgStatStatements(
+      session.workload = await readPgStatStatements(
         this.sqlDriver,
-        'read the workload from query statistics (or pass the queries to analyze_query_indexes instead)'
+        'read the workload from query statistics (or pass the queries to analyze_query_indexes instead)',
+        () => this.getQueryStats(minCalls, minAvgTimeMs, limit)
       );
-      session.workload = await this.getQueryStats(minCalls, minAvgTimeMs, limit);
     }
 
     if (session.workload.length === 0) {

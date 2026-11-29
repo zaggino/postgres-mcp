@@ -1,18 +1,12 @@
 import { errorMessage } from '../errors.ts';
 import type { JsonObject } from '../json.ts';
 import { isJsonObject } from '../json.ts';
-import {
-  ALLOWED_EXTENSIONS,
-  ALLOWED_FUNCTIONS,
-  ALLOWED_NODE_TYPES,
-  ALLOWED_STMT_TYPES,
-  STRUCT_FIELD_TYPES,
-} from './allowlists.ts';
+import { ALLOWED_EXTENSIONS, ALLOWED_FUNCTIONS, ALLOWED_NODE_TYPES, ALLOWED_STMT_TYPES } from './allowlists.ts';
 import { parseIndexStmt } from './index-definition.ts';
 import type { Identifier } from './literal.ts';
 import { paramSqlToQuery } from './literal.ts';
 import type { RawStmtJson } from './pg-ast.ts';
-import { asWrappedNode, parseSql, SqlParseError } from './pg-ast.ts';
+import { asWrappedNode, classifyAstValue, parseSql, SqlParseError, structFieldType } from './pg-ast.ts';
 import type { DbConnPool, QueryOptions, ResultSet, Row, SqlExecutor, Table, TableOptions } from './sql-driver.ts';
 import { QueryTimeoutError } from './sql-driver.ts';
 
@@ -157,34 +151,24 @@ function validateNode(type: string, fields: JsonObject): void {
     }
     checkNodeRules(type, fields);
   }
-  const structFields = STRUCT_FIELD_TYPES.get(type);
   for (const [name, value] of Object.entries(fields)) {
-    validateValue(value, structFields?.get(name));
+    validateValue(value, structFieldType(type, name));
   }
 }
 
 /**
- * Validates a field value at any depth. A value is a scalar, an array, a
- * wrapped node (`{ NodeType: {...} }`), an empty object (a NULL list item), or
- * a bare struct whose node type is only known from the owning field
- * (STRUCT_FIELD_TYPES). Anything else is rejected, never skipped.
+ * Validates a field value at any depth, as {@link classifyAstValue} classifies
+ * it. A bare struct of unknown type is rejected, never skipped.
  */
 function validateValue(value: unknown, structType?: string): void {
-  if (Array.isArray(value)) {
-    for (const item of value) {
+  const classified = classifyAstValue(value, structType);
+  if (classified.kind === 'list') {
+    for (const item of classified.items) {
       validateValue(item);
     }
-    return;
-  }
-  if (!isJsonObject(value)) {
-    return;
-  }
-  const node = asWrappedNode(value);
-  if (node) {
-    validateNode(node.type, node.fields);
-  } else if (structType !== undefined) {
-    validateNode(structType, value);
-  } else if (Object.keys(value).length > 0) {
+  } else if (classified.kind === 'node') {
+    validateNode(classified.type, classified.fields);
+  } else if (classified.kind === 'struct') {
     throw new Error('Unrecognised structure in parse tree');
   }
 }

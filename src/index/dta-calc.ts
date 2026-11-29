@@ -536,12 +536,7 @@ export class DatabaseTuningAdvisor extends IndexTuningBase {
       throw new TypeError(`Not an index statement: ${node?.type}`);
     }
 
-    // `relation` is a bare RangeVar struct
-    const relationJson = node.fields.relation;
-    const relation = isJsonObject(relationJson)
-      ? (AstNode.from(relationJson) ?? new AstNode('RangeVar', relationJson))
-      : undefined;
-    const tableName = relation?.string('relname');
+    const tableName = node.node('relation')?.string('relname');
     if (tableName === undefined) {
       throw new TypeError('Index statement has no table name');
     }

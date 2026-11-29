@@ -7,9 +7,9 @@ import { UsageError } from '../errors.ts';
 import { ExplainPlanTool } from '../explain/explain-plan.ts';
 import type { HypotheticalIndex } from '../explain/hypothetical-index.ts';
 import { checkHypotheticalIndexes } from '../explain/hypothetical-index.ts';
+import type { AdvisorResult } from '../index/advisor-result.ts';
 import { DatabaseTuningAdvisor } from '../index/dta-calc.ts';
 import { MAX_NUM_INDEX_TUNING_QUERIES } from '../index/index-opt-base.ts';
-import type { AdvisorOutput } from '../index/presentation.ts';
 import { TextPresentation } from '../index/presentation.ts';
 import { toJson } from '../json.ts';
 import { decodeArrayColumns } from '../sql/array-types.ts';
@@ -79,10 +79,9 @@ export async function executeSql(sqlDriver: SqlExecutor, sql: string): Promise<C
   return formatTextResponse(toJson(objects));
 }
 
-/** The structured result, and the same result as JSON text; the debug trace goes into the text only. */
-function advisorResponse({ result, trace }: AdvisorOutput): CallToolResult {
-  const text = toJson(trace ? { ...result, _langfuse_trace: trace } : result);
-  return { content: [{ type: 'text', text }], structuredContent: result };
+/** The structured result, and the same result as JSON text. */
+function advisorResponse(result: AdvisorResult): CallToolResult {
+  return { content: [{ type: 'text', text: toJson(result) }], structuredContent: result };
 }
 
 export async function analyzeWorkloadIndexes(sqlDriver: SqlExecutor, maxIndexSizeMb: number): Promise<CallToolResult> {

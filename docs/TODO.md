@@ -74,10 +74,6 @@ Regexes in `src/sql/bind-params.ts` use `\w`, which in JavaScript matches ASCII 
 
 Statistics values in `src/sql/bind-params.ts` pass through `number`, so very large `bigint` histogram bounds are rounded before being bound into the query.
 
-## 2026-11-26 · Minor · Bug · Empty hypothetical-index plan path needs a tracer
-
-`explainWithHypotheticalIndexes` in `src/explain/explain-plan.ts` fails with an error when the hypothetical index list is empty and no DTA tracer is supplied, instead of returning the infinite-cost fallback plan.
-
 ## 2026-11-26 · Minor · Bug · Infinite-cost fallback plan cannot become an artifact
 
 The fallback plan built in `src/explain/explain-plan.ts` has no `Node Type`, so `ExplainPlanArtifact` in `src/artifacts.ts` cannot be created from it.
@@ -229,7 +225,7 @@ About 30 `logLine` calls in `src/` (the SQL driver, index advisor, bind paramete
 
 ## 2026-11-27 · Minor · Refactor · Replace the Python-imitating helpers
 
-Several helpers exist only to reproduce Python's output or semantics: `pyTypeName` in `src/py-format.ts` (`<class 'dict'>` in the EXPLAIN result checks and traces in `src/explain/explain-plan.ts`), `pyFloatStr` (Python float text in the advisor traces in `src/index/dta-calc.ts`), `pyLog` and `pyDivide` in `src/index/dta-calc.ts`, and `pyStr` in `src/sql/bind-params.ts`. Replace `pyTypeName` with plain messages such as "expected a JSON array from EXPLAIN", use `String` in the traces, and replace the arithmetic helpers with plain JavaScript where the Python error cases cannot occur. `formatFixed` and `formatPercent` stay. The statistics literals in `bind-params.ts` are a separate entry.
+Several helpers exist only to reproduce Python's output or semantics: `pyTypeName` in `src/py-format.ts` (`<class 'dict'>` in the EXPLAIN result checks in `src/explain/explain-plan.ts`), `pyFloatStr` (Python float text in the statistics literals in `src/sql/bind-params.ts`), `pyLog` and `pyDivide` in `src/index/dta-calc.ts`, and `pyStr` in `src/sql/bind-params.ts`. Replace `pyTypeName` with plain messages such as "expected a JSON array from EXPLAIN", and replace the arithmetic helpers with plain JavaScript where the Python error cases cannot occur. `formatFixed` stays. The statistics literals in `bind-params.ts` are a separate entry.
 
 ## 2026-11-27 · Minor · Docs · Code comments cite upstream as the reason for behaviour
 
@@ -238,10 +234,6 @@ About 34 lines in `src/` and 6 in `tests/` that mention upstream or Python, and 
 ## 2026-11-28 · Minor · Bug · Statistics values are written into SQL as Python float text
 
 `SqlBindParams` in `src/sql/bind-params.ts` fills query parameters with values from `pg_stats`, writing floats through `pyFloatStr` (`1.0`, `1e-05`) and integers as plain text, with no cast. The literal's type then depends on its spelling, which can pick a different operator or plan from the one the real parameter type would. Write each value with an explicit cast to its column's type, and drop the `pyFloatStr` call.
-
-## 2026-11-28 · Minor · Feature · `naturalSize` uses decimal units
-
-`naturalSize` in `src/py-format.ts` reproduces `humanize.naturalsize` (base 1000, `kB`), and its output reaches users through the index advisor trace (`_langfuse_trace`, written in `src/index/dta-calc.ts`). `pg_size_pretty` and `psql` use base 1024, so the same size reads differently. Decide whether to switch to base 1024, or drop the helper once the trace stops using it.
 
 ## 2026-11-28 · Minor · Refactor · Tuples and forwarding classes in the advisor and explain code
 
@@ -269,17 +261,9 @@ Replace the tuples with `{ query, stmt, weight }`, `{ indexes, cost }` and `{ qu
 
 The per-sequence `SELECT … FROM <sequence>` in `src/database-health/sequence-health-calc.ts` errors with "permission denied" before `has_sequence_privilege` is consulted, so a role that cannot read one sequence gets no sequence report. Skip, or report, an unreadable sequence instead.
 
-## 2026-11-28 · Minor · Refactor · Replication health keeps branches for servers before PostgreSQL 10
-
-`ReplicationCalc` (`src/database-health/replication-calc.ts`) reads `server_version_num` itself and keeps `pg_last_xlog_*` and pre-9.4 slot branches. Decide the oldest supported server, delete the dead branches, and use `getPostgresVersion` (`src/sql/extension-utils.ts`) if a version check remains.
-
 ## 2026-11-28 · Minor · Bug · A `pg_stat_statements` that is installed but not preloaded passes the extension check
 
 `requirePgStatStatements` (`src/sql/extension-utils.ts`) only looks in `pg_extension`. When the extension is created but missing from `shared_preload_libraries`, `get_top_queries` and `analyze_workload_indexes` pass the check and then fail on reading the view with SQLSTATE 55000, which comes back without the install guidance (and, from `get_top_queries`, as a statement rejection without `isError`). Treat 55000 on that read as the missing prerequisite.
-
-## 2026-11-28 · Minor · Observability · The index advisor trace is lost when the analysis fails
-
-With `POSTGRES_MCP_INCLUDE_LANGFUSE_TRACE=true`, `_langfuse_trace` is part of a successful result only. A failure is thrown to `formatError`, so the trace that would explain where the search failed is dropped. If the trace is worth keeping, log it or attach it to the error result. Move the trace handling to the tool layer first (`advisorResponse` in `src/tools/analysis.ts` can read `indexTuning.dtaTraces`), which also removes `AdvisorOutput` from `src/index/presentation.ts`.
 
 ## 2026-11-28 · Minor · Bug · A zero workload cost is reported as a base cost of 1
 
@@ -316,3 +300,7 @@ The `privileges` arrays in `src/tools/objects.ts` come from `has_table_privilege
 ## 2026-11-28 · Minor · Bug · Hypothetical indexes created through `execute_sql` stay on the pooled connection
 
 `hypopg_create_index` is allowlisted, so `execute_sql` can create hypothetical indexes, and nothing resets them: they stay on that pooled backend until it closes. A later plain `explain_query` or `execute_sql` `EXPLAIN` that lands on it plans against indexes that do not exist (the explain path with hypothetical indexes is safe, because it starts with `hypopg_reset()`). Across a pool of five, a client also cannot rely on reaching the same backend again. Either reset hypopg after every `execute_sql` call through the driver's `cleanup` option (`QueryOptions` in `src/sql/sql-driver.ts`; `execute_sql` uses `executeTable`, which would need the option too) when hypopg is installed, or remove the hypopg functions from what `execute_sql` accepts and point callers to `explain_query`'s `hypothetical_indexes`. Either way, the leading `hypopg_reset()` in `generateExplainPlanWithHypotheticalIndexes` (`src/explain/explain-plan.ts`) then becomes redundant.
+
+## 2026-11-29 · Minor · Tests · PostgreSQL 18 is not in the integration matrix
+
+AWS RDS, Aurora and the community support PostgreSQL 18, but `ALL_VERSIONS` in `tests/support/postgres.ts` stops at 17. Add `'18'` once the HypoPG build in `tests/Dockerfile.postgres-hypopg` works on the 18 image, then update the README FAQ ("What Postgres versions are supported?") and `AGENTS.md`.

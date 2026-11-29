@@ -13,8 +13,6 @@ interface ValueCase {
   expr: string;
   /** Exact `execute_sql` output text. */
   expected: string;
-  /** Lowest PostgreSQL major version that supports the expression. */
-  minMajor?: number;
 }
 
 // Every statement runs after `SET TIME ZONE 'UTC'` (execute_sql returns the last result of a multi-statement string),
@@ -41,7 +39,7 @@ const cases: ValueCase[] = [
   },
   { expr: "'$1234.50'::money", expected: '[{"v":"$1,234.50"}]' },
   { expr: '4294967295::oid', expected: '[{"v":4294967295}]' },
-  { expr: "'9007199254740993'::xid8", expected: '[{"v":"9007199254740993"}]', minMajor: 13 },
+  { expr: "'9007199254740993'::xid8", expected: '[{"v":"9007199254740993"}]' },
   { expr: "'2024-02-29'::date", expected: '[{"v":"2024-02-29"}]' },
   { expr: "'infinity'::date", expected: '[{"v":"infinity"}]' },
   { expr: "'-infinity'::date", expected: '[{"v":"-infinity"}]' },
@@ -101,7 +99,7 @@ const cases: ValueCase[] = [
   { expr: "ARRAY['<(1,2),3>'::circle]", expected: '[{"v":["<(1,2),3>"]}]' },
   { expr: "'(3,4),(1,2)'::box", expected: '[{"v":"(3,4),(1,2)"}]' },
   { expr: 'int4range(1,5)', expected: '[{"v":"[1,5)"}]' },
-  { expr: 'int4multirange(int4range(1,5), int4range(10,12))', expected: '[{"v":"{[1,5),[10,12)}"}]', minMajor: 14 },
+  { expr: 'int4multirange(int4range(1,5), int4range(10,12))', expected: '[{"v":"{[1,5),[10,12)}"}]' },
   { expr: "'a fat cat'::tsvector", expected: `[{"v":"'a' 'cat' 'fat'"}]` },
   { expr: "'<a>1</a>'::xml", expected: '[{"v":"<a>1</a>"}]' },
   { expr: "ROW(1,'x')::vt_composite", expected: '[{"v":"(1,x)"}]' },
@@ -132,8 +130,7 @@ function toolResult(raw: unknown): { text: string; isError: boolean } {
   return { text: item.text, isError: isError === true };
 }
 
-describeWithPostgres('execute_sql value types', ({ connectionString, version }) => {
-  const major = Number(version);
+describeWithPostgres('execute_sql value types', ({ connectionString }) => {
   let admin: pg.Pool | undefined;
   let registry: DatabaseRegistry | undefined;
   let client: Client | undefined;
@@ -177,11 +174,7 @@ describeWithPostgres('execute_sql value types', ({ connectionString, version }) 
     await admin?.end();
   });
 
-  test.for(cases)('returns $expr exactly as Postgres sends it', async ({ expr, expected, minMajor }, ctx) => {
-    if (minMajor !== undefined && major < minMajor) {
-      ctx.skip();
-    }
-
+  test.for(cases)('returns $expr exactly as Postgres sends it', async ({ expr, expected }) => {
     if (!client) {
       throw new Error('Client was not set up');
     }

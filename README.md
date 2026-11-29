@@ -19,7 +19,7 @@ The fork no longer tracks upstream and fixes inherited defects as it finds them.
 - `list_schemas`, `list_objects` and `get_object_details` read `pg_catalog` instead of `information_schema`, so they list every object, also those the role has no privilege on, and give each schema, table, view and sequence a `privileges` array of the privileges the role holds on the object itself (`[]` for none; column-level grants are not listed). `data_type` is the full type (`character varying(12)`, `integer[]`, an enum's or domain's name, schema-qualified unless its schema is on the `search_path`). Constraints include CHECK and EXCLUDE with their columns, leave out NOT NULL, which `is_nullable` reports, and list their columns in key order. `get_object_details` returns `{}` for an object that does not exist as the given `object_type`, as it already did for sequences and extensions. `list_schemas` leaves out the TOAST and temporary schemas. Upstream showed only objects the role could access, so a role without grants saw empty schemas.
 - `explain_query` checks each hypothetical index against a schema (`table`, a non-empty `columns` list of strings, optional `using`, no other keys) and accepts `null` for none; upstream accepted any object and split a string `columns` value into characters. It also rejects an index whose `using` is not a method hypopg supports (`btree`, `hash`, `brin`, `bloom`), whose `table` is not a (schema-qualified) table name, or whose `columns` entries are not one column or expression each (collation, operator class and ordering allowed, operator class options not), checking that the generated `CREATE INDEX` is exactly those parts. Upstream built the definition from the values unchecked.
 - In restricted mode, every `hypopg_create_index` call (from `execute_sql`, `explain_query` or the index advisor) must pass one constant `CREATE [UNIQUE] INDEX` on a table, with at most an INCLUDE list and a predicate and no storage options, whose expressions and predicate may only call functions restricted mode allows. Upstream passed the string through unchecked.
-- Index recommendation results leave out the advisor trace (`_langfuse_trace`) unless `POSTGRES_MCP_INCLUDE_LANGFUSE_TRACE=true`; upstream includes it unless the variable is `false`.
+- Index recommendation results have no advisor debug trace; upstream adds `_langfuse_trace` unless `POSTGRES_MCP_INCLUDE_LANGFUSE_TRACE=false`.
 - The experimental LLM index tuning method (`method="llm"`) is not included. `method` accepts only `"dta"`.
 - Restricted mode runs statements in an enforced read-only transaction.
 - The default access mode is `restricted`. Upstream defaults to `unrestricted`.
@@ -31,7 +31,7 @@ The fork no longer tracks upstream and fixes inherited defects as it finds them.
 - `analyze_db_health` reports a check whose query Postgres rejects, times out, is refused in restricted mode, or returns an unreadable result as `<check>: Error: <message>` on its own line and still runs the other checks; upstream replaces the whole report with the error.
 - Error messages and stderr logs do not include the SQL text, plans or parse trees of a query. Upstream included the full query. A database or parser error can still quote the token it failed at.
 - Index advisor results are deterministic. Upstream's depended on Python set ordering.
-- `analyze_workload_indexes` and `analyze_query_indexes` declare an `outputSchema` and return `structuredContent` next to the JSON text. Costs and improvement multiples are numbers (`null` when not finite; a multiple is also `null` when either cost is zero), sizes are byte counts (`total_size_bytes`, `index_size_bytes`), no recommendations is an empty `recommendations` array, explain plans are plain text without code fences (`null` when a plan cannot be read), and a recommendation that may exceed the index row size carries a `warning`. The `_langfuse_trace` debug field is added to the JSON text only, not to the schema. Every failure of these two tools sets `isError`. Upstream returns text numbers such as `"12.5"` and `"1.0 kB"`, `"∞"` for an unbounded improvement, and the sentence `No index recommendations found.`.
+- `analyze_workload_indexes` and `analyze_query_indexes` declare an `outputSchema` and return `structuredContent` next to the JSON text. Costs and improvement multiples are numbers (`null` when not finite; a multiple is also `null` when either cost is zero), sizes are byte counts (`total_size_bytes`, `index_size_bytes`), no recommendations is an empty `recommendations` array, explain plans are plain text without code fences (`null` when a plan cannot be read), and a recommendation that may exceed the index row size carries a `warning`. Every failure of these two tools sets `isError`. Upstream returns text numbers such as `"12.5"` and `"1.0 kB"`, `"∞"` for an unbounded improvement, and the sentence `No index recommendations found.`.
 - Plan diffs are computed with jsdiff instead of Python's `difflib`, so hunks can be aligned differently.
 - Numbers are rounded with JavaScript's `toFixed`, which rounds exact ties up where Python rounds them to even, so a last digit can differ.
 - The SSE transport is removed: the server offers stdio and streamable HTTP only (`--transport=sse`, `--sse-host` and `--sse-port` are gone). Use `--transport=streamable-http` and the `/mcp` endpoint instead.
@@ -228,10 +228,9 @@ postgres-mcp [options] (--database NAME ... | --config FILE)
 
 Environment variables:
 
-| Variable                              | Description                                                                                                                          |
-| ------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------ |
-| `MCP_<NAME>_DATABASE_URI`             | Connection URL of the database given with `--database=<name>` (name uppercased, `-` becomes `_`).                                    |
-| `POSTGRES_MCP_INCLUDE_LANGFUSE_TRACE` | Set to `true` to add the advisor's trace lines (`_langfuse_trace`) to the JSON text of index recommendation results. Off by default. |
+| Variable                  | Description                                                                                       |
+| ------------------------- | ------------------------------------------------------------------------------------------------- |
+| `MCP_<NAME>_DATABASE_URI` | Connection URL of the database given with `--database=<name>` (name uppercased, `-` becomes `_`). |
 
 ## Postgres extension installation (optional)
 
@@ -304,7 +303,7 @@ Every tool except `list_databases` and `cancel_query` takes a required `database
 ## Frequently asked questions
 
 _What Postgres versions are supported?_
-The integration tests run against Postgres 12, 15 and 16. SQL is parsed with the PostgreSQL 18 grammar, so restricted mode accepts syntax up to that version.
+PostgreSQL 15, 16 and 17 are supported, and the integration tests run against them. SQL is parsed with the PostgreSQL 18 grammar, so restricted mode accepts syntax up to that version.
 
 _Who created this project?_
 This is a TypeScript fork maintained by Martin Zagora. The original project was created by [Crystal DBA](https://www.crystaldba.ai).
@@ -399,7 +398,7 @@ Requirements: Node.js 26+ and pnpm 12. Clone and build as shown in [Run the serv
 | `pnpm test:unit`        | Unit tests.                                              |
 | `pnpm test:integration` | Integration tests against real databases (needs Docker). |
 
-The integration tests start Postgres 12, 15 and 16 in containers. Set `PG_VERSIONS=16` to run a single version, and `REQUIRE_DOCKER=1` to fail instead of skip when Docker is missing.
+The integration tests start Postgres 15, 16 and 17 in containers. Set `PG_VERSIONS=16` to run a single version, and `REQUIRE_DOCKER=1` to fail instead of skip when Docker is missing.
 
 ## License
 

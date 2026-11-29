@@ -15,11 +15,6 @@ const BIND_VARIABLE_PATTERN = /\$\d+/u;
 const LIKE_PATTERN = /\bLIKE\b/iu;
 const HYPOPG_RESET = 'SELECT hypopg_reset()';
 
-/** The part of the index advisor the explain tool needs for trace logging. */
-export interface DtaTracer {
-  dtaTrace: (message: string) => void;
-}
-
 /**
  * The plan as plain JSON values. The pool parses json losslessly, so every cost and row count arrives as a raw JSON
  * value; plan readers do arithmetic and need doubles, so the plan is re-parsed with plain JSON.parse. Text a driver
@@ -192,8 +187,7 @@ export class ExplainPlanTool {
   async generateExplainPlanWithHypotheticalIndexes(
     queryText: string,
     indexes: readonly IndexDefinition[],
-    useGenericPlan = false,
-    dta?: DtaTracer
+    useGenericPlan = false
   ): Promise<unknown> {
     try {
       const hypothetical = indexes.length > 0;
@@ -223,24 +217,12 @@ export class ExplainPlanTool {
         hypothetical ? { cleanup: HYPOPG_RESET } : {}
       );
 
-      // The tracer is mandatory on every path that reaches the trace calls
-      const trace = (message: string): void => {
-        if (!dta) {
-          throw new TypeError('A DTA tracer is required to report an empty explain plan');
-        }
-        dta.dtaTrace(message);
-      };
-
       // Extract the plan
       const planData = queryPlan(planResult);
-      if (isTruthy(planData)) {
-        if (Array.isArray(planData)) {
-          return planData[0];
-        }
-        trace(`      - plan_data is an empty list with plan_data type: ${pyTypeName(planData)}`);
+      if (isTruthy(planData) && Array.isArray(planData)) {
+        return planData[0];
       }
 
-      trace('      - returning empty plan');
       // Return empty plan if no result
       return { Plan: { 'Total Cost': Number.POSITIVE_INFINITY } };
     } catch (error) {

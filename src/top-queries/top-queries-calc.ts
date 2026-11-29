@@ -1,48 +1,20 @@
 import { toJson } from '../json.ts';
-import { getPostgresVersion, requirePgStatStatements } from '../sql/extension-utils.ts';
+import { requirePgStatStatements } from '../sql/extension-utils.ts';
 import { literal } from '../sql/literal.ts';
 import type { SqlExecutor } from '../sql/safe-sql.ts';
 import { SafeSqlDriver, queryRows } from '../sql/safe-sql.ts';
 
-/** Column names for the pg_stat_statements view, which vary by PostgreSQL version. */
-export interface PgStatStatementsColumns {
-  meanTime: string;
-  stddevTime: string;
-  totalTime: string;
-  /** Full fraction expression. */
-  walBytesFrac: string;
-  /** Full SELECT expression (handles the missing column in PG12). */
-  walBytesSelect: string;
-}
-
 /**
- * Version-appropriate pg_stat_statements column names.
- *
- * PostgreSQL 13 introduced pg_stat_statements v2.0: the timing columns were
- * renamed (`total_time` to `total_exec_time`, etc.) and `wal_bytes` was added.
- * See https://www.postgresql.org/docs/13/release-13.html#id-1.11.6.11.4
+ * pg_stat_statements column names (v2.0, PostgreSQL 13 and later): the timing
+ * columns were renamed (`total_time` to `total_exec_time`, etc.) and `wal_bytes` was added.
  */
-function getPgStatStatementsColumns(pgVersion: number): PgStatStatementsColumns {
-  if (pgVersion >= 13) {
-    // PostgreSQL 13+ with pg_stat_statements v2.0
-    return {
-      totalTime: 'total_exec_time',
-      meanTime: 'mean_exec_time',
-      stddevTime: 'stddev_exec_time',
-      walBytesSelect: 'wal_bytes',
-      walBytesFrac: 'wal_bytes / NULLIF(SUM(wal_bytes) OVER (), 0) AS total_wal_bytes_frac',
-    };
-  }
-
-  // PostgreSQL 12 and older with pg_stat_statements v1.x
-  return {
-    totalTime: 'total_time',
-    meanTime: 'mean_time',
-    stddevTime: 'stddev_time',
-    walBytesSelect: '0 AS wal_bytes', // Column doesn't exist in PG12
-    walBytesFrac: '0 AS total_wal_bytes_frac',
-  };
-}
+const cols = {
+  totalTime: 'total_exec_time',
+  meanTime: 'mean_exec_time',
+  stddevTime: 'stddev_exec_time',
+  walBytesSelect: 'wal_bytes',
+  walBytesFrac: 'wal_bytes / NULLIF(SUM(wal_bytes) OVER (), 0) AS total_wal_bytes_frac',
+};
 
 /** Tool for retrieving the slowest SQL queries. */
 export class TopQueriesCalc {
@@ -58,10 +30,6 @@ export class TopQueriesCalc {
    */
   async getTopQueriesByTime(limit = 10, sortBy: 'total' | 'mean' = 'mean'): Promise<string> {
     await requirePgStatStatements(this.sqlDriver, 'report slow queries');
-
-    // Get version-appropriate column names
-    const pgVersion = await getPostgresVersion(this.sqlDriver);
-    const cols = getPgStatStatementsColumns(pgVersion);
 
     // Determine which column to sort by based on the sortBy parameter
     const orderByColumn = sortBy === 'total' ? cols.totalTime : cols.meanTime;
@@ -91,10 +59,6 @@ export class TopQueriesCalc {
    */
   async getTopResourceQueries(fracThreshold = 0.05): Promise<string> {
     await requirePgStatStatements(this.sqlDriver, 'report slow queries');
-
-    // Get version-appropriate column names
-    const pgVersion = await getPostgresVersion(this.sqlDriver);
-    const cols = getPgStatStatementsColumns(pgVersion);
 
     const threshold = literal(fracThreshold);
     const query = `

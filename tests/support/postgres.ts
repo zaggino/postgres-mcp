@@ -3,7 +3,7 @@ import { afterAll, beforeAll, beforeEach, describe } from 'vitest';
 
 import { resetPostgresVersionCache } from '../../src/sql/extension-utils.ts';
 
-const ALL_VERSIONS = ['12', '15', '16'];
+const ALL_VERSIONS = ['15', '16', '17'];
 const POSTGRES_PASSWORD = 'test_password';
 const POSTGRES_DB = 'test_db';
 const CONTEXT_DIR = import.meta.dirname.replace(/[\\/]support$/u, '');

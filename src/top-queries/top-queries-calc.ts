@@ -1,8 +1,10 @@
 import { toJson } from '../json.ts';
-import { readPgStatStatements, requirePgStatStatements } from '../sql/extension-utils.ts';
+import { readPgStatStatements } from '../sql/extension-utils.ts';
 import { literal } from '../sql/literal.ts';
 import type { SqlExecutor } from '../sql/safe-sql.ts';
 import { SafeSqlDriver, queryRows } from '../sql/safe-sql.ts';
+
+const PURPOSE = 'report slow queries';
 
 /** Tool for retrieving the slowest SQL queries. */
 export class TopQueriesCalc {
@@ -17,8 +19,6 @@ export class TopQueriesCalc {
    * execution time or by `"mean"` execution time per call (default).
    */
   async getTopQueriesByTime(limit = 10, sortBy: 'total' | 'mean' = 'mean'): Promise<string> {
-    await requirePgStatStatements(this.sqlDriver, 'report slow queries');
-
     const orderByColumn = sortBy === 'total' ? 'total_exec_time' : 'mean_exec_time';
 
     const query = `
@@ -32,7 +32,7 @@ export class TopQueriesCalc {
               ORDER BY ${orderByColumn} DESC
               LIMIT {};
           `;
-    const slowQueryRows = await readPgStatStatements(() =>
+    const slowQueryRows = await readPgStatStatements(this.sqlDriver, PURPOSE, () =>
       SafeSqlDriver.executeParamQuery(this.sqlDriver, query, [limit])
     );
 
@@ -47,8 +47,6 @@ export class TopQueriesCalc {
    * `fracThreshold` filters queries by their fraction of total usage.
    */
   async getTopResourceQueries(fracThreshold = 0.05): Promise<string> {
-    await requirePgStatStatements(this.sqlDriver, 'report slow queries');
-
     const threshold = literal(fracThreshold);
     const query = `
               WITH resource_fractions AS (
@@ -101,7 +99,7 @@ export class TopQueriesCalc {
               ORDER BY total_exec_time DESC
           `;
 
-    const slowQueryRows = await readPgStatStatements(() => queryRows(this.sqlDriver, query));
+    const slowQueryRows = await readPgStatStatements(this.sqlDriver, PURPOSE, () => queryRows(this.sqlDriver, query));
 
     return toJson(slowQueryRows);
   }

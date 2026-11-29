@@ -199,7 +199,7 @@ test.each([
     });
 
     expect(result.isError).toBe(true);
-    expect(JSON.stringify(result.content)).toContain('shared_preload_libraries');
+    expect(JSON.stringify(result.content)).toContain('Add `pg_stat_statements` to `shared_preload_libraries`');
     expect(logged.filter((line) => line.startsWith('ERROR'))).toEqual([]);
   }
 );

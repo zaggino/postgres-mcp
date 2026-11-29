@@ -148,7 +148,7 @@ export async function checkExtension(
 export const PG_STAT_STATEMENTS = 'pg_stat_statements';
 
 /** Throws a UsageError with install instructions when pg_stat_statements is not installed in the database. */
-export async function requirePgStatStatements(sqlDriver: SqlExecutor, purpose: string): Promise<void> {
+async function requirePgStatStatements(sqlDriver: SqlExecutor, purpose: string): Promise<void> {
   if ((await checkExtension(sqlDriver, PG_STAT_STATEMENTS, false)).isInstalled) {
     return;
   }
@@ -163,8 +163,17 @@ export async function requirePgStatStatements(sqlDriver: SqlExecutor, purpose: s
   );
 }
 
-/** Runs a read of pg_stat_statements; a server that has not preloaded the extension fails it with 55000. */
-export async function readPgStatStatements<T>(read: () => Promise<T>): Promise<T> {
+/**
+ * Runs `read`, which must only read the pg_stat_statements view, after checking that the extension is installed.
+ * Throws a UsageError with install instructions when it is not installed, and with the preload guidance when the
+ * server has not loaded it (the read then fails with SQLSTATE 55000).
+ */
+export async function readPgStatStatements<T>(
+  sqlDriver: SqlExecutor,
+  purpose: string,
+  read: () => Promise<T>
+): Promise<T> {
+  await requirePgStatStatements(sqlDriver, purpose);
   try {
     return await read();
   } catch (error) {

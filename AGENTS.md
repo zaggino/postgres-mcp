@@ -4,7 +4,7 @@ This file provides guidance to agents when working with code in this repository.
 
 ## What this is
 
-`@zaggino/postgres-mcp` is a PostgreSQL MCP server (index tuning, explain plans, health checks, SQL execution). It started as a TypeScript port of the Python server at https://github.com/crystaldba/postgres-mcp and now evolves independently; upstream is a reference, not a specification. Nothing is published as a Docker image; the only artifact is the npm package with the `postgres-mcp` binary.
+`@zaggino/postgres-mcp` is a PostgreSQL MCP server (index tuning, explain plans, health checks, SQL execution). It started as a TypeScript port of the Python server at https://github.com/crystaldba/postgres-mcp and now evolves independently; upstream is a reference, not a specification. PostgreSQL 15 to 17 are supported, so code needs no branch for older servers. Nothing is published as a Docker image; the only artifact is the npm package with the `postgres-mcp` binary.
 
 ## Commands
 

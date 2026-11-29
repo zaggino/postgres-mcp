@@ -54,8 +54,6 @@ function ensureImage(major: string): Promise<string> {
 export interface PostgresContext {
   /** Connection string of the container for the current PostgreSQL version. */
   connectionString: () => string;
-  /** Major version, e.g. `"16"`. */
-  version: string;
 }
 
 /**
@@ -69,7 +67,6 @@ export function describeWithPostgres(name: string, define: (context: PostgresCon
     if (!(dockerAvailable || requireDocker)) {
       describe.skip(suiteName, () => {
         define({
-          version,
           connectionString: () => '',
         });
       });
@@ -113,7 +110,7 @@ export function describeWithPostgres(name: string, define: (context: PostgresCon
         await container?.stop({ timeout: 1 });
       });
 
-      define({ version, connectionString: () => connectionString });
+      define({ connectionString: () => connectionString });
     });
   }
 }

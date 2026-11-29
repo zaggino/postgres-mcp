@@ -31,26 +31,32 @@ function issued(fake: ReturnType<typeof createFakePool>): string[] {
   return fake.queries.map((q) => q.text).slice(1);
 }
 
-test('restricted mode sets the statement_timeout and standard_conforming_strings before BEGIN', async () => {
+const PG_CATALOG_FIRST =
+  "SELECT set_config('search_path', CASE WHEN current_setting('search_path') = '' THEN 'pg_catalog' ELSE 'pg_catalog, ' || current_setting('search_path') END, false) WHERE btrim(split_part(current_setting('search_path'), ',', 1)) <> 'pg_catalog'";
+
+test('restricted mode sets the timeout, string and search_path settings before BEGIN', async () => {
   const { fake, conn } = setup();
 
   await queryRows(getSqlDriver(AccessMode.RESTRICTED, conn, { statementTimeoutSeconds: 30 }), 'SELECT 1');
 
   expect(issued(fake).slice(0, 2)).toEqual([
-    'SET statement_timeout = 30000; SET standard_conforming_strings = on',
+    `SET statement_timeout = 30000; SET standard_conforming_strings = on; ${PG_CATALOG_FIRST}`,
     'BEGIN TRANSACTION READ ONLY',
   ]);
 });
 
-test('restricted mode without a timeout still sets standard_conforming_strings before BEGIN', async () => {
+test('restricted mode without a timeout still sets the restricted settings before BEGIN', async () => {
   const { fake, conn } = setup();
 
   await queryRows(getSqlDriver(AccessMode.RESTRICTED, conn, { statementTimeoutSeconds: 0 }), 'SELECT 1');
 
-  expect(issued(fake).slice(0, 2)).toEqual(['SET standard_conforming_strings = on', 'BEGIN TRANSACTION READ ONLY']);
+  expect(issued(fake).slice(0, 2)).toEqual([
+    `SET standard_conforming_strings = on; ${PG_CATALOG_FIRST}`,
+    'BEGIN TRANSACTION READ ONLY',
+  ]);
 });
 
-test('unrestricted mode sets no statement_timeout by default', async () => {
+test('unrestricted mode sets no session settings by default', async () => {
   const { fake, conn } = setup();
 
   await queryRows(getSqlDriver(AccessMode.UNRESTRICTED, conn, { statementTimeoutSeconds: 0 }), 'SELECT 1');

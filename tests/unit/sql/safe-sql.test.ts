@@ -46,8 +46,12 @@ it('validates and prefixes a cleanup statement like the query', async () => {
   ).rejects.toThrow('Function pg_read_file is not allowed');
 
   expect(executeResultSet.mock.calls).toEqual([
-    [`${PREFIX}SELECT 1`, null, true, { standardStrings: true, cleanup: `${PREFIX}SELECT hypopg_reset()` }],
+    [`${PREFIX}SELECT 1`, null, true, { restrictedSession: true, cleanup: `${PREFIX}SELECT hypopg_reset()` }],
   ]);
+});
+
+it.each(['', '-- x', '/* x */'])('rejects the query %j, which holds no statement', async (query) => {
+  await expect(blockedWith('No SQL statement to run', query)).resolves.toBe(true);
 });
 
 function isBlocked(...queries: string[]): Promise<true | string> {
@@ -67,7 +71,7 @@ async function runsReadOnly(...queries: string[]): Promise<true | string> {
       return `rejected ${query}: ${String(error)}`;
     }
   }
-  const expected = queries.map((query) => [PREFIX + query, null, true, { standardStrings: true }]);
+  const expected = queries.map((query) => [PREFIX + query, null, true, { restrictedSession: true }]);
   return (
     isDeepStrictEqual(executeResultSet.mock.calls, expected) ||
     `unexpected calls: ${JSON.stringify(executeResultSet.mock.calls)}`
@@ -717,7 +721,7 @@ describe('SafeSqlDriver.executeTable', () => {
 
     await new SafeSqlDriver(inner).executeTable('SELECT 1');
 
-    expect(inner.executeTable.mock.calls).toEqual([[`${PREFIX}SELECT 1`, true, { standardStrings: true }]]);
+    expect(inner.executeTable.mock.calls).toEqual([[`${PREFIX}SELECT 1`, true, { restrictedSession: true }]]);
   });
 
   it('passes an allowed cleanup statement on with the comment prefix', async () => {
@@ -726,7 +730,7 @@ describe('SafeSqlDriver.executeTable', () => {
     await new SafeSqlDriver(inner).executeTable('SELECT 1', true, { cleanup: 'SELECT hypopg_reset()' });
 
     expect(inner.executeTable.mock.calls).toEqual([
-      [`${PREFIX}SELECT 1`, true, { standardStrings: true, cleanup: `${PREFIX}SELECT hypopg_reset()` }],
+      [`${PREFIX}SELECT 1`, true, { restrictedSession: true, cleanup: `${PREFIX}SELECT hypopg_reset()` }],
     ]);
   });
 

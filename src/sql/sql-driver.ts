@@ -357,10 +357,11 @@ export interface QueryOptions {
    */
   cleanup?: string;
   /**
-   * Sets `standard_conforming_strings = on` in the session before the call's transaction, so the server reads string
-   * literals in the query and the cleanup the way a parser assuming the default does; restricted mode sets it.
+   * Sets `standard_conforming_strings = on` and puts `pg_catalog` first on `search_path` in the session before the
+   * call's transaction, so the server reads literals and resolves bare function names the way the restricted-mode
+   * validator assumes; restricted mode sets it.
    */
-  standardStrings?: boolean;
+  restrictedSession?: boolean;
 }
 
 /** Options of `executeTable`. */
@@ -469,18 +470,25 @@ function transactionStatements(forceReadonly: boolean): { begin: string; end: st
  * `COMMIT; SELECT pg_sleep(100)` escaped the limit, and a SET inside the transaction reverts with its ROLLBACK, leaving
  * the cleanup without it. In their own message because Postgres lexes a whole message before running any of it.
  *
- * They are only ever set, never reset, so a pooled connection keeps them after the call. That is safe because both
+ * The search_path statement has no backslashes because the whole message is lexed before any SET in it runs; it is
+ * idempotent, so a pooled connection's path never grows.
+ *
+ * They are only ever set, never reset, so a pooled connection keeps them after the call. That is safe because the
  * values are the same for every call in a process: one access mode, one statement timeout.
  */
 function sessionSettings({
   statementTimeoutSeconds,
-  standardStrings,
-}: Pick<ExecutionOptions, 'statementTimeoutSeconds' | 'standardStrings'>): string[] {
+  restrictedSession,
+}: Pick<ExecutionOptions, 'statementTimeoutSeconds' | 'restrictedSession'>): string[] {
   return [
     ...(statementTimeoutSeconds > 0 ? [`SET statement_timeout = ${statementTimeoutSeconds * 1000}`] : []),
-    ...(standardStrings ? ['SET standard_conforming_strings = on'] : []),
+    ...(restrictedSession ? ['SET standard_conforming_strings = on', PG_CATALOG_FIRST] : []),
   ];
 }
+
+/** Puts `pg_catalog` first on the current `search_path` unless it already is, keeping the rest; handles an empty path. */
+const PG_CATALOG_FIRST =
+  "SELECT set_config('search_path', CASE WHEN current_setting('search_path') = '' THEN 'pg_catalog' ELSE 'pg_catalog, ' || current_setting('search_path') END, false) WHERE btrim(split_part(current_setting('search_path'), ',', 1)) <> 'pg_catalog'";
 
 /**
  * Runs the cleanup statement in a transaction of the call's kind, as one round trip; false if it failed. A failure
@@ -701,7 +709,7 @@ export interface SqlDriverOptions {
 /**
  * An executor bound to one checked-out client, so its queries run inside the call's transaction, and the one place a
  * query's last result is shaped. The transaction already decides read-only and the call already set the session, so
- * `forceReadonly` and `standardStrings` are ignored; `cleanup` and `transform` have no meaning inside it and throw.
+ * `forceReadonly` and `restrictedSession` are ignored; `cleanup` and `transform` have no meaning inside it and throw.
  */
 class ClientExecutor implements SqlExecutor {
   readonly pool: DbConnPool;

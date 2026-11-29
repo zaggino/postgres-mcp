@@ -22,9 +22,20 @@ describeWithPostgres('restricted mode session defaults', ({ connectionString }) 
       await admin.query(`CREATE DATABASE ${DATABASE}`);
       // A database default that makes the server read SQL differently from the validator's parse.
       await admin.query(`ALTER DATABASE ${DATABASE} SET standard_conforming_strings = off`);
+      // A database search_path that lists public first, where a user can shadow a pg_catalog function.
+      await admin.query(`ALTER DATABASE ${DATABASE} SET search_path = public, pg_catalog`);
 
       const uri = new URL(connectionString());
       uri.pathname = `/${DATABASE}`;
+      const databaseClient = new pg.Client({ connectionString: uri.toString() });
+      await databaseClient.connect();
+      try {
+        await databaseClient.query(
+          `CREATE FUNCTION public.lower(text) RETURNS text LANGUAGE sql AS $$ SELECT 'shadowed'::text $$`
+        );
+      } finally {
+        await databaseClient.end();
+      }
       registry = new DatabaseRegistry({
         accessMode: AccessMode.RESTRICTED,
         idleMinutes: 0,
@@ -58,5 +69,18 @@ describeWithPostgres('restricted mode session defaults', ({ connectionString }) 
   test('reads backslashes in literals as the validator does when the database default is off', async () => {
     // With the setting off Postgres reads backslash-b as a backspace, so a call without the setting returns "a" + U+0008.
     await expect(executeSql(String.raw`SELECT 'a\b' AS v`)).resolves.toBe(String.raw`[{"v":"a\\b"}]`);
+  });
+
+  test('calls pg_catalog functions even when the database search_path lists public first', async () => {
+    // Without pg_catalog first, public.lower shadows the built-in and the call returns "shadowed".
+    await expect(executeSql(`SELECT lower('A') AS v`)).resolves.toBe('[{"v":"a"}]');
+  });
+
+  test('puts pg_catalog first once and does not grow the path on a reused connection', async () => {
+    const read = `SELECT current_setting('search_path') AS v`;
+    const expected = '[{"v":"pg_catalog, public, pg_catalog"}]';
+    await expect(executeSql(read)).resolves.toBe(expected);
+    await expect(executeSql(read)).resolves.toBe(expected);
+    await expect(executeSql(read)).resolves.toBe(expected);
   });
 });

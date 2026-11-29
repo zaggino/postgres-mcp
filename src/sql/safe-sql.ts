@@ -204,6 +204,9 @@ async function validateQuery(query: string): Promise<void> {
     }
     throw error;
   }
+  if (stmts.length === 0) {
+    throw new QueryValidationError('No SQL statement to run');
+  }
   try {
     for (const stmt of stmts) {
       validateStatement(stmt);
@@ -265,7 +268,7 @@ export class SafeSqlDriver implements SqlExecutor {
     run: (prefixed: string, options: QueryOptions) => Promise<T>
   ): Promise<T> {
     const options: QueryOptions = {
-      standardStrings: true,
+      restrictedSession: true,
       ...(cleanup === undefined ? {} : { cleanup: await checked(cleanup) }),
     };
     const prefixed = await checked(query);

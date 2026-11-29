@@ -93,7 +93,7 @@ test('the array type lookup passes restricted mode', async () => {
   );
   const table = { columns: [{ name: 'v', typeOid: ARRAY_OID }], rows: [['{x;y}']] };
 
-  const decoded = await decodeArrayColumns(new SafeSqlDriver(executor), table);
+  const decoded = await decodeArrayColumns(table, new SafeSqlDriver(executor));
 
   expect(decoded.rows).toEqual([[['x', 'y']]]);
 });

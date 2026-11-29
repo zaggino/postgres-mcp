@@ -143,7 +143,7 @@ export class TransformError extends Error {
   readonly fromClient: boolean;
 
   constructor(cause: unknown, fromClient: boolean) {
-    super(`The statement was rolled back because a query run after it failed: ${errorMessage(cause)}`, { cause });
+    super(`The statement was rolled back because processing its result failed: ${errorMessage(cause)}`, { cause });
     this.name = 'TransformError';
     this.fromClient = fromClient;
   }
@@ -365,7 +365,7 @@ export interface TableOptions extends QueryOptions {
    * closing COMMIT or ROLLBACK; queries it sends through `executor` share that transaction, the statement timeout and
    * cancellation. If it throws, the transaction is rolled back and the call fails with a TransformError that says the
    * statement was rolled back and carries the original as its cause; cancellation and timeouts are reported as such
-   * instead. The connection is kept unless the client itself reported a connection failure.
+   * instead. The connection is kept unless the client itself reported a connection failure or the call was cancelled.
    */
   transform?: (table: Table, executor: SqlExecutor) => Promise<Table>;
 }
@@ -411,9 +411,6 @@ function mapExecutionError(error: unknown, { statementTimeoutSeconds, signal, qu
     return new QueryCancelledError({ cause: error });
   }
   if (error instanceof TransformError) {
-    if (!error.fromClient) {
-      return error;
-    }
     const mapped = mapExecutionError(error.cause, { statementTimeoutSeconds, signal, queryStartedAt });
     return mapped instanceof QueryCancelledError || mapped instanceof QueryTimeoutError ? mapped : error;
   }
@@ -684,11 +681,11 @@ export interface SqlDriverOptions {
  * and `transform` have no meaning inside it and throw.
  */
 class ClientExecutor implements SqlExecutor {
-  readonly pool: DbConnPool | undefined;
+  readonly pool: DbConnPool;
   readonly #client: ClientLike;
   readonly #thrown = new WeakSet<object>();
 
-  constructor(client: ClientLike, pool: DbConnPool | undefined) {
+  constructor(client: ClientLike, pool: DbConnPool) {
     this.#client = client;
     this.pool = pool;
   }
@@ -700,6 +697,7 @@ class ClientExecutor implements SqlExecutor {
 
   /** Sends a query through the client, remembering what it throws, and returns the last result. */
   async #send<T>(options: TableOptions, send: () => Promise<T[]>): Promise<T | undefined> {
+    // Outside the try: a rejected option is our own error, not the client's.
     rejectCallOptions(options);
     try {
       return (await send()).at(-1);

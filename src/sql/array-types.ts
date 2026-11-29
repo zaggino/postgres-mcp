@@ -60,7 +60,7 @@ async function lookUp(executor: SqlExecutor, oids: readonly number[], cache: Map
  * with the parsed array. Cells pg already parsed, and NULLs, stay as they are. It runs as `executeTable`'s transform,
  * inside the statement's transaction, so a failed lookup rolls the statement back and fails the call.
  */
-export async function decodeArrayColumns(executor: SqlExecutor, table: Table): Promise<Table> {
+export async function decodeArrayColumns(table: Table, executor: SqlExecutor): Promise<Table> {
   const textOids = new Set<number>();
   for (const [index, column] of table.columns.entries()) {
     if (!SCALAR_OIDS.has(column.typeOid) && table.rows.some((row) => typeof row[index] === 'string')) {

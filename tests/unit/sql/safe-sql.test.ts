@@ -320,6 +320,13 @@ describe(SafeSqlDriver, () => {
     await expect(isBlocked(...queries)).resolves.toBe(true);
   });
 
+  it.each([
+    ['ts_stat', "SELECT * FROM ts_stat('SELECT pg_read_file(''x'')::tsvector')"],
+    ['ts_rewrite', "SELECT ts_rewrite('a'::tsquery, 'SELECT pg_read_file(''x'')')"],
+  ])('blocks %s, which runs the query text it is given', async (name, query) => {
+    await expect(blockedWith(`Function ${name} is not allowed`, query)).resolves.toBe(true);
+  });
+
   it('checks the CREATE INDEX inside hypopg_create_index like the statement around it', async () => {
     await expect(
       runsReadOnly("SELECT hypopg_create_index('CREATE INDEX i ON t USING btree (lower(a))')")

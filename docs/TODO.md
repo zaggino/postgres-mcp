@@ -14,10 +14,6 @@ Its agent instructions require the file itself to be updated in the same change 
 
 The `A_Expr` visitor of `ColumnCollector` in `src/sql/column-collector.ts` ends with a branch for `kind === "AEXPR_OP"` with a `SelectStmt` right-hand side, ported from upstream's `kind == 0` whose comment meant `IN`. The block just above already visits any `SelectStmt` right-hand side in its own scope, so the branch only repeats that visit. `libpg-query` parses `x IN (SELECT ...)` as a `SubLink` (`ANY_SUBLINK`), not an `A_Expr`, and `x IN (1, 2)` as `AEXPR_IN` with a `List`, so neither form reaches the branch. Delete it, and check whether the columns of an `IN (SELECT ...)` subquery are collected in the subquery's scope.
 
-## 2026-11-26 · Minor · Bug · Workload SQL is lowercased wholesale
-
-`src/index/index-opt-base.ts` (workload loop in the query analysis, `rawQuery.trim().toLowerCase()`) lowercases the whole query before binding parameters, including string literals and quoted identifiers. This can change the meaning of the query being analysed.
-
 ## 2026-11-26 · Minor · Bug · A zero-column SELECT is reported as "no result set"
 
 `executeResultSet` and `executeTable` in `src/sql/sql-driver.ts` both report a result with no columns and a statement without a result set as `columns: []`, so `execute_sql` answers "No results" for `SELECT FROM t`. Telling them apart needs the statement's command tag, which `QueryResultLike` does not carry yet.
@@ -42,25 +38,9 @@ The node allowlist in `src/sql/allowlists.ts` includes types that appear only in
 
 `TableAliasVisitor` in `src/sql/column-collector.ts` records a subquery alias as a table. The statistics lookup then queries `pg_stats` for a table that does not exist, and the fallback key `most_common_vals` is never selected by the stats query.
 
-## 2026-11-26 · Minor · Bug · Parameter replacement works on the original query and mishandles `$10`
-
-`SqlBindParams.replaceParameters` in `src/sql/bind-params.ts` runs column extraction and BETWEEN matching on the original query, and replacing `$1` also hits the prefix of `$10`. Queries with ten or more parameters get wrong bindings.
-
 ## 2026-11-26 · Minor · Bug · Unqualified columns are assigned to the first table in scope
 
 `ColumnCollector` in `src/sql/column-collector.ts` attributes every unqualified column to the first table in the query. In joins this looks up statistics for the wrong table.
-
-## 2026-11-26 · Minor · Bug · Column names are embedded unescaped in regular expressions
-
-`identifyParameterColumn` and the rewrite helpers in `src/sql/bind-params.ts` build regexes from raw column names. Names with regex metacharacters mis-match, and `identifyParameterColumn` swallows the resulting invalid-regex error, so the failure goes unreported.
-
-## 2026-11-26 · Minor · Bug · Rewrite regexes use ASCII-only `\w`
-
-Regexes in `src/sql/bind-params.ts` use `\w`, which in JavaScript matches ASCII only, so non-ASCII column names are truncated. Use `\p{L}` with the `u` flag.
-
-## 2026-11-26 · Minor · Bug · `pg_stats` integers above 2^53 lose precision
-
-Statistics values in `src/sql/bind-params.ts` pass through `number`, so very large `bigint` histogram bounds are rounded before being bound into the query.
 
 ## 2026-11-26 · Minor · Bug · Infinite-cost fallback plan cannot become an artifact
 
@@ -92,7 +72,7 @@ The `main` environment that `.github/workflows/release-please.yml` publishes fro
 
 ## 2026-11-26 · Minor · Tests · Index advisor integration tests can mask a regression
 
-`tests/integration/dta-calc.test.ts` skips when no recommendation is produced and retries twice, so a regression that stops recommendations can pass.
+`tests/integration/dta-calc.test.ts` skips when no recommendation is produced and retries twice, so a regression that stops recommendations can pass. The join-order-benchmark test now gets no recommendations and skips: it only produced them while the advisor lowercased workload SQL, which turned its literals into values matching no rows; its predicates need to be selective.
 
 ## 2026-11-26 · Minor · Tooling · `promise-function-async` and `strict-boolean-expressions` are switched off
 
@@ -187,21 +167,13 @@ Untested: `cancel_query` in one session cannot list or cancel another session's 
 
 About 30 `logLine` calls in `src/` (the SQL driver, index advisor, bind parameters, explain, health, top queries, extension utilities, the registry's idle-pool close and the fatal error in `src/index.ts`) write unprefixed lines, while the rest use `log(level, ...)` with an `INFO:`/`WARNING:`/`ERROR:` prefix. Stderr mixes both styles and the severity of the unprefixed lines is lost. Move them to `log(level, ...)` with the right level. The CLI usage error in `src/cli.ts` stays unprefixed; if it is the only caller left, keep `logLine` for it alone.
 
-## 2026-11-27 · Minor · Bug · Two bind-parameter log lines print `Error: ` before the message
-
-`src/sql/bind-params.ts` logs "Error extracting table aliases" and "Error getting column statistics" with `String(error)`, which prints the error class name before the message, while the rest of the code uses `errorMessage` from `src/errors.ts`. Switch them to `errorMessage`; that changes stderr output.
-
 ## 2026-11-27 · Minor · Refactor · Replace the Python-imitating helpers
 
-Several helpers exist only to reproduce Python's output or semantics: `pyTypeName` in `src/py-format.ts` (`<class 'dict'>` in the EXPLAIN result checks in `src/explain/explain-plan.ts`), `pyFloatStr` (Python float text in the statistics literals in `src/sql/bind-params.ts`), `pyLog` and `pyDivide` in `src/index/dta-calc.ts`, and `pyStr` in `src/sql/bind-params.ts`. Replace `pyTypeName` with plain messages such as "expected a JSON array from EXPLAIN", and replace the arithmetic helpers with plain JavaScript where the Python error cases cannot occur. The statistics literals in `bind-params.ts` are a separate entry.
+Several helpers exist only to reproduce Python's output or semantics: `pyTypeName` in `src/py-format.ts` (`<class 'dict'>` in the EXPLAIN result checks in `src/explain/explain-plan.ts`), `pyLog` and `pyDivide` in `src/index/dta-calc.ts`. Replace `pyTypeName` with plain messages such as "expected a JSON array from EXPLAIN", and replace the arithmetic helpers with plain JavaScript where the Python error cases cannot occur.
 
 ## 2026-11-27 · Minor · Docs · Code comments cite upstream as the reason for behaviour
 
 About 34 lines in `src/` and 6 in `tests/` that mention upstream or Python, and two reasons in `oxlint.config.ts`, give upstream as the reason for a behaviour: inline lint-disable reasons ("as upstream does", "mirrors upstream"), doc comments such as the one on `logLine` in `src/log.ts`, and test names such as "lists the eleven tools in upstream order". Since upstream is no longer a specification (`AGENTS.md`, "Upstream is a reference"), they read as constraints that no longer exist. Sweep them in one change: reword each one to give the real reason, or turn it into a TODO entry where the behaviour itself should change.
-
-## 2026-11-28 · Minor · Bug · Statistics values are written into SQL as Python float text
-
-`SqlBindParams` in `src/sql/bind-params.ts` fills query parameters with values from `pg_stats`, writing floats through `pyFloatStr` (`1.0`, `1e-05`) and integers as plain text, with no cast. The literal's type then depends on its spelling, which can pick a different operator or plan from the one the real parameter type would. Write each value with an explicit cast to its column's type, and drop the `pyFloatStr` call.
 
 ## 2026-11-28 · Minor · Refactor · Tuples and forwarding classes in the advisor and explain code
 
@@ -216,10 +188,6 @@ Replace the tuples with `{ query, stmt, weight }`, `{ indexes, cost }` and `{ qu
 ## 2026-11-28 · Minor · Bug · Advisor sets compare `IndexRecommendation` objects by identity
 
 `generateRecommendations` in `src/index/dta-calc.ts` keeps candidates and chosen indexes in `Set<IndexRecommendation>`. A JavaScript `Set` compares objects by identity, where the Python original compared them by table, columns and method. `candidateIndexes.delete(idx)` therefore never removes a seed index, because the candidates are new objects, and two candidates for the same index would both stay in the set. Neither is reachable today: the only seed is the empty one (see "Seed-column handling in the advisor is partly dead"), and no path is known to produce two equal candidates. Key the sets by `IndexDefinition.key`, as `configurationKey` (`src/index/index-opt-base.ts`) does.
-
-## 2026-11-28 · Minor · Bug · The index advisor never uses a column's most common value as a range bound
-
-`boundValues` in `src/sql/bind-params.ts` picks a range bound from the most common values and their frequencies, then from the histogram, and had a last fallback to the first most common value. That fallback read `most_common_vals`, which `STATS_QUERY` selects as `common_vals`, so it never fired and was dropped when the statistics got a typed interface. When the frequencies are missing or do not match the values, the advisor falls back to a type default although a real value is available. Restore the fallback on the typed `commonVals` field, with a test, and check that the advisor results for the integration workload still make sense.
 
 ## 2026-11-28 · Minor · Refactor · `SqlExecutor` carries parameters only `SafeSqlDriver` uses
 
@@ -287,4 +255,12 @@ Each call sends its session settings (`statement_timeout`, and in restricted mod
 
 ## 2026-11-29 · Minor · Bug · The advisor's table size ignores the table's schema
 
-`getTableSize` in `src/index/index-opt-base.ts` looks up `to_regclass` with the bare `relname` the column collectors return (`DatabaseTuningAdvisor` in `src/index/dta-calc.ts`), so a workload table outside the connection's `search_path`, or a schema-qualified one that shares its name with another table, gets NULL or the wrong table's size. The advisor then falls back to the row-count estimate or the 10 MB default. Carry the schema through the collectors to the size lookup.
+`getTableSize` in `src/index/index-opt-base.ts` looks up `to_regclass` with the bare `relname` the column collectors return (`DatabaseTuningAdvisor` in `src/index/dta-calc.ts`), so a workload table outside the connection's `search_path`, or a schema-qualified one that shares its name with another table, gets NULL or the wrong table's size. The advisor then falls back to the row-count estimate or the 10 MB default. Carry the schema through the collectors to the size lookup. `STATS_QUERY` in `src/sql/bind-params.ts` filters `pg_stats` by table name only, so with two schemas holding the same table name an arbitrary one's statistics and type are used.
+
+## 2026-11-29 · Minor · Refactor · Bind parameters from the parse tree instead of regexes
+
+`SqlBindParams` (`src/sql/bind-params.ts`) parses the query but binds `$n` by regex over the text (identifier classes, escaping, clause scanning, case folding). A visitor over `ParamRef` nodes (with `location`, a UTF-8 byte offset to map to a string index) and their `A_Expr`/`BETWEEN`/`IN` parents would give table, column and operator per parameter, delete the regex layer, and fix `IN ($1, $2)`, whose parameters never match a column today (`precedingContext` cuts at `(` and `,`) and always get a generic value.
+
+## 2026-11-29 · Minor · Tests · SqlBindParams tests spy on its internals
+
+The `replace parameters` tests in `tests/unit/index/dta-calc.test.ts` spy on `extractStmtColumns`/`identifyParameterColumn`/`getColumnStatistics` and hand-build `ColumnStats`; move them to `tests/unit/sql/bind-params.test.ts` on the `statsDriver` seam and make those methods private.

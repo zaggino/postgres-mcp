@@ -1,124 +1,164 @@
+import { errorMessage } from '../errors.ts';
 import { isJsonObject } from '../json.ts';
-import { logLine } from '../log.ts';
-import { pyFloatStr } from '../py-format.ts';
+import { log } from '../log.ts';
 import * as cell from './cells.ts';
 import { ColumnCollector, TableAliasVisitor } from './column-collector.ts';
-import { literal } from './literal.ts';
+import type { Identifier } from './literal.ts';
+import { identifier, literal } from './literal.ts';
 import { AstNode, parseSql } from './pg-ast.ts';
 import type { SqlExecutor } from './safe-sql.ts';
 import { SafeSqlDriver } from './safe-sql.ts';
 import type { Row } from './sql-driver.ts';
-
-/** A pg_stats array element that Python parsed as a float. */
-export class PgFloat {
-  readonly value: number;
-
-  constructor(value: number) {
-    this.value = value;
-  }
-
-  toString(): string {
-    return pyFloatStr(this.value);
-  }
-}
-
-type StatValue = string | number | bigint | PgFloat | null;
+import { parseArrayLiteral } from './type-parsers.ts';
 
 /** SQL text written by this module, not read from the database. */
-interface ReadySql {
-  readonly sql: string;
-}
-type Bound = StatValue | ReadySql;
+type Sql = string;
+
+/** How a column's values are written, classified once from the column's type. */
+type ColumnKind = 'integer' | 'float' | 'interval' | 'text' | 'temporal' | 'boolean' | 'other';
 
 /** The pg_stats statistics of a column that parameter replacement uses; a list is absent when pg has none. */
 interface ColumnStats {
-  /** information_schema data type, lowercased. */
-  dataType: string;
-  commonVals: StatValue[] | null;
+  kind: ColumnKind;
+  /** The column's type, which every statistics value is cast to. */
+  type: Identifier;
+  /** Raw text of each element; null is a NULL element. */
+  commonVals: (string | null)[] | null;
   /** Frequencies of `commonVals`, in the same order. */
   commonFreqs: number[] | null;
-  histogramBounds: StatValue[] | null;
+  histogramBounds: (string | null)[] | null;
 }
 type TableColumns = ReadonlyMap<string, Iterable<string>>;
 
-const INT_PATTERN = /^[+-]?\d+$/u;
-const FLOAT_PATTERN = /^[+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?$/iu;
-const DIGITS_PATTERN = /^\d+$/u;
+/** The tables, columns and aliases of the query being bound; alias keys are lowercased. */
+interface Scope {
+  tableColumns: Map<string, Set<string>>;
+  aliases: ReadonlyMap<string, string>;
+}
+
+/** What the text before a parameter says about the comparison it takes part in. */
+interface OperatorContext {
+  lowered: string;
+  isEquality: boolean;
+  isRange: boolean;
+  isLike: boolean;
+}
+
 const PARAM_PATTERN = /\$\d+/gu;
 const HAS_PARAM_PATTERN = /\$\d+/u;
 const WHITESPACE_PATTERN = /\s+/u;
-const ARRAY_BRACES_PATTERN = /^[{}]+|[{}]+$/gu;
-const BETWEEN_PATTERN = /(?<column>\w+(?:\.\w+)?)\s+between\s+\$(?<first>\d+)\s+and\s+\$(?<second>\d+)/giu;
-const EQUALS_PARAM_PATTERN = /(?<column>\w+)\s*=\s*\$\d+/gu;
-const LESS_PARAM_PATTERN = /(?<column>\w+)\s*<\s*\$\d+/gu;
-const GREATER_PARAM_PATTERN = /(?<column>\w+)\s*>\s*\$\d+/gu;
+const IDENT_CHAR = String.raw`[\p{L}\p{N}_$]`;
+const IDENT = String.raw`[\p{L}_]${IDENT_CHAR}*`;
+const BETWEEN_PATTERN = new RegExp(
+  String.raw`(?<column>${IDENT}(?:\.${IDENT})?)\s+between\s+\$(?<first>\d+)\s+and\s+\$(?<second>\d+)`,
+  'dgiu'
+);
+const COMPARISON_PARAM_PATTERN = new RegExp(String.raw`(?<column>${IDENT})\s*(?<op>[=<>])\s*\$\d+`, 'giu');
+const CLAUSE_BOUNDARY_PATTERN = /\swhere\s|\sand\s|\sor\s|[,(]/giu;
+/** What may follow a column name for a parameter to belong to it. */
+const COLUMN_PARAM_TAIL = String.raw`(?:\s*(?:=|>=|<=|>|<)\s*\$\d+|\s+in\s+\([^)]*\$\d+[^)]*\)|\s+like\s+\$\d+|\s+between\s+\$\d+\s+and\s+\$\d+)`;
+
+/** `RegExp.escape`, which the ES2024 lib types lack. */
+function escapeRegExp(text: string): string {
+  return text.replaceAll(/[\\^$.*+?()[\]{}|]/gu, String.raw`\$&`);
+}
 
 function hasParam(text: string): boolean {
   return HAS_PARAM_PATTERN.test(text);
 }
 
-/** Python's `str()` of a parsed array element. */
-function pyStr(value: StatValue): string {
-  return value === null ? 'None' : String(value);
+/** A statistics value as a literal cast to the column's type, so its spelling cannot change the operator chosen. */
+function typedLiteral(value: string, type: Identifier): Sql {
+  return `${literal(value)}::${type.toSql()}`;
 }
 
-/**
- * SQL text for a statistics value. Anything but a number comes from table data
- * and is quoted as a literal.
- */
-function statSql(value: Bound): string {
-  if (value === null) {
-    return pyStr(value);
-  }
-  if (typeof value === 'string') {
-    return literal(value);
-  }
-  if (typeof value === 'object' && 'sql' in value) {
-    return value.sql;
-  }
-  return pyStr(value);
+function isStatList(value: unknown): value is (string | null)[] {
+  return Array.isArray(value) && value.every((item) => item === null || typeof item === 'string');
 }
 
-/** A pg_stats anyarray column is raw `{a,b}` text; NULL means no statistics. */
-function parsePgArray(raw: string | null): StatValue[] | null {
+/** A pg_stats anyarray column is raw `{a,b}` text; NULL, or anything but a flat list, means no usable statistics. */
+function parseStatList(raw: string | null): (string | null)[] | null {
   if (raw === null) {
     return null;
   }
-  const arrayStr = raw.replaceAll(ARRAY_BRACES_PATTERN, '');
-  return arrayStr ? arrayStr.split(',').map(parsePgArrayValue) : [];
+  try {
+    const parsed: unknown = parseArrayLiteral(raw, ',', (value) => value);
+    if (isStatList(parsed)) {
+      return parsed;
+    }
+  } catch {
+    // A malformed array has no usable statistics.
+  }
+  return null;
+}
+
+/** The kind of a column, by its type's `udt_name`. */
+function columnKind(typeName: string): ColumnKind {
+  switch (typeName) {
+    case 'int2':
+    case 'int4':
+    case 'int8': {
+      return 'integer';
+    }
+    case 'float4':
+    case 'float8':
+    case 'numeric': {
+      return 'float';
+    }
+    case 'text':
+    case 'varchar':
+    case 'bpchar':
+    case 'char':
+    case 'name': {
+      return 'text';
+    }
+    case 'date':
+    case 'time':
+    case 'timetz':
+    case 'timestamp':
+    case 'timestamptz': {
+      return 'temporal';
+    }
+    case 'interval': {
+      return 'interval';
+    }
+    case 'bool': {
+      return 'boolean';
+    }
+    default: {
+      return 'other';
+    }
+  }
 }
 
 function toColumnStats(row: Row): ColumnStats {
+  const typeName = cell.text(row, 'type_name');
   return {
-    dataType: cell.text(row, 'data_type').toLowerCase(),
-    commonVals: parsePgArray(cell.nullableText(row, 'common_vals')),
+    kind: columnKind(typeName),
+    type: identifier(cell.text(row, 'type_schema'), typeName),
+    commonVals: parseStatList(cell.nullableText(row, 'common_vals')),
     commonFreqs: cell.nullableNumberArray(row, 'common_freqs'),
-    histogramBounds: parsePgArray(cell.nullableText(row, 'histogram_bounds')),
+    histogramBounds: parseStatList(cell.nullableText(row, 'histogram_bounds')),
   };
 }
 
-/** Python's `int(...)`/`float(...)` attempt on a hand-split array element. */
-function parsePgArrayValue(raw: string): StatValue {
-  const value = raw.trim();
-  if (value === 'null') {
-    return null;
-  }
-  if (value.startsWith('"') && value.endsWith('"')) {
-    return value.slice(1, -1);
-  }
-  if (value.includes('.')) {
-    return FLOAT_PATTERN.test(value) ? new PgFloat(Number(value)) : value;
-  }
-  if (!INT_PATTERN.test(value)) {
-    return value;
-  }
-  // Python ints are exact; keep what a double cannot hold as a bigint.
-  const asNumber = Number(value);
-  return Number.isSafeInteger(asNumber) ? asNumber : BigInt(value);
+function firstNonNull(values: (string | null)[] | null): string | undefined {
+  return values?.find((value) => value !== null) ?? undefined;
 }
 
 function includesAny(text: string, needles: readonly string[]): boolean {
   return needles.some((needle) => text.includes(needle));
+}
+
+/** Operator context from the text before a parameter, lowercased once. */
+export function operatorContext(text: string): OperatorContext {
+  const lowered = text.toLowerCase();
+  return {
+    lowered,
+    isEquality: lowered.includes('=') && !lowered.includes('!=') && !lowered.includes('<>'),
+    isRange: includesAny(lowered, ['>', '<', 'between']),
+    isLike: lowered.includes('like'),
+  };
 }
 
 /** `replace` with a callback that receives the pattern's named groups. */
@@ -140,34 +180,30 @@ function replaceWithGroups(
 }
 
 /** Replace parameters based on column name context. */
-function contextReplace(colName: string, op: string): string {
+function contextReplace(colName: string, op: string): Sql {
   const name = colName.toLowerCase();
   if (name.endsWith('id')) {
-    return `${name} ${op} 46`;
+    return `${colName} ${op} 46`;
   }
   if (includesAny(name, ['date', 'time', 'created', 'updated'])) {
-    return `${name} ${op} '2023-01-01'`;
+    return `${colName} ${op} '2023-01-01'`;
   }
   if (includesAny(name, ['amount', 'price', 'cost', 'count', 'num', 'qty'])) {
-    return `${name} ${op} 46.5`;
+    return `${colName} ${op} 46.5`;
   }
   if (includesAny(name, ['status', 'type', 'state'])) {
-    return `${name} ${op} 'active'`;
+    return `${colName} ${op} 'active'`;
   }
-  return `${name} ${op} 'sample_value'`;
+  return `${colName} ${op} 'sample_value'`;
 }
 
 /** Fallback generic parameter replacement when catalog lookup fails. */
-function replaceParametersGeneric(query: string): string {
-  const withEquals = replaceWithGroups(query.replaceAll(/like \$\d+/gu, "like '%'"), EQUALS_PARAM_PATTERN, (groups) =>
-    contextReplace(groups.column ?? '', '=')
-  );
-  const withLess = replaceWithGroups(withEquals, LESS_PARAM_PATTERN, (groups) =>
-    contextReplace(groups.column ?? '', '<')
-  );
-  return replaceWithGroups(withLess, GREATER_PARAM_PATTERN, (groups) => contextReplace(groups.column ?? '', '>'))
-    .replaceAll(/(?<num>\d+) and \$\d+/gu, '$<num> and 100')
-    .replaceAll(/\$\d+ and (?<num>\d+)/gu, '1 and $<num>')
+function replaceParametersGeneric(query: string): Sql {
+  return replaceWithGroups(query.replaceAll(/like\s+\$\d+/giu, "like '%'"), COMPARISON_PARAM_PATTERN, (groups) =>
+    contextReplace(groups.column ?? '', groups.op ?? '=')
+  )
+    .replaceAll(/(?<num>\d+) and \$\d+/giu, '$<num> and 100')
+    .replaceAll(/\$\d+ and (?<num>\d+)/giu, '1 and $<num>')
     .replaceAll(/>\s*\$\d+/gu, '> 1')
     .replaceAll(/<\s*\$\d+/gu, '< 100')
     .replaceAll(/[=]\s*\$\d+\b/gu, '= 45')
@@ -189,28 +225,57 @@ function replaceStaticPatterns(query: string): string {
   );
 }
 
-function adjustBound(value: number, isLower: boolean): number {
-  const adjustment = value === 0 ? 1 : Math.abs(value) * 0.05;
-  return isLower ? value - adjustment : value + adjustment;
+const INT2_RANGE = [-32_768n, 32_767n] as const;
+const INT4_RANGE = [-2_147_483_648n, 2_147_483_647n] as const;
+const INT8_RANGE = [-(2n ** 63n), 2n ** 63n - 1n] as const;
+const FLOAT4_MAX = 3.4028235e38;
+const INTEGER_PATTERN = /^-?\d+$/u;
+
+function integerRange(typeName: string): readonly [bigint, bigint] {
+  switch (typeName) {
+    case 'int2': {
+      return INT2_RANGE;
+    }
+    case 'int4': {
+      return INT4_RANGE;
+    }
+    default: {
+      return INT8_RANGE;
+    }
+  }
 }
 
-/** A small +/- adjustment around the most common value. */
-function commonValueBound(mostCommon: StatValue, isLower: boolean): StatValue {
-  if (mostCommon instanceof PgFloat) {
-    return new PgFloat(adjustBound(mostCommon.value, isLower));
+/** A small +/- adjustment (5%, 1 around zero) around the most common value, by the column's type; never out of range. */
+function commonValueBound(mostCommon: string, stats: ColumnStats, isLower: boolean): string {
+  const typeName = stats.type.parts.at(-1) ?? '';
+  if (stats.kind === 'integer' && INTEGER_PATTERN.test(mostCommon)) {
+    const value = BigInt(mostCommon);
+    const adjustment = value === 0n ? 1n : (value < 0n ? -value : value) / 20n;
+    const [min, max] = integerRange(typeName);
+    const adjusted = isLower ? value - adjustment : value + adjustment;
+    if (adjusted < min) {
+      return String(min);
+    }
+    return String(adjusted > max ? max : adjusted);
   }
-  // `int(float)` prints the exact value of the double, hence BigInt.
-  if (typeof mostCommon === 'number' || typeof mostCommon === 'bigint') {
-    return BigInt(Math.trunc(adjustBound(Number(mostCommon), isLower)));
-  }
-  if (typeof mostCommon === 'string' && DIGITS_PATTERN.test(mostCommon)) {
-    return String(BigInt(Math.trunc(adjustBound(Number(mostCommon), isLower))));
+  // numeric stays as written: Number() would lose its precision
+  if (stats.kind === 'float' && typeName !== 'numeric') {
+    const value = Number(mostCommon);
+    if (!Number.isFinite(value)) {
+      return mostCommon;
+    }
+    const adjustment = value === 0 ? 1 : Math.abs(value) * 0.05;
+    const adjusted = isLower ? value - adjustment : value + adjustment;
+    if (!Number.isFinite(adjusted) || (typeName === 'float4' && Math.abs(adjusted) > FLOAT4_MAX)) {
+      return mostCommon;
+    }
+    return String(adjusted);
   }
   return mostCommon;
 }
 
 /** Stay within 10% of the median histogram bound in either direction. */
-function histogramBound(bounds: StatValue[], isLower: boolean): StatValue {
+function histogramBound(bounds: (string | null)[], isLower: boolean): string | null {
   const medianIdx = Math.floor(bounds.length / 2);
   const idxOffset = Math.max(1, Math.floor(bounds.length / 10));
   const boundIdx = isLower ? Math.max(0, medianIdx - idxOffset) : Math.min(bounds.length - 1, medianIdx + idxOffset);
@@ -218,136 +283,157 @@ function histogramBound(bounds: StatValue[], isLower: boolean): StatValue {
 }
 
 /** Very conservative defaults as a last resort. */
-function defaultBound(dataType: string, isLower: boolean): Bound {
-  if (dataType.includes('int') || ['smallint', 'integer', 'bigint'].includes(dataType)) {
-    return isLower ? 10 : 20;
+function defaultBound(kind: ColumnKind, isLower: boolean): Sql {
+  switch (kind) {
+    case 'integer': {
+      return isLower ? '10' : '20';
+    }
+    case 'float': {
+      return isLower ? '10.0' : '20.0';
+    }
+    case 'interval': {
+      return isLower ? "'1 day'" : "'2 days'";
+    }
+    case 'temporal': {
+      return isLower ? "'2023-01-01'" : "'2023-01-31'";
+    }
+    case 'boolean': {
+      return 'true';
+    }
+    case 'text':
+    case 'other': {
+      return isLower ? "'m'" : "'n'";
+    }
+    default: {
+      return isLower ? "'m'" : "'n'";
+    }
   }
-  if (['numeric', 'decimal', 'real', 'double precision', 'float'].includes(dataType)) {
-    return new PgFloat(isLower ? 10 : 20);
+}
+
+/** The index of the most frequent non-null common value, when the frequencies line up with the values; else -1. */
+function mostCommonIndex(commonVals: (string | null)[], commonFreqs: number[] | null): number {
+  if (!commonFreqs || commonVals.length !== commonFreqs.length) {
+    return -1;
   }
-  if (dataType.includes('date') || dataType.includes('time')) {
-    return { sql: isLower ? "'2023-01-01'" : "'2023-01-31'" };
+  let best = -1;
+  for (const [index, value] of commonVals.entries()) {
+    if (value !== null && (best === -1 || (commonFreqs[index] ?? 0) > (commonFreqs[best] ?? 0))) {
+      best = index;
+    }
   }
-  if (dataType === 'boolean') {
-    return { sql: 'true' };
-  }
-  return { sql: isLower ? "'m'" : "'n'" };
+  return best;
 }
 
 /** Tight bound values for range queries based on column statistics. */
-function boundValues(stats: ColumnStats, isLower: boolean): Bound {
+function boundValues(stats: ColumnStats, isLower: boolean): Sql {
+  const { commonVals, commonFreqs, histogramBounds, type } = stats;
+  const bound = (value: string) => typedLiteral(commonValueBound(value, stats, isLower), type);
+
   // Most common values are statistically the most relevant
-  const { commonVals, commonFreqs } = stats;
-  if (commonVals && commonFreqs && commonVals.length > 0 && commonVals.length === commonFreqs.length) {
-    const mostCommon = commonVals[commonFreqs.indexOf(Math.max(...commonFreqs))] ?? null;
-    return commonValueBound(mostCommon, isLower);
+  const mostCommon = commonVals?.[mostCommonIndex(commonVals, commonFreqs)];
+  if (typeof mostCommon === 'string') {
+    return bound(mostCommon);
   }
 
   // Next, try histogram bounds focusing on central values
-  const { histogramBounds } = stats;
   if (histogramBounds && histogramBounds.length >= 3) {
-    return histogramBound(histogramBounds, isLower);
-  }
-
-  // The statistics query never selects most_common_vals (it is aliased to common_vals), so there is no further
-  // statistic to fall back on.
-  return defaultBound(stats.dataType, isLower);
-}
-
-/** Aliases (including the table name itself) of a table in the query. */
-async function getTableAliases(query: string, tableName: string): Promise<string[]> {
-  try {
-    const { stmts } = await parseSql(query);
-    const [first] = stmts;
-    if (!first) {
-      return [tableName];
+    const value = histogramBound(histogramBounds, isLower);
+    if (value !== null) {
+      return typedLiteral(value, type);
     }
-    const aliasVisitor = new TableAliasVisitor();
-    aliasVisitor.visit(AstNode.from(first.stmt));
-
-    const aliases = [tableName];
-    for (const [alias, table] of aliasVisitor.aliases) {
-      if (table.toLowerCase() === tableName.toLowerCase()) {
-        aliases.push(alias);
-      }
-    }
-    return aliases;
-  } catch (error) {
-    logLine(`Error extracting table aliases: ${String(error)}`);
-    return [tableName];
   }
-}
 
-/** Column names are embedded unescaped; an invalid pattern is a non-match. */
-function safeRegexTest(pattern: string, text: string): boolean {
-  try {
-    return new RegExp(pattern, 'iu').test(text);
-  } catch {
-    return false;
+  // The first common value, when the frequencies do not line up with the values
+  const firstCommon = firstNonNull(commonVals);
+  if (firstCommon !== undefined) {
+    return bound(firstCommon);
   }
+  return defaultBound(stats.kind, isLower);
 }
 
 /** The text from the nearest preceding clause boundary up to the parameter. */
 function precedingContext(query: string, paramPosition: number): string {
   const before = query.slice(0, paramPosition);
-  let clauseStart = Math.max(
-    before.lastIndexOf(' where '),
-    before.lastIndexOf(' and '),
-    before.lastIndexOf(' or '),
-    before.lastIndexOf(','),
-    before.lastIndexOf('('),
-    -1
-  );
+  let clauseStart = [...before.matchAll(CLAUSE_BOUNDARY_PATTERN)].at(-1)?.index ?? -1;
   if (clauseStart === -1) {
     clauseStart = Math.max(0, paramPosition - 100);
   }
   return query.slice(clauseStart, paramPosition + 2);
 }
 
-function stringReplacement(commonVals: StatValue[] | null, isLike: boolean): string {
+function stringReplacement(stats: ColumnStats, isLike: boolean): Sql {
   if (isLike) {
     return "'%test%'";
   }
-  const [sample] = commonVals ?? [];
-  if (commonVals && commonVals.length > 0) {
-    return literal(pyStr(sample ?? null));
-  }
-  return "'sample_value'";
+  const sample = firstNonNull(stats.commonVals);
+  return sample === undefined ? "'sample_value'" : typedLiteral(sample, stats.type);
 }
 
-function numericReplacement(
-  dataType: string,
-  commonVals: StatValue[],
-  histogramBounds: StatValue[],
-  context: { isEquality: boolean; isRange: boolean }
-): string {
-  const first = (values: StatValue[]) => statSql(values[0] ?? null);
+function numericReplacement(stats: ColumnStats, context: OperatorContext): Sql {
+  const commonVals = stats.commonVals ?? [];
+  const histogramBounds = stats.histogramBounds ?? [];
+  let value: string | null | undefined;
   if (histogramBounds.length > 0 && context.isRange) {
     // For range queries, use a value in the middle
     if (histogramBounds.length > 1) {
-      const middle = histogramBounds[Math.floor(histogramBounds.length / 2)];
-      return statSql(middle ?? null);
+      value = histogramBounds[Math.floor(histogramBounds.length / 2)];
     }
   } else if (commonVals.length > 0 && context.isEquality) {
-    return first(commonVals);
+    value = firstNonNull(commonVals);
   } else if (histogramBounds.length > 0) {
-    return first(histogramBounds);
+    value = firstNonNull(histogramBounds);
   }
-  return dataType.includes('int') ? '41' : '41.5';
+  if (typeof value === 'string') {
+    return typedLiteral(value, stats.type);
+  }
+  if (stats.kind === 'integer') {
+    return '41';
+  }
+  return stats.kind === 'interval' ? "'1 day'" : '41.5';
+}
+
+/** The column named in a BETWEEN, spelled as the collector spells it, with its table when the query's scope has it. */
+function findBetweenColumn(scope: Scope, columnRef: string): { colName: string; tableName: string | undefined } {
+  const { tableColumns, aliases } = scope;
+  const spelled = (columns: Iterable<string>, wanted: string) =>
+    [...columns].find((name) => name.toLowerCase() === wanted) ?? wanted;
+
+  if (columnRef.includes('.')) {
+    const [alias = '', wanted = ''] = columnRef.toLowerCase().split('.');
+    const target = (aliases.get(alias) ?? alias).toLowerCase();
+    for (const [table, columns] of tableColumns) {
+      if (table.toLowerCase() === target) {
+        return { tableName: table, colName: spelled(columns, wanted) };
+      }
+    }
+    return { tableName: undefined, colName: wanted };
+  }
+  const wanted = columnRef.toLowerCase();
+  for (const [table, columns] of tableColumns) {
+    const found = [...columns].find((name) => name.toLowerCase() === wanted);
+    if (found !== undefined) {
+      return { tableName: table, colName: found };
+    }
+  }
+  return { tableName: undefined, colName: columnRef };
+}
+
+/** The text with each placeholder that has a replacement (keyed by its offset) replaced; inserted text is not rescanned. */
+function spliceParams(text: string, replacements: ReadonlyMap<number, Sql>): string {
+  return text.replaceAll(PARAM_PATTERN, (param: string, offset: number) => replacements.get(offset) ?? param);
 }
 
 const STATS_QUERY = `
             SELECT
-                data_type,
+                udt_schema as type_schema,
+                udt_name as type_name,
                 most_common_vals as common_vals,
                 most_common_freqs as common_freqs,
-                histogram_bounds,
-                null_frac,
-                n_distinct,
-                correlation
+                histogram_bounds
             FROM pg_stats
             JOIN information_schema.columns
-                ON pg_stats.tablename = information_schema.columns.table_name
+                ON pg_stats.schemaname = information_schema.columns.table_schema
+                AND pg_stats.tablename = information_schema.columns.table_name
                 AND pg_stats.attname = information_schema.columns.column_name
             WHERE pg_stats.tablename = {}
             AND pg_stats.attname = {}
@@ -372,123 +458,69 @@ export class SqlBindParams {
       return query;
     }
 
-    const staticallyReplaced = replaceStaticPatterns(query);
-    if (!hasParam(staticallyReplaced)) {
-      return staticallyReplaced;
+    const text = replaceStaticPatterns(query);
+    if (!hasParam(text)) {
+      return text;
     }
 
-    const modifiedQuery = await this.bindBetweenParams(query, staticallyReplaced);
-
-    // Now handle remaining parameters normally
-    const paramMatches = [...modifiedQuery.matchAll(PARAM_PATTERN)];
-    if (paramMatches.length === 0) {
-      return modifiedQuery;
+    const scope = await this.parseScope(query);
+    const replacements = await this.bindBetweenParams(text, scope);
+    if (scope.tableColumns.size === 0) {
+      const bound = spliceParams(text, replacements);
+      return hasParam(bound) ? replaceParametersGeneric(bound) : bound;
     }
 
-    const tableColumns = await this.extractColumns(query);
-    if (tableColumns.size === 0) {
-      return replaceParametersGeneric(modifiedQuery);
+    for (const match of text.matchAll(PARAM_PATTERN)) {
+      if (!replacements.has(match.index)) {
+        replacements.set(match.index, await this.bindParam(precedingContext(text, match.index), scope.tableColumns));
+      }
     }
-    return await this.bindRemainingParams(modifiedQuery, paramMatches, tableColumns);
+    return spliceParams(text, replacements);
   }
 
-  /** BETWEEN clauses are special cases: both bounds come from statistics. */
-  private async bindBetweenParams(query: string, modifiedQuery: string): Promise<string> {
-    let result = modifiedQuery;
-    for (const match of query.matchAll(BETWEEN_PATTERN)) {
-      const { column, first, second } = match.groups ?? {};
-      if (!(column && first && second)) {
+  /** BETWEEN clauses are special cases: both bounds come from statistics. Keyed by placeholder offset in `text`. */
+  private async bindBetweenParams(text: string, scope: Scope): Promise<Map<number, Sql>> {
+    const replacements = new Map<number, Sql>();
+    for (const match of text.matchAll(BETWEEN_PATTERN)) {
+      const { column = '' } = match.groups ?? {};
+      const first = match.indices?.groups?.first;
+      const second = match.indices?.groups?.second;
+      if (!(first && second)) {
         continue;
       }
-      const { tableName, colName } = await this.findBetweenColumn(query, column);
+      const { tableName, colName } = findBetweenColumn(scope, column);
 
       // Default numeric bounds if statistics not available
-      let lowerBound: Bound = 10;
-      let upperBound: Bound = 100;
+      let lower: Sql = '10';
+      let upper: Sql = '100';
       if (tableName && colName) {
         const stats = await this.getColumnStatistics(tableName, colName);
         if (stats) {
-          lowerBound = boundValues(stats, true);
-          upperBound = boundValues(stats, false);
+          lower = boundValues(stats, true);
+          upper = boundValues(stats, false);
         }
       }
-
-      // Replace both parameters in the BETWEEN clause
-      const lower = statSql(lowerBound);
-      const upper = statSql(upperBound);
-      result = result
-        .replaceAll(new RegExp(String.raw`\$${first}`, 'gu'), () => lower)
-        .replaceAll(new RegExp(String.raw`\$${second}`, 'gu'), () => upper);
+      // The offsets are of the digits; the placeholder starts at its `$`.
+      replacements.set(first[0] - 1, lower);
+      replacements.set(second[0] - 1, upper);
     }
-    return result;
+    return replacements;
   }
 
-  /** Resolves `alias.col` through the query's aliases, or `col` by its tables. */
-  private async findBetweenColumn(
-    query: string,
-    columnRef: string
-  ): Promise<{ colName: string; tableName: string | undefined }> {
-    const tableColumns = await this.extractColumns(query);
-    if (columnRef.includes('.')) {
-      const [alias = '', colName = ''] = columnRef.split('.');
-      const aliasLists = await Promise.all(
-        [...tableColumns.keys()].map(async (tbl) => [tbl, await getTableAliases(query, tbl)] as const)
-      );
-      const found = aliasLists.find(([, aliases]) => aliases.includes(alias));
-      return { tableName: found?.[0], colName };
-    }
-    for (const [tbl, cols] of tableColumns) {
-      if ([...cols].includes(columnRef)) {
-        return { tableName: tbl, colName: columnRef };
-      }
-    }
-    return { tableName: undefined, colName: columnRef };
-  }
-
-  /** Replaces each remaining `$n`, last first so earlier positions stay valid. */
-  private async bindRemainingParams(
-    query: string,
-    paramMatches: RegExpExecArray[],
-    tableColumns: TableColumns
-  ): Promise<string> {
-    let modifiedQuery = query;
-    for (const match of paramMatches.reverse()) {
-      const precedingText = precedingContext(modifiedQuery, match.index);
-
-      // Try to identify which column this parameter belongs to
-      let replacement: string;
-      const columnInfo = this.identifyParameterColumn(precedingText, tableColumns);
-      if (columnInfo) {
-        const [tableName, columnName] = columnInfo;
-        const stats = await this.getColumnStatistics(tableName, columnName);
-        replacement = stats
-          ? this.getReplacementValue(stats, precedingText)
-          : this.getGenericReplacement(precedingText);
-      } else {
-        replacement = this.getGenericReplacement(precedingText);
-      }
-
-      modifiedQuery =
-        modifiedQuery.slice(0, match.index) + replacement + modifiedQuery.slice(match.index + match[0].length);
-    }
-    return modifiedQuery;
+  /** The value for one placeholder, from the statistics of the column it is compared with. */
+  private async bindParam(precedingText: string, tableColumns: TableColumns): Promise<Sql> {
+    const context = operatorContext(precedingText);
+    const columnInfo = this.identifyParameterColumn(precedingText, tableColumns);
+    const stats = columnInfo ? await this.getColumnStatistics(columnInfo[0], columnInfo[1]) : null;
+    return stats ? this.getReplacementValue(stats, context) : this.getGenericReplacement(context);
   }
 
   /** Identify which column a parameter likely belongs to based on context. */
   identifyParameterColumn(context: string, tableColumns: TableColumns): [string, string] | undefined {
     for (const [table, columns] of tableColumns) {
       for (const column of columns) {
-        const patterns = [
-          String.raw`${column}\s*=\s*\$\d+`,
-          String.raw`${column}\s+in\s+\([^)]*\$\d+[^)]*\)`,
-          String.raw`${column}\s+like\s+\$\d+`,
-          String.raw`${column}\s*>\s*\$\d+`,
-          String.raw`${column}\s*<\s*\$\d+`,
-          String.raw`${column}\s*>=\s*\$\d+`,
-          String.raw`${column}\s*<=\s*\$\d+`,
-          String.raw`${column}\s+between\s+\$\d+\s+and\s+\$\d+`,
-        ];
-        if (patterns.some((pattern) => safeRegexTest(pattern, context))) {
+        const pattern = new RegExp(String.raw`(?<!${IDENT_CHAR})"?${escapeRegExp(column)}"?${COLUMN_PARAM_TAIL}`, 'iu');
+        if (pattern.test(context)) {
           return [table, column];
         }
       }
@@ -503,54 +535,50 @@ export class SqlBindParams {
     if (cached !== undefined) {
       return cached;
     }
+    const stats = await this.loadColumnStatistics(tableName, columnName);
+    this.columnStatsCache.set(cacheKey, stats);
+    return stats;
+  }
 
+  private async loadColumnStatistics(tableName: string, columnName: string): Promise<ColumnStats | null> {
     try {
-      const result = await SafeSqlDriver.executeParamQuery(this.sqlDriver, STATS_QUERY, [tableName, columnName]);
-      const [row] = result;
-      if (!row) {
-        this.columnStatsCache.set(cacheKey, null);
-        return null;
-      }
-
-      const stats = toColumnStats(row);
-      this.columnStatsCache.set(cacheKey, stats);
-      return stats;
+      const [row] = await SafeSqlDriver.executeParamQuery(this.sqlDriver, STATS_QUERY, [tableName, columnName]);
+      return row ? toColumnStats(row) : null;
     } catch (error) {
-      logLine(`Error getting column statistics for ${tableName}.${columnName}: ${String(error)}`);
-      this.columnStatsCache.set(cacheKey, null);
+      log('WARNING', `Error getting column statistics for ${tableName}.${columnName}: ${errorMessage(error)}`);
       return null;
     }
   }
 
   /** A replacement value based on column statistics. */
-  getReplacementValue(stats: ColumnStats, context: string): string {
-    const { dataType, commonVals, histogramBounds } = stats;
-
-    // Detect query operator context
-    const isEquality = context.includes('=') && !context.includes('!=') && !context.includes('<>');
-    const isRange = includesAny(context, ['>', '<', '>=', '<=', 'between']);
-
-    if (dataType.includes('char') || dataType === 'text') {
-      return stringReplacement(commonVals, context.includes('like'));
+  getReplacementValue(stats: ColumnStats, context: OperatorContext): Sql {
+    switch (stats.kind) {
+      case 'text': {
+        return stringReplacement(stats, context.isLike);
+      }
+      case 'integer':
+      case 'float':
+      case 'interval': {
+        return numericReplacement(stats, context);
+      }
+      case 'temporal': {
+        return context.isRange ? "'2023-01-15'" : "'2023-01-01'";
+      }
+      case 'boolean': {
+        return 'true';
+      }
+      case 'other': {
+        return "'sample_value'";
+      }
+      default: {
+        return "'sample_value'";
+      }
     }
-    if (dataType.includes('int') || ['numeric', 'decimal', 'real', 'double'].includes(dataType)) {
-      return numericReplacement(dataType, commonVals ?? [], histogramBounds ?? [], {
-        isEquality,
-        isRange,
-      });
-    }
-    if (dataType.includes('date') || dataType.includes('time')) {
-      return isRange ? "'2023-01-15'" : "'2023-01-01'";
-    }
-    if (dataType === 'boolean') {
-      return 'true';
-    }
-    return "'sample_value'";
   }
 
   /** A generic replacement when the specific column type is unknown. */
-  getGenericReplacement(context: string): string {
-    const lowered = context.toLowerCase();
+  getGenericReplacement(context: OperatorContext): Sql {
+    const { lowered } = context;
 
     if (lowered.split(WHITESPACE_PATTERN).some((word) => ['date', 'timestamp', 'time'].includes(word))) {
       return "'2023-01-01'";
@@ -558,31 +586,41 @@ export class SqlBindParams {
     if (includesAny(lowered, ['id', 'key', 'code', 'num'])) {
       return '43';
     }
-    if (lowered.includes('like')) {
+    if (context.isLike) {
       return "'%sample%'";
     }
     if (includesAny(lowered, ['amount', 'price', 'cost', 'fee'])) {
       return '99.99';
     }
-    if (includesAny(lowered, ['=', '>', '<', '>=', '<='])) {
+    if (includesAny(lowered, ['=', '>', '<'])) {
       return '44';
     }
     return "'sample_value'";
   }
 
-  /** Extract columns from a SELECT query, keyed by table. */
-  async extractColumns(query: string): Promise<Map<string, Set<string>>> {
+  /** The tables, columns and aliases of a SELECT, from one parse; empty for anything else or on a parse failure. */
+  private async parseScope(query: string): Promise<Scope> {
     try {
       const { stmts } = await parseSql(query);
       const stmt = AstNode.from(stmts[0]?.stmt);
       if (!stmt?.is('SelectStmt')) {
-        return new Map();
+        return { tableColumns: new Map(), aliases: new Map() };
       }
-      return this.extractStmtColumns(stmt);
+      const aliasVisitor = new TableAliasVisitor();
+      aliasVisitor.visit(stmt);
+      return {
+        tableColumns: this.extractStmtColumns(stmt),
+        aliases: new Map([...aliasVisitor.aliases].map(([alias, table]) => [alias.toLowerCase(), table])),
+      };
     } catch {
-      logLine('Error extracting columns from query');
-      return new Map();
+      log('WARNING', 'Error extracting columns from query');
+      return { tableColumns: new Map(), aliases: new Map() };
     }
+  }
+
+  /** Extract columns from a SELECT query, keyed by table. */
+  async extractColumns(query: string): Promise<Map<string, Set<string>>> {
+    return (await this.parseScope(query)).tableColumns;
   }
 
   /** Extract columns from a parsed SelectStmt. */
@@ -592,7 +630,7 @@ export class SqlBindParams {
       collector.visit(stmt);
       return collector.columns;
     } catch {
-      logLine(`Error extracting columns from query: ${stmt.type}`);
+      log('WARNING', `Error extracting columns from query: ${stmt.type}`);
       return new Map();
     }
   }

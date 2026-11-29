@@ -5,9 +5,10 @@ import { ConditionColumnCollector } from '../../../src/index/condition-column-co
 import { DatabaseTuningAdvisor } from '../../../src/index/dta-calc.ts';
 import type { IndexConfiguration, QueryWeight } from '../../../src/index/index-opt-base.ts';
 import { IndexRecommendation, IndexTuningBase } from '../../../src/index/index-opt-base.ts';
-import { PgFloat } from '../../../src/sql/bind-params.ts';
+import { operatorContext } from '../../../src/sql/bind-params.ts';
 import { CellError } from '../../../src/sql/cells.ts';
 import { ColumnCollector } from '../../../src/sql/column-collector.ts';
+import { identifier } from '../../../src/sql/literal.ts';
 import { AstNode, loadParser, parseSql } from '../../../src/sql/pg-ast.ts';
 import type { SqlExecutor } from '../../../src/sql/safe-sql.ts';
 import type { Row } from '../../../src/sql/sql-driver.ts';
@@ -15,7 +16,7 @@ import { fakeExecutor } from '../../support/fake-executor.ts';
 
 const ID_FALLBACK_PATTERN = /id = (?:46|'46')/u;
 const STATUS_FALLBACK_PATTERN = /status = (?:'active'|'sample_value')/u;
-const BETWEEN_FALLBACK_PATTERN = /between (?:10 and 100|42 and 42)/u;
+const BETWEEN_FALLBACK_PATTERN = /BETWEEN (?:10 AND 100|42 AND 42)/u;
 const PLAN_CHANGE_PATTERN = /sequential scans replaced|new index scans/u;
 
 type QueryHandler = (query: string) => Row[] | undefined;
@@ -522,74 +523,78 @@ test('basic workload analysis recommends indexes for the queried columns', async
 
 test('replace parameters binds a string column to its most common value', async () => {
   const bind = createAdvisor().sqlBindParams;
-  vi.spyOn(bind, 'extractColumns').mockResolvedValue(new Map([['users', new Set(['name', 'id', 'status'])]]));
+  vi.spyOn(bind, 'extractStmtColumns').mockReturnValue(new Map([['users', new Set(['name', 'id', 'status'])]]));
   const identify = vi.spyOn(bind, 'identifyParameterColumn').mockReturnValue(['users', 'name']);
   vi.spyOn(bind, 'getColumnStatistics').mockResolvedValue({
-    dataType: 'character varying',
+    kind: 'text',
+    type: identifier('pg_catalog', 'varchar'),
     commonVals: ['John', 'Alice'],
     commonFreqs: null,
     histogramBounds: null,
   });
 
-  const result = await bind.replaceParameters('SELECT * FROM users WHERE name = $1'.toLowerCase());
+  const result = await bind.replaceParameters('SELECT * FROM users WHERE name = $1');
 
-  expect(result).toBe("select * from users where name = 'John'");
+  expect(result).toBe(`SELECT * FROM users WHERE name = 'John'::"pg_catalog"."varchar"`);
   expect(identify).toHaveBeenCalledOnce();
 });
 
 test('replace parameters binds a numeric column by range or equality', async () => {
   const bind = createAdvisor().sqlBindParams;
-  vi.spyOn(bind, 'extractColumns').mockResolvedValue(new Map([['orders', new Set(['id', 'amount', 'user_id'])]]));
+  vi.spyOn(bind, 'extractStmtColumns').mockReturnValue(new Map([['orders', new Set(['id', 'amount', 'user_id'])]]));
   vi.spyOn(bind, 'identifyParameterColumn').mockReturnValue(['orders', 'amount']);
   vi.spyOn(bind, 'getColumnStatistics').mockResolvedValue({
-    dataType: 'numeric',
-    commonVals: [99.99, 49.99],
+    kind: 'float',
+    type: identifier('pg_catalog', 'numeric'),
+    commonVals: ['99.99', '49.99'],
     commonFreqs: null,
-    histogramBounds: [new PgFloat(10), new PgFloat(50), new PgFloat(100), new PgFloat(500)],
+    histogramBounds: ['10', '50', '100', '500'],
   });
 
-  const range = await bind.replaceParameters('SELECT * FROM orders WHERE amount > $1'.toLowerCase());
-  const equality = await bind.replaceParameters('SELECT * FROM orders WHERE amount = $1'.toLowerCase());
+  const range = await bind.replaceParameters('SELECT * FROM orders WHERE amount > $1');
+  const equality = await bind.replaceParameters('SELECT * FROM orders WHERE amount = $1');
 
-  expect(range).toBe('select * from orders where amount > 100.0');
-  expect(equality).toBe('select * from orders where amount = 99.99');
+  expect(range).toBe(`SELECT * FROM orders WHERE amount > '100'::"pg_catalog"."numeric"`);
+  expect(equality).toBe(`SELECT * FROM orders WHERE amount = '99.99'::"pg_catalog"."numeric"`);
 });
 
 test('replace parameters binds a date column to a date literal', async () => {
   const bind = createAdvisor().sqlBindParams;
-  vi.spyOn(bind, 'extractColumns').mockResolvedValue(new Map([['orders', new Set(['id', 'order_date', 'user_id'])]]));
+  vi.spyOn(bind, 'extractStmtColumns').mockReturnValue(new Map([['orders', new Set(['id', 'order_date', 'user_id'])]]));
   vi.spyOn(bind, 'identifyParameterColumn').mockReturnValue(['orders', 'order_date']);
   vi.spyOn(bind, 'getColumnStatistics').mockResolvedValue({
-    dataType: 'timestamp without time zone',
+    kind: 'temporal',
+    type: identifier('pg_catalog', 'timestamp'),
     commonVals: null,
     commonFreqs: null,
     histogramBounds: null,
   });
 
-  const result = await bind.replaceParameters('SELECT * FROM orders WHERE order_date > $1'.toLowerCase());
+  const result = await bind.replaceParameters('SELECT * FROM orders WHERE order_date > $1');
 
-  expect(result).toBe("select * from orders where order_date > '2023-01-15'");
+  expect(result).toBe("SELECT * FROM orders WHERE order_date > '2023-01-15'");
 });
 
 test('replace parameters binds a LIKE parameter to a LIKE pattern', async () => {
   const bind = createAdvisor().sqlBindParams;
-  vi.spyOn(bind, 'extractColumns').mockResolvedValue(new Map([['users', new Set(['name', 'email'])]]));
+  vi.spyOn(bind, 'extractStmtColumns').mockReturnValue(new Map([['users', new Set(['name', 'email'])]]));
   vi.spyOn(bind, 'identifyParameterColumn').mockReturnValue(['users', 'name']);
   vi.spyOn(bind, 'getColumnStatistics').mockResolvedValue({
-    dataType: 'character varying',
+    kind: 'text',
+    type: identifier('pg_catalog', 'varchar'),
     commonVals: ['John', 'Alice'],
     commonFreqs: null,
     histogramBounds: null,
   });
 
-  const result = await bind.replaceParameters('SELECT * FROM users WHERE name LIKE $1'.toLowerCase());
+  const result = await bind.replaceParameters('SELECT * FROM users WHERE name LIKE $1');
 
-  expect(result).toBe("select * from users where name like '%test%'");
+  expect(result).toBe("SELECT * FROM users WHERE name LIKE '%test%'");
 });
 
 test('replace parameters binds several parameters of a complex query by column', async () => {
   const bind = createAdvisor().sqlBindParams;
-  vi.spyOn(bind, 'extractColumns').mockResolvedValue(
+  vi.spyOn(bind, 'extractStmtColumns').mockReturnValue(
     new Map([
       ['users', new Set(['id', 'name', 'status'])],
       ['orders', new Set(['id', 'user_id', 'amount', 'order_date'])],
@@ -606,7 +611,8 @@ test('replace parameters binds several parameters of a complex query by column',
   vi.spyOn(bind, 'getColumnStatistics').mockImplementation((table, column) => {
     if (table === 'users' && column === 'status') {
       return Promise.resolve({
-        dataType: 'character varying',
+        kind: 'text',
+        type: identifier('pg_catalog', 'varchar'),
         commonVals: ['active', 'inactive'],
         commonFreqs: null,
         histogramBounds: null,
@@ -614,15 +620,17 @@ test('replace parameters binds several parameters of a complex query by column',
     }
     if (table === 'orders' && column === 'amount') {
       return Promise.resolve({
-        dataType: 'numeric',
-        commonVals: [99.99],
+        kind: 'float',
+        type: identifier('pg_catalog', 'numeric'),
+        commonVals: ['99.99'],
         commonFreqs: null,
-        histogramBounds: [new PgFloat(10), new PgFloat(50), new PgFloat(100)],
+        histogramBounds: ['10', '50', '100'],
       });
     }
     if (table === 'orders' && column === 'order_date') {
       return Promise.resolve({
-        dataType: 'timestamp without time zone',
+        kind: 'temporal',
+        type: identifier('pg_catalog', 'timestamp'),
         commonVals: null,
         commonFreqs: null,
         histogramBounds: null,
@@ -639,18 +647,18 @@ test('replace parameters binds several parameters of a complex query by column',
     AND o.amount BETWEEN $2 AND $3
     AND o.order_date > $4
     `;
-  const result = await bind.replaceParameters(query.toLowerCase());
+  const result = await bind.replaceParameters(query);
 
-  expect(result).toContain("u.status = 'active'");
-  expect(result).toContain('o.amount between 10.0 and 100.0');
+  expect(result).toContain(`u.status = 'active'::"pg_catalog"."varchar"`);
+  expect(result).toContain(`o.amount BETWEEN '10'::"pg_catalog"."numeric" AND '100'::"pg_catalog"."numeric"`);
   expect(result).toContain("o.order_date > '2023-01-15'");
 });
 
 test('replace parameters falls back to generic values when no column information is available', async () => {
   const bind = createAdvisor().sqlBindParams;
-  vi.spyOn(bind, 'extractColumns').mockResolvedValue(new Map());
+  vi.spyOn(bind, 'extractStmtColumns').mockReturnValue(new Map());
 
-  const simple = await bind.replaceParameters('SELECT * FROM users WHERE id = $1'.toLowerCase());
+  const simple = await bind.replaceParameters('SELECT * FROM users WHERE id = $1');
   expect(simple).toMatch(ID_FALLBACK_PATTERN);
 
   const complex = await bind.replaceParameters(
@@ -660,7 +668,7 @@ test('replace parameters falls back to generic values when no column information
     AND created_at > $2
     AND name LIKE $3
     AND age BETWEEN $4 AND $5
-    `.toLowerCase()
+    `
   );
   expect(complex).toMatch(STATUS_FALLBACK_PATTERN);
   expect(complex).toContain("created_at > '2023-01-01'");
@@ -699,40 +707,49 @@ test('get replacement value depends on the column type and operator', () => {
   expect(
     bind.getReplacementValue(
       {
-        dataType: 'character varying',
+        kind: 'text',
+        type: identifier('pg_catalog', 'varchar'),
         commonVals: ['active', 'pending', 'completed'],
         commonFreqs: null,
         histogramBounds: null,
       },
-      'status = $1'
+      operatorContext('status = $1')
     )
-  ).toBe("'active'");
+  ).toBe(`'active'::"pg_catalog"."varchar"`);
   expect(
     bind.getReplacementValue(
       {
-        dataType: 'numeric',
-        commonVals: [new PgFloat(10), new PgFloat(20)],
+        kind: 'float',
+        type: identifier('pg_catalog', 'numeric'),
+        commonVals: ['10', '20'],
         commonFreqs: null,
-        histogramBounds: [new PgFloat(5), new PgFloat(15), new PgFloat(25), new PgFloat(50), new PgFloat(100)],
+        histogramBounds: ['5', '15', '25', '50', '100'],
       },
-      'amount > $1'
+      operatorContext('amount > $1')
     )
-  ).toBe('25.0');
+  ).toBe(`'25'::"pg_catalog"."numeric"`);
   expect(
     bind.getReplacementValue(
-      { dataType: 'date', commonVals: null, commonFreqs: null, histogramBounds: null },
-      'created_at < $1'
+      {
+        kind: 'temporal',
+        type: identifier('pg_catalog', 'date'),
+        commonVals: null,
+        commonFreqs: null,
+        histogramBounds: null,
+      },
+      operatorContext('created_at < $1')
     )
   ).toBe("'2023-01-15'");
   expect(
     bind.getReplacementValue(
       {
-        dataType: 'boolean',
+        kind: 'boolean',
+        type: identifier('pg_catalog', 'bool'),
         commonVals: ['true', 'false'],
         commonFreqs: null,
         histogramBounds: null,
       },
-      'is_active = $1'
+      operatorContext('is_active = $1')
     )
   ).toBe('true');
 });
@@ -1070,4 +1087,15 @@ test('explain plan diff reports the change from a sequential to an index scan', 
 
   expect(ExplainPlanArtifact.createPlanDiff({}, {})).toBeNull();
   expect(ExplainPlanArtifact.createPlanDiff({ NotAPlan: {} }, { NotAPlan: {} })).toBeNull();
+});
+
+test('validate workload keeps the case of literals and quoted identifiers', async () => {
+  const dta = createAdvisor();
+
+  const [parsed] = await dta.validateAndParseWorkload([
+    { query: `SELECT * FROM Users WHERE Name = $1 AND "MixedCase" = 'ABC'` },
+  ]);
+
+  expect(parsed?.query).toContain(`"MixedCase" = 'ABC'`);
+  expect(parsed?.query).toContain('FROM Users WHERE Name = ');
 });

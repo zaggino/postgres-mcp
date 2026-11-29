@@ -180,7 +180,8 @@ export class ExplainPlanTool {
   ): Promise<unknown> {
     try {
       const hypothetical = indexes.length > 0;
-      // The leading reset clears indexes an execute_sql call left on this connection; the cleanup below clears ours.
+      // The leading reset is a backstop for indexes an execute_sql call left despite its own reset (see
+      // hypopgResetOptions); the cleanup below clears ours.
       let createIndexesQuery = `${HYPOPG_RESET};`;
       if (hypothetical) {
         createIndexesQuery += SafeSqlDriver.paramSqlToQuery(

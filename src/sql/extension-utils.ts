@@ -191,8 +191,8 @@ export async function readPgStatStatements<T>(
 /** Drops every hypothetical index of the backend; run as a driver `cleanup` so none outlives its call. */
 export const HYPOPG_RESET = 'SELECT hypopg_reset()';
 
-// In restricted mode a hypopg function can only be called by name, written out or as a Unicode-escaped identifier
-// (U&"..."), so matching both finds every call that can create a hypothetical index there.
+// In restricted mode a hypopg function is called by name, written out or as a Unicode-escaped identifier (U&"..."),
+// so matching both finds those calls. SQL text that ts_stat or ts_rewrite runs escapes it (see docs/TODO.md).
 const HYPOPG_CALL = /hypopg|u&"/iu;
 
 /**

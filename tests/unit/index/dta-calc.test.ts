@@ -2,7 +2,7 @@ import { beforeAll, expect, test, vi } from 'vitest';
 
 import { ExplainPlanArtifact } from '../../../src/artifacts.ts';
 import { ConditionColumnCollector, DatabaseTuningAdvisor } from '../../../src/index/dta-calc.ts';
-import type { QueryWeight } from '../../../src/index/index-opt-base.ts';
+import type { IndexConfiguration, QueryWeight } from '../../../src/index/index-opt-base.ts';
 import { IndexRecommendation, IndexTuningBase } from '../../../src/index/index-opt-base.ts';
 import { ColumnCollector, PgFloat } from '../../../src/sql/bind-params.ts';
 import { CellError } from '../../../src/sql/cells.ts';
@@ -1022,4 +1022,20 @@ test('explain plan diff reports the change from a sequential to an index scan', 
 
   expect(ExplainPlanArtifact.createPlanDiff({}, {})).toBeNull();
   expect(ExplainPlanArtifact.createPlanDiff({ NotAPlan: {} }, { NotAPlan: {} })).toBeNull();
+});
+
+test('a workload the planner costs at zero is reported with a zero base cost', async () => {
+  const dta = new DatabaseTuningAdvisor(createDriver(), {
+    budgetMb: 1000,
+    maxRuntimeSeconds: 120,
+  });
+  vi.spyOn(dta, 'evaluateConfigurationCost').mockResolvedValue(0);
+  vi.spyOn(dta, 'estimateIndexSize').mockResolvedValue(1024);
+
+  const queries = [await queryWeight('SELECT * FROM test_table WHERE col1 = 1')];
+  const config: IndexConfiguration = [new Set([new IndexRecommendation('test_table', ['col1'])]), 0];
+  const [recommendation] = await dta.formatRecommendations(queries, config);
+
+  expect(recommendation?.individualBaseCost).toBe(0);
+  expect(recommendation?.progressiveBaseCost).toBe(0);
 });

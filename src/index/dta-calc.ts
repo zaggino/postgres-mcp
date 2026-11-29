@@ -231,12 +231,10 @@ export class DatabaseTuningAdvisor extends IndexTuningBase {
     const filteredCandidates = candidates.filter((c) => !this.indexExists(c, existingDefs));
 
     // filter out candidates with columns not used in query conditions
-    const conditionFiltered1 = this.filterCandidatesByQueryConditions(workload, filteredCandidates);
+    const usedColumnCandidates = this.filterCandidatesByQueryConditions(workload, filteredCandidates);
 
     // filter out long text columns
-    const conditionFiltered = await this.filterLongTextColumns(conditionFiltered1);
-
-    return conditionFiltered;
+    return await this.filterLongTextColumns(usedColumnCandidates);
   }
 
   /** table -> {column -> number of queries using it} */

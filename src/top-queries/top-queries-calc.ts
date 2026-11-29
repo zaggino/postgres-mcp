@@ -4,18 +4,6 @@ import { literal } from '../sql/literal.ts';
 import type { SqlExecutor } from '../sql/safe-sql.ts';
 import { SafeSqlDriver, queryRows } from '../sql/safe-sql.ts';
 
-/**
- * pg_stat_statements column names (v2.0, PostgreSQL 13 and later): the timing
- * columns were renamed (`total_time` to `total_exec_time`, etc.) and `wal_bytes` was added.
- */
-const cols = {
-  totalTime: 'total_exec_time',
-  meanTime: 'mean_exec_time',
-  stddevTime: 'stddev_exec_time',
-  walBytesSelect: 'wal_bytes',
-  walBytesFrac: 'wal_bytes / NULLIF(SUM(wal_bytes) OVER (), 0) AS total_wal_bytes_frac',
-};
-
 /** Tool for retrieving the slowest SQL queries. */
 export class TopQueriesCalc {
   private readonly sqlDriver: SqlExecutor;
@@ -31,15 +19,14 @@ export class TopQueriesCalc {
   async getTopQueriesByTime(limit = 10, sortBy: 'total' | 'mean' = 'mean'): Promise<string> {
     await requirePgStatStatements(this.sqlDriver, 'report slow queries');
 
-    // Determine which column to sort by based on the sortBy parameter
-    const orderByColumn = sortBy === 'total' ? cols.totalTime : cols.meanTime;
+    const orderByColumn = sortBy === 'total' ? 'total_exec_time' : 'mean_exec_time';
 
     const query = `
               SELECT
                   query,
                   calls,
-                  ${cols.totalTime},
-                  ${cols.meanTime},
+                  total_exec_time,
+                  mean_exec_time,
                   rows
               FROM pg_stat_statements
               ORDER BY ${orderByColumn} DESC
@@ -67,14 +54,14 @@ export class TopQueriesCalc {
                       query,
                       calls,
                       rows,
-                      ${cols.totalTime} AS total_exec_time,
-                      ${cols.meanTime} AS mean_exec_time,
-                      ${cols.stddevTime} AS stddev_exec_time,
+                      total_exec_time,
+                      mean_exec_time,
+                      stddev_exec_time,
                       shared_blks_hit,
                       shared_blks_read,
                       shared_blks_dirtied,
-                      ${cols.walBytesSelect},
-                      ${cols.totalTime} / NULLIF(SUM(${cols.totalTime}) OVER (), 0)
+                      wal_bytes,
+                      total_exec_time / NULLIF(SUM(total_exec_time) OVER (), 0)
                           AS total_exec_time_frac,
                       (shared_blks_hit + shared_blks_read)
                           / NULLIF(SUM(shared_blks_hit + shared_blks_read) OVER (), 0)
@@ -83,7 +70,7 @@ export class TopQueriesCalc {
                           AS shared_blks_read_frac,
                       shared_blks_dirtied / NULLIF(SUM(shared_blks_dirtied) OVER (), 0)
                           AS shared_blks_dirtied_frac,
-                      ${cols.walBytesFrac}
+                      wal_bytes / NULLIF(SUM(wal_bytes) OVER (), 0) AS total_wal_bytes_frac
                   FROM pg_stat_statements
               )
               SELECT

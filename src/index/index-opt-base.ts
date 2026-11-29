@@ -169,16 +169,14 @@ export class IndexRecommendationAnalysis {
 
 /** Results of index tuning analysis. */
 export class IndexTuningResult {
-  /** Session ID for tracing. */
-  sessionId: string;
   /** Tuning budget in MB. */
   budgetMb: number;
   /** 'args', 'query_list', 'query_store', 'sql_file' */
   workloadSource = 'n/a';
   workload: WorkloadQuery[] | null = null;
   recommendations: IndexRecommendationAnalysis[] = [];
-  constructor(sessionId: string, budgetMb: number) {
-    this.sessionId = sessionId;
+
+  constructor(budgetMb: number) {
     this.budgetMb = budgetMb;
   }
 }
@@ -234,7 +232,6 @@ export abstract class IndexTuningBase {
       limit = MAX_NUM_INDEX_TUNING_QUERIES,
       maxIndexSizeMb = -1,
     } = options;
-    const sessionId = String(Math.floor(Date.now() / 1000));
     this.analysisStartTime = performance.now();
 
     // Clear the cache at the beginning of each analysis
@@ -244,7 +241,7 @@ export abstract class IndexTuningBase {
       this.budgetMb = maxIndexSizeMb;
     }
 
-    const session = new IndexTuningResult(sessionId, maxIndexSizeMb);
+    const session = new IndexTuningResult(maxIndexSizeMb);
 
     await this.runPrechecks();
 
@@ -353,11 +350,7 @@ export abstract class IndexTuningBase {
     }
 
     const explainPlanTool = new ExplainPlanTool(this.sqlDriver);
-    const plan = await explainPlanTool.generateExplainPlanWithHypotheticalIndexes(
-      queryText,
-      uniqueIndexes(indexes),
-      false
-    );
+    const plan = await explainPlanTool.generateExplainPlanWithHypotheticalIndexes(queryText, uniqueIndexes(indexes));
 
     const result = isJsonObject(plan) ? { ...plan } : {};
     this.explainPlansCache.set(cacheKey, result);

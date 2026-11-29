@@ -38,16 +38,6 @@ function queryPlan(rows: readonly Row[]): unknown {
   return row ? parsePlanColumn(cell.value(row, 'QUERY PLAN')) : undefined;
 }
 
-function isTruthy(value: unknown): boolean {
-  if (Array.isArray(value)) {
-    return value.length > 0;
-  }
-  if (isJsonObject(value)) {
-    return Object.keys(value).length > 0;
-  }
-  return Boolean(value);
-}
-
 /** Tool for generating and analyzing PostgreSQL explain plans. */
 export class ExplainPlanTool {
   readonly sqlDriver: SqlExecutor;
@@ -219,7 +209,7 @@ export class ExplainPlanTool {
 
       // Extract the plan
       const planData = queryPlan(planResult);
-      if (isTruthy(planData) && Array.isArray(planData)) {
+      if (Array.isArray(planData) && planData.length > 0) {
         return planData[0];
       }
 

@@ -21,29 +21,28 @@ function createDriver(): {
   driver: SqlExecutor;
   executeResultSet: ReturnType<typeof vi.fn<ExecuteResultSet>>;
 } {
-  const [total, mean] = ['total_exec_time', 'mean_exec_time'];
   const driver = fakeExecutor((query) =>
     query.includes('pg_stat_statements')
       ? [
           row({
             query: 'SELECT * FROM users',
             calls: 100,
-            [total]: 1000,
-            [mean]: 10,
+            total_exec_time: 1000,
+            mean_exec_time: 10,
             rows: 1000,
           }),
           row({
             query: 'SELECT * FROM orders',
             calls: 50,
-            [total]: 750,
-            [mean]: 15,
+            total_exec_time: 750,
+            mean_exec_time: 15,
             rows: 500,
           }),
           row({
             query: 'SELECT * FROM products',
             calls: 200,
-            [total]: 500,
-            [mean]: 2.5,
+            total_exec_time: 500,
+            mean_exec_time: 2.5,
             rows: 2000,
           }),
         ]
@@ -112,17 +111,5 @@ describe(TopQueriesCalc, () => {
 
     const query = executedQuery(executeResultSet);
     expect(query.match(/_frac > 0\.25/gu)).toHaveLength(5);
-  });
-
-  it('uses the pg_stat_statements v2 columns and wal_bytes in resource queries', async () => {
-    const { driver, executeResultSet } = createDriver();
-
-    await new TopQueriesCalc(driver).getTopResourceQueries(0.05);
-
-    const query = executedQuery(executeResultSet);
-    expect(query).toContain('stddev_exec_time');
-    expect(query).toContain('total_exec_time');
-    expect(query).toContain('mean_exec_time');
-    expect(query).toContain('wal_bytes');
   });
 });

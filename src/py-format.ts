@@ -2,17 +2,6 @@ const EXPONENT_NOTATION_BELOW = -4;
 const EXPONENT_NOTATION_FROM = 16;
 const MIN_EXPONENT_DIGITS = 2;
 
-/** Python's `f"{value:.{digits}f}"`, including its spelling of non-finite values. */
-export function formatFixed(value: number, digits: number): string {
-  if (Number.isNaN(value)) {
-    return 'nan';
-  }
-  if (!Number.isFinite(value)) {
-    return value > 0 ? 'inf' : '-inf';
-  }
-  return value.toFixed(digits);
-}
-
 /** Python's `str(type(value))` for a parsed JSON value, used in user-facing error messages. */
 export function pyTypeName(value: unknown): string {
   if (value === null || value === undefined) {

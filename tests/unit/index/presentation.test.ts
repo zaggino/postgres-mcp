@@ -16,7 +16,7 @@ function presentationWithRecommendation(baseCost: number, newCost: number, reaso
   const tuning = new DatabaseTuningAdvisor(driver);
   const recommendation = new IndexRecommendation('public.t', ['a'], 'btree', 8192, reason);
   vi.spyOn(tuning, 'analyzeWorkload').mockImplementation(() => {
-    const session = new IndexTuningResult('1', 10);
+    const session = new IndexTuningResult(10);
     session.recommendations = [
       new IndexRecommendationAnalysis({
         definition: recommendation.definition,

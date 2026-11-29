@@ -492,8 +492,8 @@ export const ALLOWED_FUNCTIONS: ReadonlySet<string> = new Set([
   'ts_parse',
   'ts_rank',
   'ts_rank_cd',
-  'ts_rewrite',
-  'ts_stat',
+  // Not allowed: ts_stat and the two-argument ts_rewrite run the query text they are given, which the validator never
+  // sees; the check is by name, so the three-argument ts_rewrite goes too.
   'ts_token_type',
   'tsvector_to_array',
   'websearch_to_tsquery',

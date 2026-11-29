@@ -20,7 +20,7 @@ Its agent instructions require the file itself to be updated in the same change 
 
 ## 2026-11-26 · Minor · Bug · Bind-parameter collector has a dead `AEXPR_OP` branch and may miss `IN (SELECT ...)`
 
-The `A_Expr` visitor in `src/sql/bind-params.ts` ends with a branch for `kind === "AEXPR_OP"` with a `SelectStmt` right-hand side, ported from upstream's `kind == 0` whose comment meant `IN`. The block just above already visits any `SelectStmt` right-hand side in its own scope, so the branch only repeats that visit. `libpg-query` parses `x IN (SELECT ...)` as a `SubLink` (`ANY_SUBLINK`), not an `A_Expr`, and `x IN (1, 2)` as `AEXPR_IN` with a `List`, so neither form reaches the branch. Delete it, and check whether the columns of an `IN (SELECT ...)` subquery are collected in the subquery's scope.
+The `A_Expr` visitor of `ColumnCollector` in `src/sql/column-collector.ts` ends with a branch for `kind === "AEXPR_OP"` with a `SelectStmt` right-hand side, ported from upstream's `kind == 0` whose comment meant `IN`. The block just above already visits any `SelectStmt` right-hand side in its own scope, so the branch only repeats that visit. `libpg-query` parses `x IN (SELECT ...)` as a `SubLink` (`ANY_SUBLINK`), not an `A_Expr`, and `x IN (1, 2)` as `AEXPR_IN` with a `List`, so neither form reaches the branch. Delete it, and check whether the columns of an `IN (SELECT ...)` subquery are collected in the subquery's scope.
 
 ## 2026-11-26 · Minor · Bug · Workload SQL is lowercased wholesale
 
@@ -48,11 +48,11 @@ The node allowlist in `src/sql/allowlists.ts` includes types that appear only in
 
 ## 2026-11-26 · Minor · Bug · Column collection stops after a nested SELECT
 
-`ColumnCollector` in `src/sql/bind-params.ts` resets its `inside_select` state when it leaves a nested SELECT, so columns after a subquery in the same scope are not collected.
+`ColumnCollector` in `src/sql/column-collector.ts` resets its `inside_select` state when it leaves a nested SELECT, so columns after a subquery in the same scope are not collected.
 
 ## 2026-11-26 · Minor · Bug · Derived-table aliases are treated as table names
 
-`TableAliasVisitor` in `src/sql/bind-params.ts` records a subquery alias as a table. The statistics lookup then queries `pg_stats` for a table that does not exist, and the fallback key `most_common_vals` is never selected by the stats query.
+`TableAliasVisitor` in `src/sql/column-collector.ts` records a subquery alias as a table. The statistics lookup then queries `pg_stats` for a table that does not exist, and the fallback key `most_common_vals` is never selected by the stats query.
 
 ## 2026-11-26 · Minor · Bug · Parameter replacement works on the original query and mishandles `$10`
 
@@ -60,7 +60,7 @@ The node allowlist in `src/sql/allowlists.ts` includes types that appear only in
 
 ## 2026-11-26 · Minor · Bug · Unqualified columns are assigned to the first table in scope
 
-`src/sql/bind-params.ts` attributes every unqualified column to the first table in the query. In joins this looks up statistics for the wrong table.
+`ColumnCollector` in `src/sql/column-collector.ts` attributes every unqualified column to the first table in the query. In joins this looks up statistics for the wrong table.
 
 ## 2026-11-26 · Minor · Bug · Column names are embedded unescaped in regular expressions
 
@@ -92,7 +92,7 @@ The fallback plan built in `src/explain/explain-plan.ts` has no `Node Type`, so 
 
 ## 2026-11-26 · Minor · Bug · Condition column collector ignores nested joins
 
-`ConditionColumnCollector` in `src/index/dta-calc.ts` processes the quals of top-level `JoinExpr` items only, so index candidates from nested joins are missed.
+`ConditionColumnCollector` in `src/index/condition-column-collector.ts` processes the quals of top-level `JoinExpr` items only, so index candidates from nested joins are missed.
 
 ## 2026-11-26 · Minor · Bug · Time limit is not hit immediately without `analyzeWorkload`
 
@@ -113,14 +113,6 @@ The `main` environment that `.github/workflows/release-please.yml` publishes fro
 ## 2026-11-26 · Minor · Tests · Index advisor integration tests can mask a regression
 
 `tests/integration/dta-calc.test.ts` skips when no recommendation is produced and retries twice, so a regression that stops recommendations can pass.
-
-## 2026-11-26 · Major · Refactor · `ConditionColumnCollector` inherits from a class it does not use
-
-`ConditionColumnCollector` in `src/index/dta-calc.ts` extends `ColumnCollector` (`src/sql/bind-params.ts`) but overrides or disables all of its behaviour and redeclares its state under new names. Make it extend `Visitor` directly, move it to its own file, and share the scope and alias helpers between the two collectors.
-
-## 2026-11-26 · Major · Refactor · AST struct-shape table lives in the security allowlist file
-
-`STRUCT_FIELD_TYPES` in `src/sql/allowlists.ts` describes parse-tree shape, not policy, and `src/sql/pg-ast.ts` imports it from there. Move it next to the parser, add `IndexStmt.relation`, and expose one value classifier that both the visitor traversal (`pg-ast.ts`) and the validator (`src/sql/safe-sql.ts`) use, so the two walkers cannot disagree.
 
 ## 2026-11-26 · Minor · Tooling · `promise-function-async` and `strict-boolean-expressions` are switched off
 
@@ -312,3 +304,7 @@ Each call sends its session settings (`statement_timeout`, and `standard_conform
 ## 2026-11-29 · Minor · Security · Restricted mode allowlists functions by bare name
 
 `checkFunctionCall` in `src/sql/safe-sql.ts` strips only a `pg_catalog.` qualifier and checks the remaining name against `ALLOWED_FUNCTIONS`, so an unqualified call resolves through the connection's `search_path`. Postgres searches `pg_catalog` first unless the path lists it explicitly later, so a role or database default such as `search_path = public, pg_catalog` lets a same-named function in `public` (for example a `lower(text)` that runs SQL) shadow the built-in the allowlist meant. Restricted SQL cannot create such a function or change the path, so it takes a function someone with DDL rights created. Pinning `search_path = pg_catalog, "$user", public` with the other session settings (`sessionSettings` in `src/sql/sql-driver.ts`) would close it, but would also change how unqualified table names resolve for a role with a custom path; pinning only `pg_catalog` first (prepending it to the current path) avoids that.
+
+## 2026-11-29 · Minor · Refactor · The restricted-mode rule checks read raw parse-tree JSON
+
+`validateNode` in `src/sql/safe-sql.ts` walks the tree through `classifyField` (`src/sql/pg-ast.ts`), but the rule checks it calls (`functionName`, `stringConstant`, `constantStringArgument`, `checkExplain`) still decode their nodes from raw JSON with `asWrappedNode` and `isJsonObject`. The walk and the rules therefore read the tree two ways. Port them to `AstNode` accessors, but not naively: `functionName` throws on a name part that is not a `String` node, while `nodes()` and `strings()` drop such parts silently, so a direct port would loosen a restricted-mode check.

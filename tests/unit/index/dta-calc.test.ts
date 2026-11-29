@@ -1,11 +1,13 @@
 import { beforeAll, expect, test, vi } from 'vitest';
 
 import { ExplainPlanArtifact } from '../../../src/artifacts.ts';
-import { ConditionColumnCollector, DatabaseTuningAdvisor } from '../../../src/index/dta-calc.ts';
+import { ConditionColumnCollector } from '../../../src/index/condition-column-collector.ts';
+import { DatabaseTuningAdvisor } from '../../../src/index/dta-calc.ts';
 import type { IndexConfiguration, QueryWeight } from '../../../src/index/index-opt-base.ts';
 import { IndexRecommendation, IndexTuningBase } from '../../../src/index/index-opt-base.ts';
-import { ColumnCollector, PgFloat } from '../../../src/sql/bind-params.ts';
+import { PgFloat } from '../../../src/sql/bind-params.ts';
 import { CellError } from '../../../src/sql/cells.ts';
+import { ColumnCollector } from '../../../src/sql/column-collector.ts';
 import { AstNode, loadParser, parseSql } from '../../../src/sql/pg-ast.ts';
 import type { SqlExecutor } from '../../../src/sql/safe-sql.ts';
 import type { Row } from '../../../src/sql/sql-driver.ts';

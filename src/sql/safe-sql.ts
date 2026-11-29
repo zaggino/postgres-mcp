@@ -42,7 +42,7 @@ export interface SqlExecutor {
     options?: QueryOptions
   ) => Promise<ResultSet>;
   /** Like executeResultSet without parameters, with rows as arrays so duplicate column names keep every value. */
-  executeTable: (query: string, forceReadonly?: boolean) => Promise<Table>;
+  executeTable: (query: string, forceReadonly?: boolean, options?: QueryOptions) => Promise<Table>;
 }
 
 /**
@@ -264,28 +264,35 @@ export class SafeSqlDriver implements SqlExecutor {
     this.sqlDriver = sqlDriver;
   }
 
-  // The third argument is accepted for interface compatibility but ignored:
+  // The read-only argument of both execute methods is accepted for interface compatibility but ignored:
   // restricted mode always runs read-only. A cleanup statement passes the same checks as the query.
   async executeResultSet(
     query: string,
     params: readonly unknown[] | null = null,
     _forceReadonly = true,
-    { cleanup }: QueryOptions = {}
+    options: QueryOptions = {}
   ): Promise<ResultSet> {
-    const options: QueryOptions = cleanup === undefined ? {} : { cleanup: await checked(cleanup) };
-    return await this.#restricted(query, (prefixed) =>
-      this.sqlDriver.executeResultSet(prefixed, params, true, options)
+    return await this.#restricted(query, options, (prefixed, checkedOptions) =>
+      this.sqlDriver.executeResultSet(prefixed, params, true, checkedOptions)
     );
   }
 
-  async executeTable(query: string): Promise<Table> {
-    return await this.#restricted(query, (prefixed) => this.sqlDriver.executeTable(prefixed, true));
+  async executeTable(query: string, _forceReadonly = true, options: QueryOptions = {}): Promise<Table> {
+    return await this.#restricted(query, options, (prefixed, checkedOptions) =>
+      this.sqlDriver.executeTable(prefixed, true, checkedOptions)
+    );
   }
 
-  async #restricted<T>(query: string, run: (prefixed: string) => Promise<T>): Promise<T> {
+  /** Checks the cleanup and the query, then runs the query with both prefixed. */
+  async #restricted<T>(
+    query: string,
+    { cleanup }: QueryOptions,
+    run: (prefixed: string, options: QueryOptions) => Promise<T>
+  ): Promise<T> {
+    const options: QueryOptions = cleanup === undefined ? {} : { cleanup: await checked(cleanup) };
     const prefixed = await checked(query);
     try {
-      return await run(prefixed);
+      return await run(prefixed, options);
     } catch (error) {
       if (error instanceof QueryTimeoutError) {
         throw new RestrictedQueryTimeoutError(error.seconds, { cause: error.cause });

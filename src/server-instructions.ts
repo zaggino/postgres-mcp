@@ -33,6 +33,7 @@ export function serverInstructions(registry: DatabaseRegistry): string {
     accessModeClause(registry),
     'Cancelling a call cancels its running statement.',
     offersCancelQuery(registry) ? 'Call cancel_query to list running calls or cancel one by call_id.' : '',
+    'execute_sql resets hypothetical indexes after a call that names a hypopg function.',
     'An "Error:" result without isError is Postgres rejecting the statement; with isError the call failed for another reason (restricted-mode refusal, invalid argument, an extension missing or not preloaded, missing ANALYZE, connection, configuration or server failure). The index advisor tools set isError on every failure, a Postgres rejection included.',
     'analyze_db_health reports a failing check on its own line and still runs the others.',
     // oxlint-disable-next-line eslint/no-template-curly-in-string -- the literal ${VAR} names the config syntax

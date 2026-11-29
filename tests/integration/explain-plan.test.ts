@@ -6,6 +6,7 @@ import * as cell from '../../src/sql/cells.ts';
 import { IndexDefinition } from '../../src/sql/index-definition.ts';
 import { SafeSqlDriver, queryRows } from '../../src/sql/safe-sql.ts';
 import { SqlDriver } from '../../src/sql/sql-driver.ts';
+import { executeSql } from '../../src/tools/analysis.ts';
 import { describeWithPostgres } from '../support/postgres.ts';
 
 async function setupTestTables(sqlDriver: SqlDriver): Promise<void> {
@@ -227,10 +228,11 @@ describeWithPostgres('explain plan with a real database', (postgres) => {
     expect(result.value.toLowerCase()).toMatch(RELATION_NOT_EXIST);
   });
 
+  const backendPid = async () =>
+    cell.integer(cell.single(await queryRows(sqlDriver, 'SELECT pg_backend_pid() AS pid')), 'pid');
+
   test('leaves no hypothetical index on the connection after explaining with one', async () => {
     await queryRows(sqlDriver, 'CREATE EXTENSION IF NOT EXISTS hypopg');
-    const backendPid = async () =>
-      cell.integer(cell.single(await queryRows(sqlDriver, 'SELECT pg_backend_pid() AS pid')), 'pid');
     const pidBefore = await backendPid();
 
     const result = await new ExplainPlanTool(new SafeSqlDriver(sqlDriver)).explainWithHypotheticalIndexes(
@@ -241,6 +243,21 @@ describeWithPostgres('explain plan with a real database', (postgres) => {
     expect(result).toBeInstanceOf(ExplainPlanArtifact);
     const left = cell.single(await queryRows(sqlDriver, 'SELECT count(*)::int AS n FROM hypopg_list_indexes'));
     // Calls run one at a time, so the pool keeps reusing the one connection it opened: the explain ran on this backend.
+    await expect(backendPid()).resolves.toBe(pidBefore);
+    expect(cell.integer(left, 'n')).toBe(0);
+  });
+
+  test('leaves no hypothetical index on the connection after execute_sql creates one', async () => {
+    await queryRows(sqlDriver, 'CREATE EXTENSION IF NOT EXISTS hypopg');
+    const pidBefore = await backendPid();
+
+    const result = await executeSql(
+      new SafeSqlDriver(sqlDriver),
+      "SELECT * FROM hypopg_create_index('CREATE INDEX ON test_orders (status)')"
+    );
+
+    expect(result.isError).toBeUndefined();
+    const left = cell.single(await queryRows(sqlDriver, 'SELECT count(*)::int AS n FROM hypopg_list_indexes'));
     await expect(backendPid()).resolves.toBe(pidBefore);
     expect(cell.integer(left, 'n')).toBe(0);
   });

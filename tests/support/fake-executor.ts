@@ -35,12 +35,14 @@ export function fakeExecutor(handler: RowHandler) {
       _options?: QueryOptions
     ): Promise<ResultSet> => toResultSet(await handler(query, params))
   );
-  const executeTable = vi.fn(async (query: string, _forceReadonly?: boolean): Promise<Table> => {
-    const { columns, rows } = toResultSet(await handler(query, null));
-    return {
-      columns: columns.map((name) => ({ name, typeOid: pg.types.builtins.TEXT })),
-      rows: rows.map((row) => columns.map((name) => row[name])),
-    };
-  });
+  const executeTable = vi.fn(
+    async (query: string, _forceReadonly?: boolean, _options?: QueryOptions): Promise<Table> => {
+      const { columns, rows } = toResultSet(await handler(query, null));
+      return {
+        columns: columns.map((name) => ({ name, typeOid: pg.types.builtins.TEXT })),
+        rows: rows.map((row) => columns.map((name) => row[name])),
+      };
+    }
+  );
   return { executeResultSet, executeTable } satisfies SqlExecutor;
 }

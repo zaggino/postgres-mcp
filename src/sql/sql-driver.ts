@@ -331,7 +331,7 @@ export function createPoolFactory(connectTimeoutMs = CONNECT_TIMEOUT_MS): PoolFa
 
 export const defaultPoolFactory: PoolFactory = createPoolFactory();
 
-/** Per-call options of `SqlExecutor.executeResultSet` and `queryRows`. */
+/** Per-call options of the `SqlExecutor` execute methods and `queryRows`. */
 export interface QueryOptions {
   /**
    * A statement run on the same connection once the call's transaction has ended, if the call's query was sent, whether
@@ -674,8 +674,8 @@ export class SqlDriver {
   }
 
   /** Like executeResultSet without parameters, with rows as arrays so duplicate column names keep every value. */
-  async executeTable(query: string, forceReadonly = false): Promise<Table> {
-    const last = await this.#execute((client) => client.queryArrays(query), forceReadonly);
+  async executeTable(query: string, forceReadonly = false, options: QueryOptions = {}): Promise<Table> {
+    const last = await this.#execute((client) => client.queryArrays(query), forceReadonly, options);
     return {
       columns: last ? last.fields.map((field) => ({ name: field.name, typeOid: field.dataTypeID })) : [],
       rows: last ? last.rows : [],

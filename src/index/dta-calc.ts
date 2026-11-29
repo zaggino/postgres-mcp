@@ -1,11 +1,12 @@
 import { isJsonObject } from '../json.ts';
-import { ColumnCollector, TableAliasVisitor } from '../sql/bind-params.ts';
+import { stringList } from '../sql/bind-params.ts';
 import * as cell from '../sql/cells.ts';
 import { literal } from '../sql/literal.ts';
 import { AstNode, loadParser, parseSqlSync } from '../sql/pg-ast.ts';
 import type { SqlExecutor } from '../sql/safe-sql.ts';
 import { queryRows } from '../sql/safe-sql.ts';
 import type { Row } from '../sql/sql-driver.ts';
+import { ConditionColumnCollector } from './condition-column-collector.ts';
 import type { IndexConfiguration, QueryWeight } from './index-opt-base.ts';
 import { IndexRecommendation, IndexTuningBase } from './index-opt-base.ts';
 
@@ -118,14 +119,6 @@ function classifyLongText(row: LongTextRow, maxTextLength: number): 'problematic
 
 function pairKey(table: string, column: string): string {
   return JSON.stringify([table, column]);
-}
-
-/** The `sval`s of the String nodes of a list field. */
-function stringList(node: AstNode, field: string): string[] {
-  return node
-    .nodes(field)
-    .filter((item) => item.is('String'))
-    .map((item) => item.string('sval') ?? '');
 }
 
 export class DatabaseTuningAdvisor extends IndexTuningBase {
@@ -629,192 +622,5 @@ export class DatabaseTuningAdvisor extends IndexTuningBase {
 
     // If one is unique and the other is not, they're different
     return !(index1.unique && !index2.unique);
-  }
-}
-
-interface ColumnAliasInfo {
-  level: number;
-  node: AstNode | undefined;
-}
-
-interface ConditionScope {
-  aliases: ReadonlyMap<string, string>;
-  tables: ReadonlySet<string>;
-}
-
-/**
- * A specialized version of ColumnCollector that only collects columns used in
- * WHERE, JOIN, HAVING and ORDER BY conditions, and resolves column aliases.
- *
- * It keeps its own scope and alias state: the inherited visitors only act
- * while the base collector is inside a SELECT, which this class never enters,
- * and the breadth-first walk reaches every node they would visit anyway.
- */
-export class ConditionColumnCollector extends ColumnCollector {
-  /** Columns used in conditions, by table. */
-  readonly conditionColumns = new Map<string, Set<string>>();
-  inCondition: boolean;
-  private readonly conditionScopes: ConditionScope[] = [];
-  readonly conditionAliases = new Map<string, ColumnAliasInfo>();
-  private conditionQueryLevel = 0;
-
-  constructor() {
-    super();
-    this.inCondition = false;
-  }
-
-  /**
-   * Visit a SelectStmt node, focusing on condition-related clauses while still
-   * collecting column aliases.
-   */
-  override visitSelectStmt(_ancestors: readonly AstNode[], node: AstNode): void {
-    this.conditionQueryLevel += 1;
-    const queryLevel = this.conditionQueryLevel;
-
-    // Get table aliases first
-    const aliasVisitor = new TableAliasVisitor();
-    const fromClause = node.nodes('fromClause');
-    for (const fromItem of fromClause) {
-      aliasVisitor.visit(fromItem);
-    }
-    this.conditionScopes.push({
-      tables: aliasVisitor.tables,
-      aliases: aliasVisitor.aliases,
-    });
-
-    // First pass: collect column aliases from targetList
-    for (const targetEntry of node.nodes('targetList')) {
-      const colAlias = targetEntry.string('name');
-      if (colAlias) {
-        this.conditionAliases.set(colAlias, {
-          node: targetEntry.node('val'),
-          level: queryLevel,
-        });
-      }
-    }
-
-    // Process WHERE clause
-    const whereClause = node.node('whereClause');
-    if (whereClause) {
-      this.inConditionDo(() => {
-        this.visit(whereClause);
-      });
-    }
-
-    // Process JOIN conditions in fromClause
-    for (const item of fromClause) {
-      const quals = item.is('JoinExpr') ? item.node('quals') : undefined;
-      if (quals) {
-        this.inConditionDo(() => {
-          this.visit(quals);
-        });
-      }
-    }
-
-    // Process HAVING clause, which may reference aliases
-    const havingClause = node.node('havingClause');
-    if (havingClause) {
-      this.inConditionDo(() => {
-        this.processNodeWithAliases(havingClause);
-      });
-    }
-
-    // Process ORDER BY clause, also important for indexes
-    const sortClause = node.nodes('sortClause');
-    if (sortClause.length > 0) {
-      this.inConditionDo(() => {
-        for (const sortItem of sortClause) {
-          this.processNodeWithAliases(sortItem.node('node'));
-        }
-      });
-    }
-
-    // GROUP BY is deliberately not treated as a condition.
-
-    this.conditionScopes.pop();
-    this.conditionQueryLevel -= 1;
-  }
-
-  private inConditionDo(action: () => void): void {
-    const cached = this.inCondition;
-    this.inCondition = true;
-    action();
-    this.inCondition = cached;
-  }
-
-  /** Process a node, resolving any column aliases it contains. */
-  processNodeWithAliases(node: AstNode | undefined): void {
-    if (!node) {
-      return;
-    }
-
-    // If the node is a column reference, it might be an alias
-    if (node.is('ColumnRef')) {
-      const fields = stringList(node, 'fields');
-      const [colName] = fields;
-      if (fields.length === 1 && colName !== undefined) {
-        const aliasInfo = this.conditionAliases.get(colName);
-        // Process the original expression instead
-        if (aliasInfo && aliasInfo.level === this.conditionQueryLevel) {
-          this.visit(aliasInfo.node);
-          return;
-        }
-      }
-    }
-
-    this.visit(node);
-  }
-
-  /**
-   * Process column references, but only in a condition context. A reference to
-   * a column alias processes the aliased expression instead.
-   */
-  override visitColumnRef(_ancestors: readonly AstNode[], node: AstNode): void {
-    if (!this.inCondition) {
-      return;
-    }
-
-    const scope = this.conditionScopes.at(-1);
-    if (!scope) {
-      return;
-    }
-
-    const fields = stringList(node, 'fields');
-    const [first, second] = fields;
-
-    // Check if this is a reference to a column alias
-    if (fields.length === 1 && first !== undefined) {
-      const aliasInfo = this.conditionAliases.get(first);
-      if (aliasInfo) {
-        if (aliasInfo.level === this.conditionQueryLevel) {
-          this.inCondition = true;
-          this.visit(aliasInfo.node);
-        }
-        return;
-      }
-    }
-
-    if (fields.length === 2 && first !== undefined && second !== undefined) {
-      // Table.column format: resolve alias to the actual table
-      this.addConditionColumn(scope.aliases.get(first) ?? first, second);
-    } else if (fields.length === 1 && first !== undefined) {
-      // Unqualified column: it is attributed to every table in scope, as the
-      // column existence check is not backed by the catalog.
-      for (const scopeTable of scope.tables) {
-        // Skip schema qualification if present
-        const dot = scopeTable.indexOf('.');
-        const table = dot === -1 ? scopeTable : scopeTable.slice(dot + 1);
-        this.addConditionColumn(table, first);
-      }
-    }
-  }
-
-  private addConditionColumn(table: string, column: string): void {
-    let columns = this.conditionColumns.get(table);
-    if (!columns) {
-      columns = new Set();
-      this.conditionColumns.set(table, columns);
-    }
-    columns.add(column);
   }
 }

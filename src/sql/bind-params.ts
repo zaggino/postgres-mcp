@@ -34,12 +34,14 @@ export class TableAliasVisitor extends Visitor {
   }
 }
 
-interface Scope {
+/** The tables a query level reads, and its table aliases resolved to table names. */
+export interface Scope {
   aliases: ReadonlyMap<string, string>;
   tables: ReadonlySet<string>;
 }
 
-interface ColumnAlias {
+/** A target-list alias: the aliased expression and the query level that defines it. */
+export interface ColumnAlias {
   level: number;
   node: AstNode | undefined;
 }
@@ -48,6 +50,46 @@ function scopeOf(root: AstNode | AstNode[] | undefined): Scope {
   const aliasVisitor = new TableAliasVisitor();
   aliasVisitor.visit(root);
   return { tables: aliasVisitor.tables, aliases: aliasVisitor.aliases };
+}
+
+/**
+ * The scope of a SelectStmt: the tables and aliases of its FROM clause. Each item is walked on its own, so the tables
+ * keep FROM-item order (one walk over the list would reach a top-level table before a subquery's).
+ */
+export function selectScope(select: AstNode): Scope {
+  const aliasVisitor = new TableAliasVisitor();
+  for (const fromItem of select.nodes('fromClause')) {
+    aliasVisitor.visit(fromItem);
+  }
+  return { tables: aliasVisitor.tables, aliases: aliasVisitor.aliases };
+}
+
+/** Records the named target-list entries of a SelectStmt as column aliases at `level`. */
+export function collectColumnAliases(select: AstNode, level: number, into: Map<string, ColumnAlias>): void {
+  for (const targetEntry of select.nodes('targetList')) {
+    const colAlias = targetEntry.string('name');
+    if (colAlias) {
+      into.set(colAlias, { node: targetEntry.node('val'), level });
+    }
+  }
+}
+
+/** Adds `column` to the set of `table` in a by-table column map. */
+export function addColumn(columns: Map<string, Set<string>>, table: string, column: string): void {
+  let set = columns.get(table);
+  if (!set) {
+    set = new Set<string>();
+    columns.set(table, set);
+  }
+  set.add(column);
+}
+
+/** The `sval`s of the String nodes of a list field. */
+export function stringList(node: AstNode, field: string): string[] {
+  return node
+    .nodes(field)
+    .filter((item) => item.is('String'))
+    .map((item) => item.string('sval') ?? '');
 }
 
 /**
@@ -74,26 +116,10 @@ export class ColumnCollector extends Visitor {
     this.currentQueryLevel += 1;
     const queryLevel = this.currentQueryLevel;
 
-    // Collect tables and aliases
-    const aliasVisitor = new TableAliasVisitor();
-    for (const fromItem of node.nodes('fromClause')) {
-      aliasVisitor.visit(fromItem);
-    }
-    this.contextStack.push({
-      tables: aliasVisitor.tables,
-      aliases: aliasVisitor.aliases,
-    });
+    this.contextStack.push(selectScope(node));
 
     // First pass: collect column aliases from targetList
-    for (const targetEntry of node.nodes('targetList')) {
-      const colAlias = targetEntry.string('name');
-      if (colAlias) {
-        this.columnAliases.set(colAlias, {
-          node: targetEntry.node('val'),
-          level: queryLevel,
-        });
-      }
-    }
+    collectColumnAliases(node, queryLevel, this.columnAliases);
 
     // Second pass: process the rest of the query
     this.processQueryClauses(node);
@@ -125,10 +151,7 @@ export class ColumnCollector extends Visitor {
   private processSortItem(sortItem: AstNode): void {
     const sortNode = sortItem.node('node');
     if (sortNode?.is('ColumnRef')) {
-      const fields = sortNode
-        .nodes('fields')
-        .filter((field) => field.is('String'))
-        .map((field) => field.string('sval') ?? '');
+      const fields = stringList(sortNode, 'fields');
       const [colName] = fields;
       if (fields.length === 1 && colName !== undefined) {
         const aliasInfo = this.columnAliases.get(colName);
@@ -168,24 +191,15 @@ export class ColumnCollector extends Visitor {
 
     if (fields.length === 2 && first !== undefined && second !== undefined) {
       // Qualified column (e.g., u.name)
-      this.addColumn(scope.aliases.get(first) ?? first, second);
+      addColumn(this.columns, scope.aliases.get(first) ?? first, second);
     } else if (fields.length === 1 && first !== undefined) {
       // Unqualified column. Python's `_column_exists` placeholder always
       // answers yes, so with several tables the first one claims the column.
       const [table] = scope.tables;
       if (table !== undefined) {
-        this.addColumn(table, first);
+        addColumn(this.columns, table, first);
       }
     }
-  }
-
-  private addColumn(table: string, column: string): void {
-    let columns = this.columns.get(table);
-    if (!columns) {
-      columns = new Set<string>();
-      this.columns.set(table, columns);
-    }
-    columns.add(column);
   }
 
   /** Visit an A_Expr node (arithmetic or comparison expression). */

@@ -92,7 +92,7 @@ The fallback plan built in `src/explain/explain-plan.ts` has no `Node Type`, so 
 
 ## 2026-11-26 · Minor · Bug · Condition column collector ignores nested joins
 
-`ConditionColumnCollector` in `src/index/dta-calc.ts` processes the quals of top-level `JoinExpr` items only, so index candidates from nested joins are missed.
+`ConditionColumnCollector` in `src/index/condition-column-collector.ts` processes the quals of top-level `JoinExpr` items only, so index candidates from nested joins are missed.
 
 ## 2026-11-26 · Minor · Bug · Time limit is not hit immediately without `analyzeWorkload`
 
@@ -113,10 +113,6 @@ The `main` environment that `.github/workflows/release-please.yml` publishes fro
 ## 2026-11-26 · Minor · Tests · Index advisor integration tests can mask a regression
 
 `tests/integration/dta-calc.test.ts` skips when no recommendation is produced and retries twice, so a regression that stops recommendations can pass.
-
-## 2026-11-26 · Major · Refactor · `ConditionColumnCollector` inherits from a class it does not use
-
-`ConditionColumnCollector` in `src/index/dta-calc.ts` extends `ColumnCollector` (`src/sql/bind-params.ts`) but overrides or disables all of its behaviour and redeclares its state under new names. Make it extend `Visitor` directly, move it to its own file, and share the scope and alias helpers between the two collectors.
 
 ## 2026-11-26 · Major · Refactor · AST struct-shape table lives in the security allowlist file
 

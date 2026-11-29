@@ -13,7 +13,7 @@ import type { Identifier } from './literal.ts';
 import { paramSqlToQuery } from './literal.ts';
 import type { RawStmtJson } from './pg-ast.ts';
 import { asWrappedNode, parseSql, SqlParseError } from './pg-ast.ts';
-import type { DbConnPool, QueryOptions, ResultSet, Row, Table } from './sql-driver.ts';
+import type { DbConnPool, QueryOptions, ResultSet, Row, Table, TableOptions } from './sql-driver.ts';
 import { QueryTimeoutError } from './sql-driver.ts';
 
 const PG_CATALOG_PATTERN = /^pg_catalog\.(?<name>.+)$/u;
@@ -42,7 +42,7 @@ export interface SqlExecutor {
     options?: QueryOptions
   ) => Promise<ResultSet>;
   /** Like executeResultSet without parameters, with rows as arrays so duplicate column names keep every value. */
-  executeTable: (query: string, forceReadonly?: boolean, options?: QueryOptions) => Promise<Table>;
+  executeTable: (query: string, forceReadonly?: boolean, options?: TableOptions) => Promise<Table>;
 }
 
 /**
@@ -277,9 +277,20 @@ export class SafeSqlDriver implements SqlExecutor {
     );
   }
 
-  async executeTable(query: string, _forceReadonly = true, options: QueryOptions = {}): Promise<Table> {
+  // The transform's own queries run through a SafeSqlDriver too, so they are validated and prefixed.
+  async executeTable(
+    query: string,
+    _forceReadonly = true,
+    { transform, ...options }: TableOptions = {}
+  ): Promise<Table> {
     return await this.#restricted(query, options, (prefixed, checkedOptions) =>
-      this.sqlDriver.executeTable(prefixed, true, checkedOptions)
+      this.sqlDriver.executeTable(
+        prefixed,
+        true,
+        transform
+          ? { ...checkedOptions, transform: (table, executor) => transform(table, new SafeSqlDriver(executor)) }
+          : checkedOptions
+      )
     );
   }
 

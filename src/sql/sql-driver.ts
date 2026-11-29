@@ -6,6 +6,7 @@ import { errorMessage } from '../errors.ts';
 import { log, logLine } from '../log.ts';
 import type { QueuedPool } from './connection-queue.ts';
 import { PoolClosedError, queuedPool } from './connection-queue.ts';
+import type { SqlExecutor } from './safe-sql.ts';
 import { customTypes } from './type-parsers.ts';
 
 const URL_PREFIX = /^(?<scheme>[a-zA-Z][a-zA-Z0-9+.-]*):\/\/(?<netloc>[^/?#]*)/u;
@@ -343,6 +344,16 @@ export interface QueryOptions {
   cleanup?: string;
 }
 
+/** Options of `executeTable`. */
+export interface TableOptions extends QueryOptions {
+  /**
+   * Replaces the result. It runs on the call's connection inside its transaction, after the query and before the
+   * closing COMMIT or ROLLBACK; queries it sends through `executor` share that transaction, the statement timeout and
+   * cancellation. If it throws, the transaction is rolled back and the call fails with its error.
+   */
+  transform?: (table: Table, executor: SqlExecutor) => Promise<Table>;
+}
+
 interface ExecutionOptions extends QueryOptions {
   forceReadonly: boolean;
   statementTimeoutSeconds: number;
@@ -622,6 +633,41 @@ export interface SqlDriverOptions {
   statementTimeoutSeconds?: number;
 }
 
+/**
+ * An executor bound to one checked-out client, so its queries run inside the call's transaction. The transaction
+ * already decides read-only and the cleanup, so it ignores both arguments.
+ */
+class ClientExecutor implements SqlExecutor {
+  readonly pool: DbConnPool | undefined;
+  readonly #client: ClientLike;
+
+  constructor(client: ClientLike, pool: DbConnPool | undefined) {
+    this.#client = client;
+    this.pool = pool;
+  }
+
+  async executeResultSet(query: string, params?: readonly unknown[] | null): Promise<ResultSet> {
+    const last = (
+      await (params && params.length > 0 ? this.#client.query(query, params) : this.#client.query(query))
+    ).at(-1);
+    return {
+      columns: last ? last.fields.map((field) => field.name) : [],
+      rows: last ? last.rows : [],
+    };
+  }
+
+  async executeTable(query: string): Promise<Table> {
+    return toTable((await this.#client.queryArrays(query)).at(-1));
+  }
+}
+
+function toTable(last: ArrayResultLike | undefined): Table {
+  return {
+    columns: last ? last.fields.map((field) => ({ name: field.name, typeOid: field.dataTypeID })) : [],
+    rows: last ? last.rows : [],
+  };
+}
+
 /** Adapter that runs queries through a DbConnPool and returns row objects. */
 export class SqlDriver {
   conn?: DbConnPool;
@@ -674,12 +720,20 @@ export class SqlDriver {
   }
 
   /** Like executeResultSet without parameters, with rows as arrays so duplicate column names keep every value. */
-  async executeTable(query: string, forceReadonly = false, options: QueryOptions = {}): Promise<Table> {
-    const last = await this.#execute((client) => client.queryArrays(query), forceReadonly, options);
-    return {
-      columns: last ? last.fields.map((field) => ({ name: field.name, typeOid: field.dataTypeID })) : [],
-      rows: last ? last.rows : [],
-    };
+  async executeTable(
+    query: string,
+    forceReadonly = false,
+    { transform, ...options }: TableOptions = {}
+  ): Promise<Table> {
+    const table = await this.#execute(
+      async (client) => {
+        const result = toTable((await client.queryArrays(query)).at(-1));
+        return [transform ? await transform(result, new ClientExecutor(client, this.conn)) : result];
+      },
+      forceReadonly,
+      options
+    );
+    return table ?? toTable(undefined);
   }
 
   async #execute<R>(

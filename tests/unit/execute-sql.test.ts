@@ -46,14 +46,22 @@ test('execute_sql returns an array column pg cannot parse as a JSON array, and l
   expect(fakes.get('a')?.queries.filter((query) => isLookup(query.text))).toHaveLength(1);
 });
 
-test('execute_sql keeps the array text and still succeeds when the type lookup fails', async () => {
-  const { call } = await run(
+test('a failed array-type lookup rolls back the execute_sql statement', async () => {
+  const { call, fakes } = await run(
     handlerWith(() => {
-      throw new Error('permission denied for table pg_type');
+      throw new Error('connection lost');
     })
   );
 
-  expect(JSON.parse(await call())).toEqual([{ v: '{a,b}' }, { v: null }]);
+  await expect(call()).resolves.toContain('connection lost');
+
+  const sent = fakes.get('a')?.queries.map((query) => query.text) ?? [];
+  const statement = sent.findIndex((text) => text.includes('vt_enum'));
+  const lookup = sent.findIndex(isLookup);
+  expect(statement).toBeGreaterThan(sent.indexOf('BEGIN'));
+  expect(lookup).toBeGreaterThan(statement);
+  expect(sent.at(-1)).toBe('ROLLBACK');
+  expect(sent).not.toContain('COMMIT');
 });
 
 test('the array type lookup passes restricted mode', async () => {

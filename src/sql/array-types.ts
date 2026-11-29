@@ -1,12 +1,9 @@
 import pg from 'pg';
 
-import { errorMessage } from '../errors.ts';
-import { log } from '../log.ts';
 import * as cell from './cells.ts';
 import type { SqlExecutor } from './safe-sql.ts';
 import { SafeSqlDriver, poolCacheKey } from './safe-sql.ts';
 import type { DbConnPool, Table } from './sql-driver.ts';
-import { QueryCancelledError, QueryTimeoutError } from './sql-driver.ts';
 import { arrayLiteralParser } from './type-parsers.ts';
 
 interface ArrayType {
@@ -60,8 +57,8 @@ async function lookUp(executor: SqlExecutor, oids: readonly number[], cache: Map
 
 /**
  * Replaces the text cells of array columns that pg has no parser for (enum, composite, domain, box, lseg, ... arrays)
- * with the parsed array. Cells pg already parsed, and NULLs, stay as they are. A failed lookup leaves the text, except
- * a cancellation or timeout, which fails the call.
+ * with the parsed array. Cells pg already parsed, and NULLs, stay as they are. It runs as `executeTable`'s transform,
+ * inside the statement's transaction, so a failed lookup rolls the statement back and fails the call.
  */
 export async function decodeArrayColumns(executor: SqlExecutor, table: Table): Promise<Table> {
   const textOids = new Set<number>();
@@ -77,16 +74,7 @@ export async function decodeArrayColumns(executor: SqlExecutor, table: Table): P
   const cache = cacheFor(executor);
   const unknown = [...textOids].filter((oid) => !cache.has(oid));
   if (unknown.length > 0) {
-    try {
-      await lookUp(executor, unknown, cache);
-    } catch (error) {
-      if (error instanceof QueryCancelledError || error instanceof QueryTimeoutError) {
-        throw error;
-      }
-      // Deliberately not cached: a transient failure retries on the next call.
-      log('WARNING', `Could not look up array types for execute_sql: ${errorMessage(error)}`);
-      return table;
-    }
+    await lookUp(executor, unknown, cache);
   }
 
   const decoders = table.columns.map((column) => {

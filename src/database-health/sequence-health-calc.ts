@@ -10,7 +10,6 @@ interface SequenceMetrics {
   isHealthy: boolean;
   lastValue: bigint;
   maxValue: bigint;
-  readable: boolean;
   schema: string;
   sequence: string;
   table: string;
@@ -30,15 +29,6 @@ function toSequenceColumn(row: Row): SequenceColumn {
     columnType: cell.text(row, 'column_type'),
     defaultValue: cell.text(row, 'default_value'),
   };
-}
-
-interface SequenceAttributes {
-  lastValue: bigint;
-  readable: boolean;
-}
-
-function toSequenceAttributes(row: Row): SequenceAttributes {
-  return { readable: cell.boolean(row, 'readable'), lastValue: cell.bigint(row, 'last_value') };
 }
 
 const SMALLINT_MAX = 32_767n;
@@ -96,10 +86,17 @@ export class SequenceHealthCalc {
 
   /** Check if any sequences are approaching their maximum values. */
   async sequenceDangerCheck(): Promise<string> {
-    const metrics = await this.getSequenceMetrics();
+    const { metrics, skipped } = await this.getSequenceMetrics();
 
-    if (metrics.length === 0) {
+    if (metrics.length === 0 && skipped.length === 0) {
       return 'No sequences found in the database.';
+    }
+    const skippedLine =
+      skipped.length === 0
+        ? []
+        : [`Skipped ${skipped.length} sequence(s) the current role cannot read: ${skipped.join(', ')}`];
+    if (metrics.length === 0) {
+      return skippedLine.join('\n');
     }
 
     // Sort by remaining values ascending to show most critical first
@@ -114,7 +111,7 @@ export class SequenceHealthCalc {
 
     const unhealthy = sorted.filter((m) => !m.isHealthy);
     if (unhealthy.length === 0) {
-      return 'All sequences have healthy usage levels.';
+      return ['All sequences have healthy usage levels.', ...skippedLine].join('\n');
     }
 
     const result = ['Sequences approaching maximum value:'];
@@ -126,10 +123,10 @@ export class SequenceHealthCalc {
           `(${metric.lastValue.toLocaleString('en-US')} of ${metric.maxValue.toLocaleString('en-US')}, ${remaining.toLocaleString('en-US')} remaining)`
       );
     }
-    return result.join('\n');
+    return [...result, ...skippedLine].join('\n');
   }
 
-  private async getSequenceMetrics(): Promise<SequenceMetrics[]> {
+  private async getSequenceMetrics(): Promise<{ metrics: SequenceMetrics[]; skipped: string[] }> {
     // First get all sequences used as default values
     const sequenceRows = await queryRows(
       this.sqlDriver,
@@ -156,6 +153,7 @@ export class SequenceHealthCalc {
     );
 
     const sequenceMetrics: SequenceMetrics[] = [];
+    const skipped: string[] = [];
     for (const seq of sequenceRows.map(toSequenceColumn)) {
       // Parse the sequence name from default value
       const [schema, sequence] = SequenceHealthCalc.parseSequenceName(seq.defaultValue);
@@ -166,19 +164,21 @@ export class SequenceHealthCalc {
       // Determine max value based on column type
       const maxValue = maxValueFor(seq.columnType);
 
-      // Get sequence attributes
-      const attrs = await SafeSqlDriver.executeParamQuery(
+      // Reading last_value of a sequence without SELECT privilege fails the statement, so check first
+      const privilege = await SafeSqlDriver.executeParamQuery(
         this.sqlDriver,
-        `
-                SELECT
-                    has_sequence_privilege('{}', 'SELECT') AS readable,
-                    last_value
-                FROM {}
-                `,
-        [identifier(schema, sequence), identifier(schema, sequence)]
+        "SELECT has_sequence_privilege({}, 'SELECT') AS readable",
+        [identifier(schema, sequence).toSql()]
       );
+      if (!cell.boolean(cell.single(privilege), 'readable')) {
+        skipped.push(`${schema}.${sequence}`);
+        continue;
+      }
 
-      const { lastValue, readable } = toSequenceAttributes(cell.single(attrs));
+      const attrs = await SafeSqlDriver.executeParamQuery(this.sqlDriver, 'SELECT last_value FROM {}', [
+        identifier(schema, sequence),
+      ]);
+      const lastValue = cell.bigint(cell.single(attrs), 'last_value');
       sequenceMetrics.push({
         schema,
         table: seq.table,
@@ -187,11 +187,10 @@ export class SequenceHealthCalc {
         columnType: seq.columnType,
         lastValue,
         maxValue,
-        readable,
         isHealthy: Number(lastValue) / Number(maxValue) <= this.threshold,
       });
     }
 
-    return sequenceMetrics;
+    return { metrics: sequenceMetrics, skipped };
   }
 }

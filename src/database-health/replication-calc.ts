@@ -1,6 +1,6 @@
 import * as cell from '../sql/cells.ts';
 import type { SqlExecutor } from '../sql/safe-sql.ts';
-import { QueryValidationError, queryRows } from '../sql/safe-sql.ts';
+import { queryRows } from '../sql/safe-sql.ts';
 import type { Row } from '../sql/sql-driver.ts';
 import { isStatementError } from '../sql/sql-driver.ts';
 
@@ -138,16 +138,15 @@ export class ReplicationCalc {
   }
 
   /**
-   * Run an optional probe. Returns null when the server rejects the query (a missing view or privilege) or restricted
-   * mode refuses it, so the feature counts as unsupported; any other failure, such as a timeout or a cancellation,
-   * propagates. Restricted mode refuses the WAL functions of the lag query, so lag is
-   * never reported there (see "Replication health check returns nothing in restricted mode" in docs/TODO.md).
+   * Run an optional probe. Returns null when the server rejects the query (a missing view or privilege), so the
+   * feature counts as unsupported; any other failure, such as a timeout, a cancellation or a restricted-mode
+   * refusal, propagates.
    */
   async #tryQuery(sql: string): Promise<Row[] | null> {
     try {
       return await queryRows(this.sqlDriver, sql);
     } catch (error) {
-      if (isStatementError(error) || error instanceof QueryValidationError) {
+      if (isStatementError(error)) {
         return null;
       }
       throw error;

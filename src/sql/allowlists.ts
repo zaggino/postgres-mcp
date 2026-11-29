@@ -434,6 +434,9 @@ export const ALLOWED_FUNCTIONS: ReadonlySet<string> = new Set([
   'pg_postmaster_start_time', // Shows server start time
   // Recovery Information Functions (safe ones)
   'pg_is_in_recovery',
+  'pg_last_wal_receive_lsn', // Read-only recovery status: an LSN, no side effects
+  'pg_last_wal_replay_lsn', // Read-only recovery status: an LSN, no side effects
+  'pg_last_xact_replay_timestamp', // Read-only recovery status: a timestamp, no side effects
   // Hypopg functions
   'hypopg_create_index',
   'hypopg_reset',

@@ -150,8 +150,8 @@ test('an invalid analyze_db_health type is reported with isError and not logged 
 /** A database with only the named extensions installed (none available to install) and every table analyzed. */
 function withExtensions(...installed: string[]): QueryHandler {
   return ({ text }) => {
-    if (text.includes('server_version')) {
-      return [rowsResult([{ server_version: '16.2' }])];
+    if (text === 'SHOW server_version_num') {
+      return [rowsResult([{ server_version_num: '160002' }])];
     }
     if (text.includes('FROM pg_extension')) {
       return [rowsResult(installed.filter((name) => text.includes(`'${name}'`)).map(() => ({ extversion: '1.0' })))];

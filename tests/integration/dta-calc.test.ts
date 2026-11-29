@@ -7,7 +7,8 @@ import { afterEach, beforeEach, expect, test } from 'vitest';
 import { DatabaseTuningAdvisor } from '../../src/index/dta-calc.ts';
 import type { WorkloadQuery as AdvisorWorkloadQuery } from '../../src/index/index-opt-base.ts';
 import { IndexTuningResult } from '../../src/index/index-opt-base.ts';
-import { queryRows } from '../../src/sql/safe-sql.ts';
+import * as cell from '../../src/sql/cells.ts';
+import { SafeSqlDriver, queryRows } from '../../src/sql/safe-sql.ts';
 import { SqlDriver } from '../../src/sql/sql-driver.ts';
 import { describeWithPostgres } from '../support/postgres.ts';
 
@@ -1328,5 +1329,30 @@ describeWithPostgres('database tuning advisor', (postgres) => {
 
     // Clean up
     await queryRows(sqlDriver, 'DROP TABLE IF EXISTS pareto_test');
+  });
+
+  test('reads the real table size, unrestricted and restricted', async () => {
+    await queryRows(
+      sqlDriver,
+      `DROP TABLE IF EXISTS "Size Test";
+       CREATE TABLE "Size Test" (id integer, payload text);
+       INSERT INTO "Size Test" SELECT i, repeat('x', 100) FROM generate_series(1, 5000) AS i`
+    );
+    try {
+      const expected = cell.integer(
+        cell.single(await queryRows(sqlDriver, `SELECT pg_total_relation_size('"Size Test"'::regclass) AS size`)),
+        'size'
+      );
+
+      const unrestricted = await new DatabaseTuningAdvisor(sqlDriver).getTableSize('Size Test');
+      const restricted = await new DatabaseTuningAdvisor(new SafeSqlDriver(sqlDriver)).getTableSize('Size Test');
+
+      expect(expected).toBeGreaterThan(0);
+      expect(unrestricted).toBe(expected);
+      expect(restricted).toBe(expected);
+      expect(unrestricted).not.toBe(10 * 1024 * 1024);
+    } finally {
+      await queryRows(sqlDriver, 'DROP TABLE IF EXISTS "Size Test"');
+    }
   });
 });

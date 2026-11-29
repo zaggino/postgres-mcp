@@ -10,10 +10,6 @@ Follow-ups for this repository. Each entry is a heading of the form `## YYYY-MM-
 
 Its agent instructions require the file itself to be updated in the same change that makes a statement in it wrong, and a lesson to be recorded for any non-obvious pitfall, not only after a correction from the user. Its tests follow "one test file per behaviour". Decide which of these to adopt in `AGENTS.md`.
 
-## 2026-11-26 · Minor · Bug · Bind-parameter collector has a dead `AEXPR_OP` branch and may miss `IN (SELECT ...)`
-
-The `A_Expr` visitor of `ColumnCollector` in `src/sql/column-collector.ts` ends with a branch for `kind === "AEXPR_OP"` with a `SelectStmt` right-hand side, ported from upstream's `kind == 0` whose comment meant `IN`. The block just above already visits any `SelectStmt` right-hand side in its own scope, so the branch only repeats that visit. `libpg-query` parses `x IN (SELECT ...)` as a `SubLink` (`ANY_SUBLINK`), not an `A_Expr`, and `x IN (1, 2)` as `AEXPR_IN` with a `List`, so neither form reaches the branch. Delete it, and check whether the columns of an `IN (SELECT ...)` subquery are collected in the subquery's scope.
-
 ## 2026-11-26 · Minor · Bug · A zero-column SELECT is reported as "no result set"
 
 `executeResultSet` and `executeTable` in `src/sql/sql-driver.ts` both report a result with no columns and a statement without a result set as `columns: []`, so `execute_sql` answers "No results" for `SELECT FROM t`. Telling them apart needs the statement's command tag, which `QueryResultLike` does not carry yet.
@@ -30,18 +26,6 @@ The node allowlist in `src/sql/allowlists.ts` includes types that appear only in
 
 `executeWithClient` in `src/sql/sql-driver.ts` wraps every query in `BEGIN`/`COMMIT`, so `CREATE INDEX CONCURRENTLY`, `VACUUM` and similar fail.
 
-## 2026-11-26 · Minor · Bug · Column collection stops after a nested SELECT
-
-`ColumnCollector` in `src/sql/column-collector.ts` resets its `inside_select` state when it leaves a nested SELECT, so columns after a subquery in the same scope are not collected.
-
-## 2026-11-26 · Minor · Bug · Derived-table aliases are treated as table names
-
-`TableAliasVisitor` in `src/sql/column-collector.ts` records a subquery alias as a table. The statistics lookup then queries `pg_stats` for a table that does not exist, and the fallback key `most_common_vals` is never selected by the stats query.
-
-## 2026-11-26 · Minor · Bug · Unqualified columns are assigned to the first table in scope
-
-`ColumnCollector` in `src/sql/column-collector.ts` attributes every unqualified column to the first table in the query. In joins this looks up statistics for the wrong table.
-
 ## 2026-11-26 · Minor · Bug · Infinite-cost fallback plan cannot become an artifact
 
 The fallback plan built in `src/explain/explain-plan.ts` has no `Node Type`, so `ExplainPlanArtifact` in `src/artifacts.ts` cannot be created from it.
@@ -50,18 +34,6 @@ The fallback plan built in `src/explain/explain-plan.ts` has no `Node Type`, so 
 
 `src/database-health/index-health-calc.ts` splits column lists on `", "`, so an expression index containing a comma is split into bogus columns.
 
-## 2026-11-26 · Minor · Refactor · Seed-column handling in the advisor is partly dead
-
-`seedColumnsCount` and `minColumnUsage` in `src/index/dta-calc.ts` are only partly used: `generateRecommendations` starts the greedy search from the empty seed alone, so no seed pass uses them. Either implement the seed pass or remove the options.
-
-## 2026-11-26 · Minor · Bug · Condition column collector ignores nested joins
-
-`ConditionColumnCollector` in `src/index/condition-column-collector.ts` processes the quals of top-level `JoinExpr` items only, so index candidates from nested joins are missed.
-
-## 2026-11-26 · Minor · Bug · Time limit is not hit immediately without `analyzeWorkload`
-
-`analysisStartTime` in `src/index/dta-calc.ts` defaults to 0 and is compared with `performance.now()`. Calling `enumerateGreedy` without `analyzeWorkload` therefore does not stop at the time limit at once, as it should.
-
 ## 2026-11-26 · Minor · Security · Publishing has no approval gate
 
 The `main` environment that `.github/workflows/release-please.yml` publishes from only restricts deployments to the `main` branch, so merging a release PR (or dispatching the workflow with `publish`) publishes to npm without a second person's approval. Required reviewers cannot simply be added to `main`: the `release-please` job uses it too and would then wait for approval on every push. Move the `publish` job to its own environment (and the npm trusted publisher with it) with required reviewers, "Prevent self-review" on and admin bypass off, or the person who triggers a run can approve it alone. (Creating `v*` tags, which the publish guard trusts, is already limited to admins by the "release tags: creation" ruleset.)
@@ -69,10 +41,6 @@ The `main` environment that `.github/workflows/release-please.yml` publishes fro
 ## 2026-11-26 · Minor · Refactor · `ALLOWED_EXTENSIONS` is unreachable in restricted mode
 
 `CREATE EXTENSION` cannot run in a read-only transaction, so the allowlist in `src/sql/allowlists.ts` never takes effect. Trim it or document why it stays.
-
-## 2026-11-26 · Minor · Tests · Index advisor integration tests can mask a regression
-
-`tests/integration/dta-calc.test.ts` skips when no recommendation is produced and retries twice, so a regression that stops recommendations can pass. The join-order-benchmark test now gets no recommendations and skips: it only produced them while the advisor lowercased workload SQL, which turned its literals into values matching no rows; its predicates need to be selective.
 
 ## 2026-11-26 · Minor · Tooling · `promise-function-async` and `strict-boolean-expressions` are switched off
 
@@ -184,10 +152,6 @@ Shapes carried over from Python that TypeScript would write as named objects and
 - `IndexRecommendation` is five getters forwarding to its `IndexDefinition` plus two mutable fields. `IndexRecommendationAnalysis` copies an `Init` interface field by field into a class and adds forwarding getters and `toIndex()`.
 
 Replace the tuples with `{ query, stmt, weight }`, `{ indexes, cost }` and `{ query, useGenericPlan }`, and return a boolean for the version requirement. Turn the two recommendation classes into readonly interfaces. No output changes.
-
-## 2026-11-28 · Minor · Bug · Advisor sets compare `IndexRecommendation` objects by identity
-
-`generateRecommendations` in `src/index/dta-calc.ts` keeps candidates and chosen indexes in `Set<IndexRecommendation>`. A JavaScript `Set` compares objects by identity, where the Python original compared them by table, columns and method. `candidateIndexes.delete(idx)` therefore never removes a seed index, because the candidates are new objects, and two candidates for the same index would both stay in the set. Neither is reachable today: the only seed is the empty one (see "Seed-column handling in the advisor is partly dead"), and no path is known to produce two equal candidates. Key the sets by `IndexDefinition.key`, as `configurationKey` (`src/index/index-opt-base.ts`) does.
 
 ## 2026-11-28 · Minor · Refactor · `SqlExecutor` carries parameters only `SafeSqlDriver` uses
 

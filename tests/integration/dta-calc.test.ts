@@ -7,6 +7,7 @@ import { afterEach, beforeEach, expect, test } from 'vitest';
 import { DatabaseTuningAdvisor } from '../../src/index/dta-calc.ts';
 import type { WorkloadQuery as AdvisorWorkloadQuery } from '../../src/index/index-opt-base.ts';
 import { IndexTuningResult } from '../../src/index/index-opt-base.ts';
+import { SqlBindParams } from '../../src/sql/bind-params.ts';
 import * as cell from '../../src/sql/cells.ts';
 import { SafeSqlDriver, queryRows } from '../../src/sql/safe-sql.ts';
 import { SqlDriver } from '../../src/sql/sql-driver.ts';
@@ -130,20 +131,15 @@ describeWithPostgres('database tuning advisor', (postgres) => {
     });
   }
 
-  test(
-    'recommends useful indexes for a join order benchmark style workload',
-    {
-      retry: 2,
-    },
-    async ({ skip }) => {
-      await setupTestTables(sqlDriver);
-      const dta = await createDta();
+  test('recommends useful indexes for a join order benchmark style workload', async () => {
+    await setupTestTables(sqlDriver);
+    const dta = await createDta();
 
-      try {
-        // Set up JOB-like schema (simplified movie database)
-        await queryRows(
-          sqlDriver,
-          `
+    try {
+      // Set up JOB-like schema (simplified movie database)
+      await queryRows(
+        sqlDriver,
+        `
         DROP TABLE IF EXISTS movie_cast;
         DROP TABLE IF EXISTS movie_companies;
         DROP TABLE IF EXISTS movie_genres;
@@ -198,12 +194,12 @@ describeWithPostgres('database tuning advisor', (postgres) => {
             PRIMARY KEY (movie_id, genre_id)
         );
         `
-        );
+      );
 
-        // Insert sample data with DETERMINISTIC values instead of random
-        await queryRows(
-          sqlDriver,
-          `
+      // Insert sample data with DETERMINISTIC values instead of random
+      await queryRows(
+        sqlDriver,
+        `
         -- Insert genres
         INSERT INTO genres (id, name) VALUES
             (1, 'Action'), (2, 'Comedy'), (3, 'Drama'), (4, 'Sci-Fi'), (5, 'Thriller');
@@ -293,208 +289,165 @@ describeWithPostgres('database tuning advisor', (postgres) => {
             WHERE m.id % 3 = 0
         ) as movie_genre_assignment;
         `
-        );
+      );
 
-        // Force a thorough ANALYZE to ensure consistent statistics
-        await queryRows(
-          sqlDriver,
-          'ANALYZE VERBOSE movies, actors, movie_cast, companies, movie_companies, genres, movie_genres'
-        );
+      // Force a thorough ANALYZE to ensure consistent statistics
+      await queryRows(
+        sqlDriver,
+        'ANALYZE VERBOSE movies, actors, movie_cast, companies, movie_companies, genres, movie_genres'
+      );
 
-        // Define JOB-style queries
-        const jobQueries: WorkloadQuery[] = [
-          {
-            query: `
-                SELECT m.title, a.name
+      // Define JOB-style queries. Each filters on a value that matches a handful of rows
+      // (one actor, one title), so the join columns are worth indexing; the aggregate
+      // queries over whole tables are left out because their cost would dwarf every index gain.
+      const jobQueries: WorkloadQuery[] = [
+        {
+          query: `
+                SELECT m.title
                 FROM movies m
                 JOIN movie_cast mc ON m.id = mc.movie_id
-                JOIN actors a ON mc.actor_id = a.id
-                WHERE m.year > 2010 AND a.gender = 'F'
+                WHERE mc.actor_id = 150 AND m.year > 2010
                 `,
-            calls: 30,
-          },
-          {
-            query: `
-                SELECT m.title, g.name, COUNT(a.id) as actor_count
+          calls: 30,
+        },
+        {
+          query: `
+                SELECT m.title, g.name
                 FROM movies m
                 JOIN movie_genres mg ON m.id = mg.movie_id
                 JOIN genres g ON mg.genre_id = g.id
-                JOIN movie_cast mc ON m.id = mc.movie_id
-                JOIN actors a ON mc.actor_id = a.id
-                WHERE g.name = 'Action' AND m.rating > 7.5
-                GROUP BY m.title, g.name
-                ORDER BY actor_count DESC
-                LIMIT 20
+                WHERE m.title = 'Movie Title 4242' AND g.name = 'Action'
                 `,
-            calls: 25,
-          },
-          {
-            query: `
-                SELECT c.name, COUNT(m.id) as movie_count, AVG(m.rating) as avg_rating
-                FROM companies c
-                JOIN movie_companies mc ON c.id = mc.company_id
-                JOIN movies m ON mc.movie_id = m.id
-                WHERE mc.production_role = 'Production' AND m.year BETWEEN 2005 AND 2015
-                GROUP BY c.name
-                HAVING COUNT(m.id) > 5
-                ORDER BY avg_rating DESC
-                `,
-            calls: 20,
-          },
-          {
-            query: `
-                SELECT a.name, COUNT(DISTINCT g.name) as genre_diversity
+          calls: 25,
+        },
+        {
+          query: `
+                SELECT a.name, mc.movie_id
                 FROM actors a
                 JOIN movie_cast mc ON a.id = mc.actor_id
-                JOIN movies m ON mc.movie_id = m.id
-                JOIN movie_genres mg ON m.id = mg.movie_id
-                JOIN genres g ON mg.genre_id = g.id
-                WHERE a.gender = 'M' AND m.votes > 10000
-                GROUP BY a.name
-                ORDER BY genre_diversity DESC, a.name
-                LIMIT 10
+                WHERE a.name = 'Actor 150'
                 `,
-            calls: 15,
-          },
-          {
-            query: `
-                SELECT m.year, g.name, COUNT(*) as movie_count
-                FROM movies m
-                JOIN movie_genres mg ON m.id = mg.movie_id
-                JOIN genres g ON mg.genre_id = g.id
-                WHERE m.rating > 6.0
-                GROUP BY m.year, g.name
-                ORDER BY m.year DESC, movie_count DESC
-                `,
-            calls: 10,
-          },
+          calls: 20,
+        },
+      ];
+
+      // Clear pg_stat_statements
+      await queryRows(sqlDriver, 'SELECT pg_stat_statements_reset()');
+
+      // Execute JOB workload multiple times to ensure stable stats
+      for (let i = 0; i < 2; i += 1) {
+        // Run twice to ensure stable statistics
+        for (const q of jobQueries) {
+          await runRepeatedly(sqlDriver, q.query, q.calls);
+        }
+      }
+
+      // Write workload to temp file with a unique name to avoid collisions
+      const workDir = mkdtempSync(join(tmpdir(), 'job-workload-'));
+      const sqlFilePath = join(workDir, `job_workload_queries_${process.pid}.sql`);
+      writeFileSync(sqlFilePath, `${jobQueries.map((q) => q.query).join(';\n\n')};`);
+
+      try {
+        // Analyze the workload with relaxed thresholds
+        const session = await dta.analyzeWorkload({
+          sqlFile: sqlFilePath,
+          minCalls: 1, // Lower threshold to ensure queries are considered
+          minAvgTimeMs: 0.1, // Lower threshold to ensure queries are considered
+        });
+
+        // Check that we got recommendations
+        expect(session).toBeInstanceOf(IndexTuningResult);
+
+        expect(session.recommendations.length, 'No recommendations generated for the JOB workload').toBeGreaterThan(0);
+
+        // Expected index patterns based on our JOB-style queries
+        const expectedPatterns: [string, string][] = [
+          ['movie_cast', 'actor_id'],
+          ['movies', 'title'],
+          ['actors', 'name'],
         ];
 
-        // Clear pg_stat_statements
-        await queryRows(sqlDriver, 'SELECT pg_stat_statements_reset()');
-
-        // Execute JOB workload multiple times to ensure stable stats
-        for (let i = 0; i < 2; i += 1) {
-          // Run twice to ensure stable statistics
-          for (const q of jobQueries) {
-            await runRepeatedly(sqlDriver, q.query, q.calls);
+        // Check that our recommendations cover at least one expected pattern
+        let foundPatterns = 0;
+        for (const [table, column] of expectedPatterns) {
+          if (session.recommendations.some((rec) => rec.table === table && rec.columns.includes(column))) {
+            foundPatterns += 1;
           }
         }
 
-        // Write workload to temp file with a unique name to avoid collisions
-        const workDir = mkdtempSync(join(tmpdir(), 'job-workload-'));
-        const sqlFilePath = join(workDir, `job_workload_queries_${process.pid}.sql`);
-        writeFileSync(sqlFilePath, `${jobQueries.map((q) => q.query).join(';\n\n')};`);
+        // We should find at least 1 of the expected patterns
+        // Relaxed assertion - just need one useful recommendation
+        expect(
+          foundPatterns,
+          `Found only ${foundPatterns} out of ${expectedPatterns.length} expected index patterns`
+        ).toBeGreaterThanOrEqual(1);
 
-        try {
-          // Analyze the workload with relaxed thresholds
-          const session = await dta.analyzeWorkload({
-            sqlFile: sqlFilePath,
-            minCalls: 1, // Lower threshold to ensure queries are considered
-            minAvgTimeMs: 0.1, // Lower threshold to ensure queries are considered
-          });
+        // Test performance improvement with recommended indexes
+        const topRecs = session.recommendations.slice(0, 1); // Test top 1 recommendation
 
-          // Check that we got recommendations
-          expect(session).toBeInstanceOf(IndexTuningResult);
+        // Measure baseline performance
+        const baselineTimes = new Map<string, number>();
+        for (const q of jobQueries) {
+          const start = performance.now();
+          await queryRows(sqlDriver, `EXPLAIN ANALYZE ${q.query}`);
+          baselineTimes.set(q.query, (performance.now() - start) / 1000);
+        }
 
-          // Allow test to continue with zero recommendations
-          if (session.recommendations.length === 0) {
-            skip('No recommendations generated - skipping performance tests');
-          }
+        // Create the recommended indexes
+        for (const rec of topRecs) {
+          const indexDef = rec.definition.replace('hypopg_', '');
+          await queryRows(sqlDriver, indexDef);
+        }
 
-          // Expected index patterns based on our JOB-style queries
-          const expectedPatterns: [string, string][] = [
-            ['movie_cast', 'actor_id'],
-            ['movie_genres', 'movie_id'],
-            ['actors', 'gender'],
-          ];
+        // Force stats update after index creation
+        await queryRows(sqlDriver, 'ANALYZE VERBOSE');
 
-          // Check that our recommendations cover at least one expected pattern
-          let foundPatterns = 0;
-          for (const [table, column] of expectedPatterns) {
-            if (session.recommendations.some((rec) => rec.table === table && rec.columns.includes(column))) {
-              foundPatterns += 1;
-            }
-          }
-
-          // We should find at least 1 of the expected patterns
-          // Relaxed assertion - just need one useful recommendation
-          expect(
-            foundPatterns,
-            `Found only ${foundPatterns} out of ${expectedPatterns.length} expected index patterns`
-          ).toBeGreaterThanOrEqual(1);
-
-          // Test performance improvement with recommended indexes
-          const topRecs = session.recommendations.slice(0, 1); // Test top 1 recommendation
-
-          // Measure baseline performance
-          const baselineTimes = new Map<string, number>();
-          for (const q of jobQueries) {
+        // Measure performance with indexes - use multiple runs to reduce variance
+        const indexedTimes = new Map<string, number>();
+        for (const q of jobQueries) {
+          // Run 3 times and take the average to reduce variance
+          const times: number[] = [];
+          for (let i = 0; i < 3; i += 1) {
             const start = performance.now();
             await queryRows(sqlDriver, `EXPLAIN ANALYZE ${q.query}`);
-            baselineTimes.set(q.query, (performance.now() - start) / 1000);
+            times.push((performance.now() - start) / 1000);
           }
-
-          // Create the recommended indexes
-          for (const rec of topRecs) {
-            const indexDef = rec.definition.replace('hypopg_', '');
-            await queryRows(sqlDriver, indexDef);
-          }
-
-          // Force stats update after index creation
-          await queryRows(sqlDriver, 'ANALYZE VERBOSE');
-
-          // Measure performance with indexes - use multiple runs to reduce variance
-          const indexedTimes = new Map<string, number>();
-          for (const q of jobQueries) {
-            // Run 3 times and take the average to reduce variance
-            const times: number[] = [];
-            for (let i = 0; i < 3; i += 1) {
-              const start = performance.now();
-              await queryRows(sqlDriver, `EXPLAIN ANALYZE ${q.query}`);
-              times.push((performance.now() - start) / 1000);
-            }
-            indexedTimes.set(q.query, times.reduce((a, b) => a + b, 0) / times.length);
-          }
-
-          // Clean up created indexes
-          await queryRows(
-            sqlDriver,
-            `DROP INDEX IF EXISTS ${topRecs.map((r) => r.definition.split(' ')[2]).join(', ')}`
-          );
-
-          // Calculate improvement - allow small degradations
-          const improvements: number[] = [];
-          for (const [query, baseline] of baselineTimes) {
-            const indexed = indexedTimes.get(query);
-            if (indexed !== undefined && baseline > 0) {
-              improvements.push(((baseline - indexed) / baseline) * 100);
-            }
-          }
-
-          // Check that we have some improvement
-          if (improvements.length === 0) {
-            skip('Could not measure performance improvements for JOB workload');
-          }
-
-          // Find the best improvement - only need one query to show meaningful improvement
-          const bestImprovement = Math.max(...improvements);
-
-          // Relaxed assertion - at least one query should show some improvement
-          // Allow for small negative values due to measurement noise
-          expect(
-            bestImprovement,
-            `No performance improvement detected, best was ${bestImprovement.toFixed(2)}%`
-          ).toBeGreaterThan(-10);
-        } finally {
-          rmSync(workDir, { recursive: true, force: true });
+          indexedTimes.set(q.query, times.reduce((a, b) => a + b, 0) / times.length);
         }
+
+        // Clean up created indexes
+        await queryRows(sqlDriver, `DROP INDEX IF EXISTS ${topRecs.map((r) => r.definition.split(' ')[2]).join(', ')}`);
+
+        // Calculate improvement - allow small degradations
+        const improvements: number[] = [];
+        for (const [query, baseline] of baselineTimes) {
+          const indexed = indexedTimes.get(query);
+          if (indexed !== undefined && baseline > 0) {
+            improvements.push(((baseline - indexed) / baseline) * 100);
+          }
+        }
+
+        // Check that we have some improvement
+        expect(improvements.length, 'Could not measure performance improvements for JOB workload').toBeGreaterThan(0);
+
+        // Find the best improvement - only need one query to show meaningful improvement
+        const bestImprovement = Math.max(...improvements);
+
+        // Relaxed assertion - at least one query should show some improvement
+        // Allow for small negative values due to measurement noise
+        expect(
+          bestImprovement,
+          `No performance improvement detected, best was ${bestImprovement.toFixed(2)}%`
+        ).toBeGreaterThan(-10);
       } finally {
-        // Clean up tables in finally block to ensure cleanup even if test fails
-        try {
-          await queryRows(
-            sqlDriver,
-            `
+        rmSync(workDir, { recursive: true, force: true });
+      }
+    } finally {
+      // Clean up tables in finally block to ensure cleanup even if test fails
+      try {
+        await queryRows(
+          sqlDriver,
+          `
         DROP TABLE IF EXISTS movie_genres;
         DROP TABLE IF EXISTS genres;
         DROP TABLE IF EXISTS movie_companies;
@@ -503,13 +456,12 @@ describeWithPostgres('database tuning advisor', (postgres) => {
         DROP TABLE IF EXISTS actors;
         DROP TABLE IF EXISTS movies;
         `
-          );
-        } finally {
-          await cleanupTestTables(sqlDriver);
-        }
+        );
+      } finally {
+        await cleanupTestTables(sqlDriver);
       }
     }
-  );
+  });
 
   // oxlint-disable-next-line vitest/no-disabled-tests -- skipped upstream, kept one to one with the reason in the title
   test.skip('recommends multi-column indexes when appropriate (Skipping multi-column indexes test for now)', async () => {
@@ -777,22 +729,17 @@ describeWithPostgres('database tuning advisor', (postgres) => {
     );
   });
 
-  test(
-    'applies the diminishing returns threshold to recommendations',
-    {
-      retry: 2,
-    },
-    async ({ skip }) => {
-      const dta = await createDta();
+  test('applies the diminishing returns threshold to recommendations', async () => {
+    const dta = await createDta();
 
-      try {
-        // Clear pg_stat_statements
-        await queryRows(sqlDriver, 'SELECT pg_stat_statements_reset()');
+    try {
+      // Clear pg_stat_statements
+      await queryRows(sqlDriver, 'SELECT pg_stat_statements_reset()');
 
-        // Set up schema with tables designed to show diminishing returns
-        await queryRows(
-          sqlDriver,
-          `
+      // Set up schema with tables designed to show diminishing returns
+      await queryRows(
+        sqlDriver,
+        `
         DROP TABLE IF EXISTS large_table CASCADE;
 
         CREATE TABLE large_table (
@@ -806,12 +753,12 @@ describeWithPostgres('database tuning advisor', (postgres) => {
             low_cardinality_col2 VARCHAR(10)
         );
         `
-        );
+      );
 
-        // Create data with specific cardinality patterns - fully deterministic
-        await queryRows(
-          sqlDriver,
-          `
+      // Create data with specific cardinality patterns - fully deterministic
+      await queryRows(
+        sqlDriver,
+        `
         -- Insert data with specific cardinality patterns
         INSERT INTO large_table (
             high_cardinality_col1, high_cardinality_col2, high_cardinality_col3,
@@ -833,155 +780,146 @@ describeWithPostgres('database tuning advisor', (postgres) => {
             (ARRAY['A', 'B', 'C'])[1 + (i % 3)]     -- 3 distinct values
         FROM generate_series(1, 50000) i;
         `
-        );
+      );
 
-        // Force a thorough ANALYZE to ensure consistent statistics
-        await queryRows(sqlDriver, 'ANALYZE VERBOSE large_table');
+      // Force a thorough ANALYZE to ensure consistent statistics
+      await queryRows(sqlDriver, 'ANALYZE VERBOSE large_table');
 
-        // Create queries with different index benefits
-        // Order them to show diminishing returns pattern
-        const queries: (WorkloadQuery & { expectedImprovement: number })[] = [
-          {
-            query: `
+      // Create queries with different index benefits
+      // Order them to show diminishing returns pattern
+      const queries: (WorkloadQuery & { expectedImprovement: number })[] = [
+        {
+          query: `
                 -- First query: benefits greatly from an index (30% improvement)
                 SELECT * FROM large_table
                 WHERE high_cardinality_col1 = 12345
                 ORDER BY id LIMIT 100
                 `,
-            calls: 100,
-            expectedImprovement: 0.3, // 30% improvement
-          },
-          {
-            query: `
+          calls: 100,
+          expectedImprovement: 0.3, // 30% improvement
+        },
+        {
+          query: `
                 -- Second query: good benefit from an index (20% improvement)
                 SELECT * FROM large_table
                 WHERE high_cardinality_col2 = 'value-9876'
                 ORDER BY id LIMIT 100
                 `,
-            calls: 80,
-            expectedImprovement: 0.2, // 20% improvement
-          },
-          {
-            query: `
+          calls: 80,
+          expectedImprovement: 0.2, // 20% improvement
+        },
+        {
+          query: `
                 -- Third query: moderate benefit from an index (10% improvement)
                 SELECT * FROM large_table
                 WHERE high_cardinality_col3 BETWEEN 5000 AND 5100
                 ORDER BY id LIMIT 100
                 `,
-            calls: 60,
-            expectedImprovement: 0.1, // 10% improvement
-          },
-          {
-            query: `
+          calls: 60,
+          expectedImprovement: 0.1, // 10% improvement
+        },
+        {
+          query: `
                 -- Fourth query: small benefit from an index (5% improvement)
                 SELECT * FROM large_table
                 WHERE medium_cardinality_col1 = 42
                 ORDER BY id LIMIT 100
                 `,
-            calls: 40,
-            expectedImprovement: 0.05, // 5% improvement
-          },
-          {
-            query: `
+          calls: 40,
+          expectedImprovement: 0.05, // 5% improvement
+        },
+        {
+          query: `
                 -- Fifth query: minimal benefit from an index (2% improvement)
                 SELECT * FROM large_table
                 WHERE medium_cardinality_col2 = 'category-25'
                 ORDER BY id LIMIT 100
                 `,
-            calls: 20,
-            expectedImprovement: 0.02, // 2% improvement
-          },
-        ];
+          calls: 20,
+          expectedImprovement: 0.02, // 2% improvement
+        },
+      ];
 
-        // Execute queries several times to build more stable statistics
-        for (let i = 0; i < 2; i += 1) {
-          // Run twice to ensure stable stats
-          for (const queryInfo of queries) {
-            await runRepeatedly(sqlDriver, queryInfo.query, queryInfo.calls);
-          }
+      // Execute queries several times to build more stable statistics
+      for (let i = 0; i < 2; i += 1) {
+        // Run twice to ensure stable stats
+        for (const queryInfo of queries) {
+          await runRepeatedly(sqlDriver, queryInfo.query, queryInfo.calls);
         }
-
-        // Set the diminishing returns threshold to 5%
-        dta.minTimeImprovement = 0.05;
-
-        // Set a reasonable pareto_alpha for the test
-        dta.paretoAlpha = 2;
-
-        // Analyze the workload with 5% threshold and relaxed criteria
-        const sessionWithThreshold = await dta.analyzeWorkload({
-          queryList: queries.map((q) => q.query),
-          minCalls: 1,
-          minAvgTimeMs: 0.1, // Use lower threshold to ensure queries are considered
-        });
-
-        // Check recommendations with 5% threshold
-        expect(sessionWithThreshold).toBeInstanceOf(IndexTuningResult);
-
-        // Continue test even if no recommendations
-        if (sessionWithThreshold.recommendations.length === 0) {
-          skip('No recommendations generated - skipping further tests');
-        }
-
-        // We expect only recommendations for the first 3-4 queries (those with >5% improvement)
-        // The fifth query with only 2% improvement should not get a recommendation
-        const highImprovementColumns = ['high_cardinality_col1', 'high_cardinality_col2', 'high_cardinality_col3'];
-        const lowImprovementColumns = ['medium_cardinality_col2'];
-
-        // Check that high improvement columns are recommended
-        const highImprovementRecommendations = sessionWithThreshold.recommendations.filter((rec) =>
-          highImprovementColumns.some((col) => rec.columns.includes(col))
-        ).length;
-
-        // Check that low improvement columns are not recommended
-        const lowImprovementRecommendations = sessionWithThreshold.recommendations.filter((rec) =>
-          lowImprovementColumns.some((col) => rec.columns.includes(col))
-        ).length;
-
-        // We should have found at least one recommendation for the high-improvement columns
-        expect(highImprovementRecommendations, 'No recommendations for high-improvement columns').toBeGreaterThan(0);
-
-        // We should have few or no recommendations for low-improvement columns
-        // Relaxed assertion to allow for occasional outliers
-        expect(
-          lowImprovementRecommendations,
-          `Found ${lowImprovementRecommendations} recommendations for low-improvement columns despite diminishing returns threshold`
-        ).toBeLessThanOrEqual(1);
-
-        // Now test with a lower threshold (1%)
-        dta.minTimeImprovement = 0.01;
-
-        // Analyze with 1% threshold
-        const sessionWithLowThreshold = await dta.analyzeWorkload({
-          queryList: queries.map((q) => q.query),
-          minCalls: 1,
-          minAvgTimeMs: 0.1,
-        });
-
-        // With lower threshold, we should get more recommendations
-        // Allow equal in case the workload doesn't generate more recommendations
-        expect(
-          sessionWithLowThreshold.recommendations.length,
-          `Lower threshold (0.01) didn't produce at least as many recommendations as higher threshold (0.05): ${sessionWithLowThreshold.recommendations.length} vs ${sessionWithThreshold.recommendations.length}`
-        ).toBeGreaterThanOrEqual(sessionWithThreshold.recommendations.length);
-      } finally {
-        await queryRows(sqlDriver, 'DROP TABLE IF EXISTS large_table');
       }
+
+      // Set the diminishing returns threshold to 5%
+      dta.minTimeImprovement = 0.05;
+
+      // Set a reasonable pareto_alpha for the test
+      dta.paretoAlpha = 2;
+
+      // Analyze the workload with 5% threshold and relaxed criteria
+      const sessionWithThreshold = await dta.analyzeWorkload({
+        queryList: queries.map((q) => q.query),
+        minCalls: 1,
+        minAvgTimeMs: 0.1, // Use lower threshold to ensure queries are considered
+      });
+
+      // Check recommendations with 5% threshold
+      expect(sessionWithThreshold).toBeInstanceOf(IndexTuningResult);
+
+      expect(sessionWithThreshold.recommendations.length, 'No recommendations generated').toBeGreaterThan(0);
+
+      // We expect only recommendations for the first 3-4 queries (those with >5% improvement)
+      // The fifth query with only 2% improvement should not get a recommendation
+      const highImprovementColumns = ['high_cardinality_col1', 'high_cardinality_col2', 'high_cardinality_col3'];
+      const lowImprovementColumns = ['medium_cardinality_col2'];
+
+      // Check that high improvement columns are recommended
+      const highImprovementRecommendations = sessionWithThreshold.recommendations.filter((rec) =>
+        highImprovementColumns.some((col) => rec.columns.includes(col))
+      ).length;
+
+      // Check that low improvement columns are not recommended
+      const lowImprovementRecommendations = sessionWithThreshold.recommendations.filter((rec) =>
+        lowImprovementColumns.some((col) => rec.columns.includes(col))
+      ).length;
+
+      // We should have found at least one recommendation for the high-improvement columns
+      expect(highImprovementRecommendations, 'No recommendations for high-improvement columns').toBeGreaterThan(0);
+
+      // We should have few or no recommendations for low-improvement columns
+      // Relaxed assertion to allow for occasional outliers
+      expect(
+        lowImprovementRecommendations,
+        `Found ${lowImprovementRecommendations} recommendations for low-improvement columns despite diminishing returns threshold`
+      ).toBeLessThanOrEqual(1);
+
+      // Now test with a lower threshold (1%)
+      dta.minTimeImprovement = 0.01;
+
+      // Analyze with 1% threshold
+      const sessionWithLowThreshold = await dta.analyzeWorkload({
+        queryList: queries.map((q) => q.query),
+        minCalls: 1,
+        minAvgTimeMs: 0.1,
+      });
+
+      // With lower threshold, we should get more recommendations
+      // Allow equal in case the workload doesn't generate more recommendations
+      expect(
+        sessionWithLowThreshold.recommendations.length,
+        `Lower threshold (0.01) didn't produce at least as many recommendations as higher threshold (0.05): ${sessionWithLowThreshold.recommendations.length} vs ${sessionWithThreshold.recommendations.length}`
+      ).toBeGreaterThanOrEqual(sessionWithThreshold.recommendations.length);
+    } finally {
+      await queryRows(sqlDriver, 'DROP TABLE IF EXISTS large_table');
     }
-  );
+  });
 
-  test(
-    'recommends indexes for simple queries with Pareto optimal selection',
-    {
-      retry: 2,
-    },
-    async ({ skip }) => {
-      const dta = await createDta();
+  test('recommends indexes for simple queries with Pareto optimal selection', async () => {
+    const dta = await createDta();
 
-      try {
-        // Create a simple test table
-        await queryRows(
-          sqlDriver,
-          `
+    try {
+      // Create a simple test table
+      await queryRows(
+        sqlDriver,
+        `
         DROP TABLE IF EXISTS pareto_test CASCADE;
 
         CREATE TABLE pareto_test (
@@ -992,12 +930,12 @@ describeWithPostgres('database tuning advisor', (postgres) => {
             col4 VARCHAR(100)
         );
         `
-        );
+      );
 
-        // Insert a reasonable amount of data
-        await queryRows(
-          sqlDriver,
-          `
+      // Insert a reasonable amount of data
+      await queryRows(
+        sqlDriver,
+        `
         INSERT INTO pareto_test (col1, col2, col3, col4)
         SELECT
             i % 1000,
@@ -1006,58 +944,54 @@ describeWithPostgres('database tuning advisor', (postgres) => {
             'text-' || (i % 100)
         FROM generate_series(1, 10000) i;
         `
-        );
+      );
 
-        // Force a thorough ANALYZE to ensure consistent statistics
-        await queryRows(sqlDriver, 'ANALYZE VERBOSE pareto_test');
+      // Force a thorough ANALYZE to ensure consistent statistics
+      await queryRows(sqlDriver, 'ANALYZE VERBOSE pareto_test');
 
-        // Simple queries that should be easy to index
-        const queries = [
-          'SELECT * FROM pareto_test WHERE col1 = 42',
-          "SELECT * FROM pareto_test WHERE col2 = 'value-100'",
-          'SELECT * FROM pareto_test WHERE col3 = 500',
-          "SELECT * FROM pareto_test WHERE col4 = 'text-50'",
-        ];
+      // Simple queries that should be easy to index
+      const queries = [
+        'SELECT * FROM pareto_test WHERE col1 = 42',
+        "SELECT * FROM pareto_test WHERE col2 = 'value-100'",
+        'SELECT * FROM pareto_test WHERE col3 = 500',
+        "SELECT * FROM pareto_test WHERE col4 = 'text-50'",
+      ];
 
-        // Run each query multiple times to ensure statistics are captured
-        for (let i = 0; i < 3; i += 1) {
-          // Run more iterations for stability
-          for (const query of queries) {
-            await runRepeatedly(sqlDriver, query, 10);
-          }
+      // Run each query multiple times to ensure statistics are captured
+      for (let i = 0; i < 3; i += 1) {
+        // Run more iterations for stability
+        for (const query of queries) {
+          await runRepeatedly(sqlDriver, query, 10);
         }
-
-        // Reset HypoPG to ensure clean state
-        await queryRows(sqlDriver, 'SELECT hypopg_reset()');
-
-        // Try running DTA with clear settings
-        dta.minTimeImprovement = 0.01; // Use minimal threshold
-        dta.paretoAlpha = 1.5; // Balanced setting
-
-        // Run with relaxed thresholds
-        const session = await dta.analyzeWorkload({
-          queryList: queries,
-          minCalls: 1,
-          minAvgTimeMs: 0.01, // Very low threshold to ensure queries are considered
-        });
-
-        // Just verify that we get some recommendations
-        if (session.recommendations.length === 0) {
-          skip('No recommendations produced - skipping validation');
-        }
-
-        // Verify the recommendations include the columns we expect
-        const expectedColumns = ['col1', 'col2', 'col3', 'col4'];
-        for (const rec of session.recommendations) {
-          // At least one recommendation should be for a column we expect
-          const hasExpectedColumn = expectedColumns.some((col) => rec.columns.includes(col));
-          expect(hasExpectedColumn, `Recommendation ${rec.definition} doesn't include any expected columns`).toBe(true);
-        }
-      } finally {
-        await queryRows(sqlDriver, 'DROP TABLE IF EXISTS pareto_test');
       }
+
+      // Reset HypoPG to ensure clean state
+      await queryRows(sqlDriver, 'SELECT hypopg_reset()');
+
+      // Try running DTA with clear settings
+      dta.minTimeImprovement = 0.01; // Use minimal threshold
+      dta.paretoAlpha = 1.5; // Balanced setting
+
+      // Run with relaxed thresholds
+      const session = await dta.analyzeWorkload({
+        queryList: queries,
+        minCalls: 1,
+        minAvgTimeMs: 0.01, // Very low threshold to ensure queries are considered
+      });
+
+      expect(session.recommendations.length, 'No recommendations produced').toBeGreaterThan(0);
+
+      // Verify the recommendations include the columns we expect
+      const expectedColumns = ['col1', 'col2', 'col3', 'col4'];
+      for (const rec of session.recommendations) {
+        // At least one recommendation should be for a column we expect
+        const hasExpectedColumn = expectedColumns.some((col) => rec.columns.includes(col));
+        expect(hasExpectedColumn, `Recommendation ${rec.definition} doesn't include any expected columns`).toBe(true);
+      }
+    } finally {
+      await queryRows(sqlDriver, 'DROP TABLE IF EXISTS pareto_test');
     }
-  );
+  });
 
   // oxlint-disable-next-line vitest/no-disabled-tests -- skipped upstream, kept one to one with the reason in the title
   test.skip('balances performance gains against storage costs (Skipping storage cost tradeoff test for now)', async () => {
@@ -1353,6 +1287,27 @@ describeWithPostgres('database tuning advisor', (postgres) => {
       expect(unrestricted).not.toBe(10 * 1024 * 1024);
     } finally {
       await queryRows(sqlDriver, 'DROP TABLE IF EXISTS "Size Test"');
+    }
+  });
+
+  test('credits an unqualified column to the joined table that has it, unrestricted and restricted', async () => {
+    await queryRows(
+      sqlDriver,
+      `DROP TABLE IF EXISTS cc_orders;
+       DROP TABLE IF EXISTS cc_users;
+       CREATE TABLE cc_users (id integer, name text);
+       CREATE TABLE cc_orders (id integer, user_id integer, total integer)`
+    );
+    try {
+      const sql = 'SELECT name FROM cc_users JOIN cc_orders ON cc_users.id = cc_orders.user_id WHERE total > 10';
+      const expected = { cc_users: ['id', 'name'], cc_orders: ['total', 'user_id'] };
+
+      for (const driver of [sqlDriver, new SafeSqlDriver(sqlDriver)]) {
+        const columns = await new SqlBindParams(driver).extractColumns(sql);
+        expect(Object.fromEntries([...columns].map(([table, cols]) => [table, [...cols].sort()]))).toEqual(expected);
+      }
+    } finally {
+      await queryRows(sqlDriver, 'DROP TABLE IF EXISTS cc_orders; DROP TABLE IF EXISTS cc_users');
     }
   });
 });

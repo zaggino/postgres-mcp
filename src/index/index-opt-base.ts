@@ -5,6 +5,7 @@ import { ExplainPlanTool } from '../explain/explain-plan.ts';
 import { isJsonObject } from '../json.ts';
 import { log, logLine } from '../log.ts';
 import { SqlBindParams } from '../sql/bind-params.ts';
+import { CatalogColumns } from '../sql/catalog-columns.ts';
 import * as cell from '../sql/cells.ts';
 import { TableAliasVisitor } from '../sql/column-collector.ts';
 import { readPgStatStatements, requireHypopg } from '../sql/extension-utils.ts';
@@ -208,15 +209,18 @@ export abstract class IndexTuningBase {
   tableSizeCache = new Map<string, number>();
   explainPlansCache = new Map<string, Record<string, unknown>>();
   readonly sqlBindParams: SqlBindParams;
+  /** The catalog's columns per table, shared by the column collectors of one analysis. */
+  protected readonly catalogColumns: CatalogColumns;
 
   /** Storage budget in MB; a value <= 0 means no limit. */
   budgetMb = -1;
   /** `performance.now()` at the start of the current analysis. */
-  analysisStartTime = 0;
+  analysisStartTime = performance.now();
 
   constructor(sqlDriver: SqlExecutor) {
     this.sqlDriver = sqlDriver;
-    this.sqlBindParams = new SqlBindParams(this.sqlDriver);
+    this.catalogColumns = new CatalogColumns(this.sqlDriver);
+    this.sqlBindParams = new SqlBindParams(this.sqlDriver, this.catalogColumns);
   }
 
   /**

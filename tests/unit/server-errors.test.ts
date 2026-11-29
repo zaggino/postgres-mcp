@@ -245,6 +245,9 @@ function withRecommendableIndex(): QueryHandler {
       const plan = { 'Node Type': 'Seq Scan', 'Startup Cost': 0, 'Total Cost': cost, 'Plan Rows': 10, 'Plan Width': 4 };
       return [rowsResult([{ 'QUERY PLAN': [{ Plan: plan }] }])];
     }
+    if (text.includes('pg_catalog.pg_attribute')) {
+      return [rowsResult([{ table_name: 'users', column_name: 'name' }])];
+    }
     if (text.includes('FROM information_schema.columns c')) {
       return [
         rowsResult([

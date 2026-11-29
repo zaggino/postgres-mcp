@@ -1,0 +1,69 @@
+import { beforeAll, expect, test } from 'vitest';
+
+import { CatalogColumns } from '../../../src/sql/catalog-columns.ts';
+import { ColumnCollector } from '../../../src/sql/column-collector.ts';
+import { AstNode, loadParser, parseSql } from '../../../src/sql/pg-ast.ts';
+import { catalogExecutor, isCatalogQuery } from '../../support/catalog.ts';
+import { fakeExecutor, sentQueries } from '../../support/fake-executor.ts';
+
+beforeAll(async () => {
+  await loadParser();
+});
+
+const JOIN = 'SELECT name FROM users JOIN orders ON users.id = orders.user_id WHERE total > 10';
+
+/** The columns a SELECT uses, with unqualified ones resolved through `catalog`. */
+async function resolveColumns(catalog: CatalogColumns, sql: string): Promise<Record<string, string[]>> {
+  const { stmts } = await parseSql(sql);
+  const collector = new ColumnCollector();
+  collector.visit(AstNode.from(stmts[0]?.stmt));
+  const resolved = await catalog.resolve(collector.columns, collector.unresolved);
+  return Object.fromEntries([...resolved].map(([table, columns]) => [table, [...columns].sort()]));
+}
+
+test('an unqualified column is credited only to the joined table that has it', async () => {
+  const catalog = new CatalogColumns(catalogExecutor({ users: ['id', 'name'], orders: ['id', 'user_id', 'total'] }));
+
+  await expect(resolveColumns(catalog, JOIN)).resolves.toEqual({
+    users: ['id', 'name'],
+    orders: ['total', 'user_id'],
+  });
+});
+
+test('an unqualified column both joined tables have is credited to both', async () => {
+  const catalog = new CatalogColumns(catalogExecutor({ users: ['id', 'name'], orders: ['id', 'user_id', 'name'] }));
+
+  await expect(resolveColumns(catalog, 'SELECT 1 FROM users, orders WHERE name = 1')).resolves.toEqual({
+    users: ['name'],
+    orders: ['name'],
+  });
+});
+
+test('when the catalog query fails a single-table scope still credits its column and a join drops it', async () => {
+  const catalog = new CatalogColumns(
+    fakeExecutor((query) => {
+      if (isCatalogQuery(query)) {
+        throw new Error('permission denied');
+      }
+      return [];
+    })
+  );
+
+  await expect(resolveColumns(catalog, 'SELECT 1 FROM orders WHERE total > 10')).resolves.toEqual({
+    orders: ['total'],
+  });
+  await expect(resolveColumns(catalog, JOIN)).resolves.toEqual({
+    users: ['id'],
+    orders: ['user_id'],
+  });
+});
+
+test('the columns of a table are read once', async () => {
+  const executor = catalogExecutor({ orders: ['id', 'total'] });
+  const catalog = new CatalogColumns(executor);
+
+  await resolveColumns(catalog, 'SELECT 1 FROM orders WHERE total > 10');
+  await resolveColumns(catalog, 'SELECT 1 FROM orders WHERE id > 10');
+
+  expect(sentQueries(executor.executeResultSet).filter(isCatalogQuery)).toHaveLength(1);
+});

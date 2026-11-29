@@ -5,9 +5,19 @@ import { TableAliasVisitor } from '../../../src/sql/column-collector.ts';
 import { AstNode, parseSql } from '../../../src/sql/pg-ast.ts';
 import type { SqlExecutor } from '../../../src/sql/safe-sql.ts';
 import type { Row } from '../../../src/sql/sql-driver.ts';
+import { catalogExecutor } from '../../support/catalog.ts';
 import { fakeExecutor } from '../../support/fake-executor.ts';
 
 const noDatabase: SqlExecutor = fakeExecutor(() => []);
+
+/** The columns the catalog has for the tables the analysis tests query. */
+const ANALYSIS_CATALOG = {
+  users: ['id', 'name', 'age', 'created', 'status'],
+  orders: ['id', 'total', 'status', 'amount', 'region', 'created', 'x', 'order_date', 'user_id'],
+  t: ['id', 'col'],
+  t1: ['id'],
+  t2: ['x', 'y'],
+};
 
 interface Analysis {
   aliases: Record<string, string>;
@@ -20,7 +30,7 @@ async function analyse(sql: string): Promise<Analysis> {
   const stmt = AstNode.from(stmts[0]?.stmt);
   const aliasVisitor = new TableAliasVisitor();
   aliasVisitor.visit(stmt?.nodes('fromClause'));
-  const columns = await new SqlBindParams(noDatabase).extractColumns(sql);
+  const columns = await new SqlBindParams(catalogExecutor(ANALYSIS_CATALOG)).extractColumns(sql);
   return {
     tables: [...aliasVisitor.tables].sort(),
     aliases: Object.fromEntries(aliasVisitor.aliases),
@@ -54,13 +64,47 @@ test('a JOIN resolves aliases for select, ON and WHERE columns', async () => {
   });
 });
 
-test('a subquery in FROM is scanned and its alias is treated as a table name', async () => {
+test('a subquery in FROM is scanned and its alias is no table', async () => {
   await expect(
     analyse('SELECT s.id FROM (SELECT id, total FROM orders WHERE total > 10) s WHERE s.id > 5')
   ).resolves.toEqual({
     tables: ['orders'],
     aliases: {},
-    columns: { s: ['id'], orders: ['id', 'total'] },
+    columns: { orders: ['id', 'total'] },
+  });
+});
+
+test('a CTE name is no table and its body is collected', async () => {
+  await expect(
+    analyse('WITH recent AS (SELECT id, total FROM orders WHERE total > 10) SELECT r.id FROM recent r')
+  ).resolves.toMatchObject({
+    columns: { orders: ['id', 'total'] },
+  });
+});
+
+test('a column after a scalar subquery in the select list is still collected', async () => {
+  await expect(
+    analyse('SELECT (SELECT max(x) FROM t2), u.name FROM users u WHERE u.id = 1 ORDER BY u.created')
+  ).resolves.toMatchObject({
+    columns: { users: ['created', 'id', 'name'], t2: ['x'] },
+  });
+});
+
+test('GROUP BY, DISTINCT ON and a named window collect their columns', async () => {
+  await expect(analyse('SELECT count(*) FROM orders GROUP BY status')).resolves.toMatchObject({
+    columns: { orders: ['status'] },
+  });
+  await expect(analyse('SELECT DISTINCT ON (region) 1 FROM orders')).resolves.toMatchObject({
+    columns: { orders: ['region'] },
+  });
+  await expect(
+    analyse('SELECT sum(x) OVER w FROM orders WINDOW w AS (PARTITION BY region ORDER BY created)')
+  ).resolves.toMatchObject({ columns: { orders: ['created', 'region', 'x'] } });
+});
+
+test('IN (SELECT ...) collects the subquery column under the subquery table', async () => {
+  await expect(analyse('SELECT id FROM t1 WHERE id IN (SELECT y FROM t2)')).resolves.toMatchObject({
+    columns: { t1: ['id'], t2: ['y'] },
   });
 });
 
@@ -166,7 +210,7 @@ test('a quote in a pg_stats text value cannot end the bound string literal', asy
 });
 
 test('a BETWEEN on $1 and $2 does not rewrite the prefix of $10', async () => {
-  const bind = new SqlBindParams(noDatabase);
+  const bind = new SqlBindParams(catalogExecutor({ t: ['a', 'b'] }));
 
   const result = await bind.replaceParameters('SELECT * FROM t WHERE a BETWEEN $1 AND $2 AND b = $10');
 

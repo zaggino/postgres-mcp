@@ -99,6 +99,21 @@ describe('SequenceHealthCalc.sequenceDangerCheck', () => {
     expect(report).toBe(
       "Sequences approaching maximum value:\nSequence 'public.open_seq' used for a.id has used 97.7% of available values (32,000 of 32,767, 767 remaining)\nSkipped 1 sequence(s) the current role cannot read: public.locked_seq"
     );
-    expect(sentQueries(executor.executeResultSet).filter((q) => q.includes('FROM "public"."locked_seq"'))).toEqual([]);
+    const lastValueReads = sentQueries(executor.executeResultSet).filter((q) => q.includes('last_value'));
+    expect(lastValueReads.some((q) => q.includes('locked_seq'))).toBe(false);
+    expect(lastValueReads.some((q) => q.includes('open_seq'))).toBe(true);
+  });
+
+  it('reports only the skip line when no sequence is readable', async () => {
+    const executor = fakeExecutor((query) => {
+      if (query.includes('has_sequence_privilege')) {
+        return [{ readable: false }];
+      }
+      return [{ table: 'b', column: 'id', column_type: 'smallint', default_value: "nextval('locked_seq'::regclass)" }];
+    });
+
+    await expect(new SequenceHealthCalc(executor).sequenceDangerCheck()).resolves.toBe(
+      'Skipped 1 sequence(s) the current role cannot read: public.locked_seq'
+    );
   });
 });

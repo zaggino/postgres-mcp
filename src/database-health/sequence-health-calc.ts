@@ -95,6 +95,9 @@ export class SequenceHealthCalc {
       skipped.length === 0
         ? []
         : [`Skipped ${skipped.length} sequence(s) the current role cannot read: ${skipped.join(', ')}`];
+    if (metrics.length === 0) {
+      return skippedLine.join('\n');
+    }
 
     // Sort by remaining values ascending to show most critical first
     const remainingOf = (m: SequenceMetrics): bigint => m.maxValue - m.lastValue;

@@ -284,3 +284,7 @@ Each call sends its session settings (`statement_timeout`, and in restricted mod
 ## 2026-11-29 · Major · Security · Restricted mode does not check operator names
 
 `checkNodeRules` in `src/sql/safe-sql.ts` checks an `A_Expr` only for LIKE patterns, and never checks its operator name. `OPERATOR(public.===)`, or an unqualified operator that exists only outside `pg_catalog`, runs the function behind an operator someone with DDL rights created, bypassing the function allowlist. Reject a schema-qualified operator other than `pg_catalog`, and allowlist the bare operator names. Casts to user-defined types, which run their I/O functions, are a similar unchecked path that has not been traced yet.
+
+## 2026-11-29 · Minor · Bug · The advisor's table size ignores the table's schema
+
+`getTableSize` in `src/index/index-opt-base.ts` looks up `to_regclass` with the bare `relname` the column collectors return (`DatabaseTuningAdvisor` in `src/index/dta-calc.ts`), so a workload table outside the connection's `search_path`, or a schema-qualified one that shares its name with another table, gets NULL or the wrong table's size. The advisor then falls back to the row-count estimate or the 10 MB default. Carry the schema through the collectors to the size lookup.

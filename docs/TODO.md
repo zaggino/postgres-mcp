@@ -34,10 +34,6 @@ The `A_Expr` visitor of `ColumnCollector` in `src/sql/column-collector.ts` ends 
 
 `VacuumRelation` is not in the node allowlist in `src/sql/allowlists.ts`, so `SafeSqlDriver` in `src/sql/safe-sql.ts` accepts only the bare forms.
 
-## 2026-11-26 · Minor · Bug · Empty or comment-only query passes validation
-
-`SafeSqlDriver` in `src/sql/safe-sql.ts` finds no statements to reject in an empty or comment-only query and sends it to the database.
-
 ## 2026-11-26 · Minor · Refactor · Node allowlist contains planner-only node types
 
 The node allowlist in `src/sql/allowlists.ts` includes types that appear only in planned or analysed trees, never in a raw parse tree from `libpg-query`. They are dead entries and obscure what is actually allowed.
@@ -293,18 +289,18 @@ In unrestricted mode, SQL that ends its own transaction (`COMMIT; SELECT ...`) h
 
 `SqlDriver.executeTable` in `src/sql/sql-driver.ts` decides whether a failed `transform` lost the connection by asking `ClientExecutor.threw(error)`, which looks the error object up in a `WeakSet` of what the client threw; `failureKind` and `mapExecutionError` then special-case `TransformError`. This holds only while the client's error object reaches the transform's `catch` unchanged: a transform or wrapper that rethrows it as a new error with `{ cause }` turns a lost socket into a kept connection and a pool marked reachable, and no test pins it. Either record the client's last failure on `ClientExecutor` and give `TransformError` a precomputed failure kind, or wrap what a `ClientLike` throws that is neither a `pg.DatabaseError` nor a cancellation in a `ConnectionLostError` at checkout, so `failureKind` is purely type-based (this fits "One transaction primitive on SqlExecutor").
 
-## 2026-11-29 · Minor · Security · Restricted-mode parsing assumes a UTF-8 client encoding
-
-node-pg sends no `client_encoding` in the startup packet (`getStartupConf` ignores the config field), so a server-wide `client_encoding` in `postgresql.conf` (for example `SJIS`) applies to our connections: the server would decode our UTF-8 bytes in that encoding before lexing, a validator/server mismatch like `standard_conforming_strings`, and results are garbled. `ALTER DATABASE`/`ALTER ROLE ... SET client_encoding` does not apply at connection startup. Send `-c client_encoding=UTF8` through the pool's `options` (taking care not to clobber a URI's own `options`) or `SET client_encoding = 'UTF8'` with the other session settings in `sessionSettings` (`src/sql/sql-driver.ts`), and test it against a container started with `-c client_encoding=SJIS`.
-
 ## 2026-11-29 · Minor · Docs · Transaction-mode connection poolers are unsupported
 
-Each call sends its session settings (`statement_timeout`, and `standard_conforming_strings = on` in restricted mode) in their own message before `BEGIN` (`sessionSettings` in `src/sql/sql-driver.ts`), so they outlast the call's ROLLBACK and cover its cleanup. Behind a transaction-mode pooler such as PgBouncer that message and the transaction can reach different backends: restricted mode would then lose the `standard_conforming_strings` guarantee and the timeout, and the SETs would persist on another client's backend. Hypothetical indexes and the `hypopg_reset()` cleanup already need one backend per connection too. Document in the README that the server needs a direct or session-mode connection; the settings cannot move into the `BEGIN` message, because Postgres then makes them part of the transaction and the ROLLBACK reverts them.
-
-## 2026-11-29 · Minor · Security · Restricted mode allowlists functions by bare name
-
-`checkFunctionCall` in `src/sql/safe-sql.ts` strips only a `pg_catalog.` qualifier and checks the remaining name against `ALLOWED_FUNCTIONS`, so an unqualified call resolves through the connection's `search_path`. Postgres searches `pg_catalog` first unless the path lists it explicitly later, so a role or database default such as `search_path = public, pg_catalog` lets a same-named function in `public` (for example a `lower(text)` that runs SQL) shadow the built-in the allowlist meant. Restricted SQL cannot create such a function or change the path, so it takes a function someone with DDL rights created. Pinning `search_path = pg_catalog, "$user", public` with the other session settings (`sessionSettings` in `src/sql/sql-driver.ts`) would close it, but would also change how unqualified table names resolve for a role with a custom path; pinning only `pg_catalog` first (prepending it to the current path) avoids that.
+Each call sends its session settings (`statement_timeout`, and in restricted mode `standard_conforming_strings = on` and `pg_catalog` first on `search_path`) in their own message before `BEGIN` (`sessionSettings` in `src/sql/sql-driver.ts`), so they outlast the call's ROLLBACK and cover its cleanup. Behind a transaction-mode pooler such as PgBouncer that message and the transaction can reach different backends: restricted mode would then lose the `standard_conforming_strings` and `search_path` guarantees and the timeout, and the SETs would persist on another client's backend. Hypothetical indexes and the `hypopg_reset()` cleanup already need one backend per connection too. Document in the README that the server needs a direct or session-mode connection; the settings cannot move into the `BEGIN` message, because Postgres then makes them part of the transaction and the ROLLBACK reverts them.
 
 ## 2026-11-29 · Minor · Refactor · The restricted-mode rule checks read raw parse-tree JSON
 
 `validateNode` in `src/sql/safe-sql.ts` walks the tree through `classifyField` (`src/sql/pg-ast.ts`), but the rule checks it calls (`functionName`, `stringConstant`, `constantStringArgument`, `checkExplain`) still decode their nodes from raw JSON with `asWrappedNode` and `isJsonObject`. The walk and the rules therefore read the tree two ways. Port them to `AstNode` accessors, but not naively: `functionName` throws on a name part that is not a `String` node, while `nodes()` and `strings()` drop such parts silently, so a direct port would loosen a restricted-mode check.
+
+## 2026-11-29 · Major · Security · Restricted mode can call a non-catalog overload of an allowlisted function
+
+`checkFunctionCall` in `src/sql/safe-sql.ts` allowlists functions by bare name. The restricted session settings (`sessionSettings` in `src/sql/sql-driver.ts`) put `pg_catalog` first on `search_path`, but path order only decides between identical signatures: Postgres picks the best-matching overload across every schema on the path. A `public.lower(integer)` created by someone with DDL rights therefore runs for a restricted `SELECT lower(42)`, since no `pg_catalog.lower` takes an integer. Closing it needs a check of what a call resolves to, not of its name. Two options: refuse restricted calls on a database where a schema on the path other than `pg_catalog` holds a non-extension function with an allowlisted name; or send the SQL with every allowlisted call qualified with `pg_catalog`.
+
+## 2026-11-29 · Major · Security · Restricted mode does not check operator names
+
+`checkNodeRules` in `src/sql/safe-sql.ts` checks an `A_Expr` only for LIKE patterns, and never checks its operator name. `OPERATOR(public.===)`, or an unqualified operator that exists only outside `pg_catalog`, runs the function behind an operator someone with DDL rights created, bypassing the function allowlist. Reject a schema-qualified operator other than `pg_catalog`, and allowlist the bare operator names. Casts to user-defined types, which run their I/O functions, are a similar unchecked path that has not been traced yet.

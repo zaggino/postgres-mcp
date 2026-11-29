@@ -357,10 +357,11 @@ export interface QueryOptions {
    */
   cleanup?: string;
   /**
-   * Sets `standard_conforming_strings = on` in the session before the call's transaction, so the server reads string
-   * literals in the query and the cleanup the way a parser assuming the default does; restricted mode sets it.
+   * Sets `standard_conforming_strings = on` and puts `pg_catalog` first on `search_path` in the session before the
+   * call's transaction, so the server reads literals and resolves bare function names the way the restricted-mode
+   * validator assumes; restricted mode sets it.
    */
-  standardStrings?: boolean;
+  restrictedSession?: boolean;
 }
 
 /** Options of `executeTable`. */
@@ -463,22 +464,33 @@ function transactionStatements(forceReadonly: boolean): { begin: string; end: st
 }
 
 /**
+ * Puts `pg_catalog` first on the current `search_path` unless it already is, keeping the rest; handles an empty path.
+ * Every function and operator in it is qualified with `pg_catalog`, because it runs while the unsafe path is still in
+ * effect: an unqualified `set_config` could resolve to a same-signature function earlier on that path.
+ */
+const PG_CATALOG_FIRST =
+  "SELECT pg_catalog.set_config('search_path', CASE WHEN pg_catalog.current_setting('search_path') OPERATOR(pg_catalog.=) '' THEN 'pg_catalog' ELSE 'pg_catalog, ' OPERATOR(pg_catalog.||) pg_catalog.current_setting('search_path') END, false) WHERE pg_catalog.btrim(pg_catalog.split_part(pg_catalog.current_setting('search_path'), ',', 1)) OPERATOR(pg_catalog.<>) 'pg_catalog'";
+
+/**
  * The session settings a call applies, in order, sent before BEGIN in their own message.
  *
  * Before BEGIN so they are session-level: SET LOCAL ends with the transaction, so unrestricted SQL such as
  * `COMMIT; SELECT pg_sleep(100)` escaped the limit, and a SET inside the transaction reverts with its ROLLBACK, leaving
  * the cleanup without it. In their own message because Postgres lexes a whole message before running any of it.
  *
- * They are only ever set, never reset, so a pooled connection keeps them after the call. That is safe because both
+ * The search_path statement has no backslashes because the whole message is lexed before any SET in it runs; it is
+ * idempotent, so a pooled connection's path never grows.
+ *
+ * They are only ever set, never reset, so a pooled connection keeps them after the call. That is safe because the
  * values are the same for every call in a process: one access mode, one statement timeout.
  */
 function sessionSettings({
   statementTimeoutSeconds,
-  standardStrings,
-}: Pick<ExecutionOptions, 'statementTimeoutSeconds' | 'standardStrings'>): string[] {
+  restrictedSession,
+}: Pick<ExecutionOptions, 'statementTimeoutSeconds' | 'restrictedSession'>): string[] {
   return [
     ...(statementTimeoutSeconds > 0 ? [`SET statement_timeout = ${statementTimeoutSeconds * 1000}`] : []),
-    ...(standardStrings ? ['SET standard_conforming_strings = on'] : []),
+    ...(restrictedSession ? ['SET standard_conforming_strings = on', PG_CATALOG_FIRST] : []),
   ];
 }
 
@@ -701,7 +713,7 @@ export interface SqlDriverOptions {
 /**
  * An executor bound to one checked-out client, so its queries run inside the call's transaction, and the one place a
  * query's last result is shaped. The transaction already decides read-only and the call already set the session, so
- * `forceReadonly` and `standardStrings` are ignored; `cleanup` and `transform` have no meaning inside it and throw.
+ * `forceReadonly` and `restrictedSession` are ignored; `cleanup` and `transform` have no meaning inside it and throw.
  */
 class ClientExecutor implements SqlExecutor {
   readonly pool: DbConnPool;

@@ -31,26 +31,32 @@ function issued(fake: ReturnType<typeof createFakePool>): string[] {
   return fake.queries.map((q) => q.text).slice(1);
 }
 
-test('restricted mode sets the statement_timeout and standard_conforming_strings before BEGIN', async () => {
+const PG_CATALOG_FIRST =
+  "SELECT pg_catalog.set_config('search_path', CASE WHEN pg_catalog.current_setting('search_path') OPERATOR(pg_catalog.=) '' THEN 'pg_catalog' ELSE 'pg_catalog, ' OPERATOR(pg_catalog.||) pg_catalog.current_setting('search_path') END, false) WHERE pg_catalog.btrim(pg_catalog.split_part(pg_catalog.current_setting('search_path'), ',', 1)) OPERATOR(pg_catalog.<>) 'pg_catalog'";
+
+test('restricted mode sets the timeout, string and search_path settings before BEGIN', async () => {
   const { fake, conn } = setup();
 
   await queryRows(getSqlDriver(AccessMode.RESTRICTED, conn, { statementTimeoutSeconds: 30 }), 'SELECT 1');
 
   expect(issued(fake).slice(0, 2)).toEqual([
-    'SET statement_timeout = 30000; SET standard_conforming_strings = on',
+    `SET statement_timeout = 30000; SET standard_conforming_strings = on; ${PG_CATALOG_FIRST}`,
     'BEGIN TRANSACTION READ ONLY',
   ]);
 });
 
-test('restricted mode without a timeout still sets standard_conforming_strings before BEGIN', async () => {
+test('restricted mode without a timeout still sets the restricted settings before BEGIN', async () => {
   const { fake, conn } = setup();
 
   await queryRows(getSqlDriver(AccessMode.RESTRICTED, conn, { statementTimeoutSeconds: 0 }), 'SELECT 1');
 
-  expect(issued(fake).slice(0, 2)).toEqual(['SET standard_conforming_strings = on', 'BEGIN TRANSACTION READ ONLY']);
+  expect(issued(fake).slice(0, 2)).toEqual([
+    `SET standard_conforming_strings = on; ${PG_CATALOG_FIRST}`,
+    'BEGIN TRANSACTION READ ONLY',
+  ]);
 });
 
-test('unrestricted mode sets no statement_timeout by default', async () => {
+test('unrestricted mode sets no session settings by default', async () => {
   const { fake, conn } = setup();
 
   await queryRows(getSqlDriver(AccessMode.UNRESTRICTED, conn, { statementTimeoutSeconds: 0 }), 'SELECT 1');

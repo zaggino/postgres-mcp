@@ -6,7 +6,6 @@ import { errorMessage } from '../errors.ts';
 import { log, logLine } from '../log.ts';
 import type { QueuedPool } from './connection-queue.ts';
 import { PoolClosedError, queuedPool } from './connection-queue.ts';
-import type { SqlExecutor } from './safe-sql.ts';
 import { customTypes } from './type-parsers.ts';
 
 const URL_PREFIX = /^(?<scheme>[a-zA-Z][a-zA-Z0-9+.-]*):\/\/(?<netloc>[^/?#]*)/u;
@@ -344,12 +343,37 @@ export interface QueryOptions {
   cleanup?: string;
 }
 
+/** What SafeSqlDriver wraps; a SqlDriver satisfies it. */
+export interface SqlExecutor {
+  /** The connection pool behind the executor, when it has one; keys per-connection caches. */
+  readonly pool?: DbConnPool;
+  /** The last statement's columns and rows; no columns means it returned no result set. */
+  executeResultSet: (
+    query: string,
+    params?: readonly unknown[] | null,
+    forceReadonly?: boolean,
+    options?: QueryOptions
+  ) => Promise<ResultSet>;
+  /** Like executeResultSet without parameters, with rows as arrays so duplicate column names keep every value. */
+  executeTable: (query: string, forceReadonly?: boolean, options?: TableOptions) => Promise<Table>;
+}
+
+/**
+ * The key of a per-connection cache: the executor's pool; an executor without a pool is its own key. Read it after
+ * the first query too: a driver built from a URL creates its pool lazily.
+ */
+export function poolCacheKey(executor: SqlExecutor): DbConnPool | SqlExecutor {
+  return executor.pool ?? executor;
+}
+
 /** Options of `executeTable`. */
 export interface TableOptions extends QueryOptions {
   /**
    * Replaces the result. It runs on the call's connection inside its transaction, after the query and before the
    * closing COMMIT or ROLLBACK; queries it sends through `executor` share that transaction, the statement timeout and
-   * cancellation. If it throws, the transaction is rolled back and the call fails with its error.
+   * cancellation. If it throws, the transaction is rolled back and the call fails: a statement error (Postgres
+   * rejecting a query it sent) is rethrown as an Error that says the statement was rolled back, with the original as
+   * its cause, so it is not mistaken for a rejection of the call's own statement; any other error is rethrown as is.
    */
   transform?: (table: Table, executor: SqlExecutor) => Promise<Table>;
 }
@@ -388,10 +412,10 @@ function mapExecutionError(error: unknown, { statementTimeoutSeconds, signal, qu
 
 async function runUserQuery<R>(
   client: ClientLike,
-  run: (client: ClientLike) => Promise<R[]>,
+  run: (client: ClientLike) => Promise<R>,
   signal: AbortSignal | undefined,
   onSend: () => void
-): Promise<R[]> {
+): Promise<R> {
   throwIfCancelled(signal);
   const onAbort = () => {
     void client.cancel();
@@ -441,9 +465,9 @@ async function runCleanup(
  */
 async function executeWithClient<R>(
   client: ClientLike,
-  run: (client: ClientLike) => Promise<R[]>,
+  run: (client: ClientLike) => Promise<R>,
   options: ExecutionOptions
-): Promise<R | undefined> {
+): Promise<R> {
   const { forceReadonly, statementTimeoutSeconds, signal, cleanup } = options;
   const { begin, end } = transactionStatements(forceReadonly);
   // node-postgres runs in autocommit, so a transaction is opened explicitly
@@ -462,10 +486,9 @@ async function executeWithClient<R>(
       await client.query(`SET statement_timeout = ${statementTimeoutSeconds * 1000}`);
     }
 
-    const results = await runUserQuery(client, run, signal, () => {
+    const result = await runUserQuery(client, run, signal, () => {
       queryStartedAt = performance.now();
     });
-    const result = results.at(-1);
 
     await client.query(end);
     transactionStarted = false;
@@ -634,8 +657,9 @@ export interface SqlDriverOptions {
 }
 
 /**
- * An executor bound to one checked-out client, so its queries run inside the call's transaction. The transaction
- * already decides read-only and the cleanup, so it ignores both arguments.
+ * An executor bound to one checked-out client, so its queries run inside the call's transaction, and the one place a
+ * query's last result is shaped. The transaction already decides read-only, so `forceReadonly` is ignored; `cleanup`
+ * and `transform` have no meaning inside it and throw.
  */
 class ClientExecutor implements SqlExecutor {
   readonly pool: DbConnPool | undefined;
@@ -646,7 +670,13 @@ class ClientExecutor implements SqlExecutor {
     this.pool = pool;
   }
 
-  async executeResultSet(query: string, params?: readonly unknown[] | null): Promise<ResultSet> {
+  async executeResultSet(
+    query: string,
+    params: readonly unknown[] | null = null,
+    _forceReadonly = false,
+    options: QueryOptions = {}
+  ): Promise<ResultSet> {
+    rejectCallOptions(options);
     const last = (
       await (params && params.length > 0 ? this.#client.query(query, params) : this.#client.query(query))
     ).at(-1);
@@ -656,20 +686,27 @@ class ClientExecutor implements SqlExecutor {
     };
   }
 
-  async executeTable(query: string): Promise<Table> {
-    return toTable((await this.#client.queryArrays(query)).at(-1));
+  async executeTable(query: string, _forceReadonly = false, options: TableOptions = {}): Promise<Table> {
+    rejectCallOptions(options);
+    const last = (await this.#client.queryArrays(query)).at(-1);
+    return {
+      columns: last ? last.fields.map((field) => ({ name: field.name, typeOid: field.dataTypeID })) : [],
+      rows: last ? last.rows : [],
+    };
   }
 }
 
-function toTable(last: ArrayResultLike | undefined): Table {
-  return {
-    columns: last ? last.fields.map((field) => ({ name: field.name, typeOid: field.dataTypeID })) : [],
-    rows: last ? last.rows : [],
-  };
+function rejectCallOptions(options: TableOptions): void {
+  if (options.cleanup !== undefined) {
+    throw new Error('cleanup is not supported inside a transaction');
+  }
+  if (options.transform !== undefined) {
+    throw new Error('transform is not supported inside a transaction');
+  }
 }
 
 /** Adapter that runs queries through a DbConnPool and returns row objects. */
-export class SqlDriver {
+export class SqlDriver implements SqlExecutor {
   conn?: DbConnPool;
   readonly engineUrl: string | undefined;
   readonly signal: AbortSignal | undefined;
@@ -708,15 +745,7 @@ export class SqlDriver {
     forceReadonly = false,
     options: QueryOptions = {}
   ): Promise<ResultSet> {
-    const last = await this.#execute(
-      (client) => (params && params.length > 0 ? client.query(query, params) : client.query(query)),
-      forceReadonly,
-      options
-    );
-    return {
-      columns: last ? last.fields.map((field) => field.name) : [],
-      rows: last ? last.rows : [],
-    };
+    return await this.#execute((tx) => tx.executeResultSet(query, params), forceReadonly, options);
   }
 
   /** Like executeResultSet without parameters, with rows as arrays so duplicate column names keep every value. */
@@ -725,28 +754,47 @@ export class SqlDriver {
     forceReadonly = false,
     { transform, ...options }: TableOptions = {}
   ): Promise<Table> {
-    const table = await this.#execute(
-      async (client) => {
-        const result = toTable((await client.queryArrays(query)).at(-1));
-        return [transform ? await transform(result, new ClientExecutor(client, this.conn)) : result];
-      },
-      forceReadonly,
-      options
-    );
-    return table ?? toTable(undefined);
+    // Wrapped here, after #execute has classified the original error: a wrapper thrown inside would count as a
+    // connection failure and close the connection.
+    let transformFailed = false;
+    try {
+      return await this.#execute(
+        async (tx) => {
+          const table = await tx.executeTable(query);
+          if (!transform) {
+            return table;
+          }
+          try {
+            return await transform(table, tx);
+          } catch (error) {
+            transformFailed = true;
+            throw error;
+          }
+        },
+        forceReadonly,
+        options
+      );
+    } catch (error) {
+      if (transformFailed && isStatementError(error)) {
+        throw new Error(`The statement was rolled back because a query run after it failed: ${errorMessage(error)}`, {
+          cause: error,
+        });
+      }
+      throw error;
+    }
   }
 
   async #execute<R>(
-    run: (client: ClientLike) => Promise<R[]>,
+    run: (tx: ClientExecutor) => Promise<R>,
     forceReadonly: boolean,
     options: QueryOptions = {}
-  ): Promise<R | undefined> {
+  ): Promise<R> {
     // Checking before connecting avoids opening a connection for a call that is already cancelled.
     throwIfCancelled(this.signal);
     const conn = this.conn ?? this.connect();
     const client = await this.#checkout(conn);
     try {
-      const result = await executeWithClient(client, run, {
+      const result = await executeWithClient(client, (c) => run(new ClientExecutor(c, conn)), {
         ...options,
         forceReadonly,
         statementTimeoutSeconds: this.statementTimeoutSeconds,

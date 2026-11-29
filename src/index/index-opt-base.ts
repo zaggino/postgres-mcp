@@ -45,7 +45,7 @@ function toWorkloadQuery(row: Row): WorkloadQuery | null {
   };
 }
 
-/** A validated workload query: its (lowercased) text, parsed statement and weight. */
+/** A validated workload query: its text, parsed statement and weight. */
 export type QueryWeight = readonly [query: string, stmt: AstNode, weight: number];
 
 /** The chosen indexes and the cost of the workload with them. */
@@ -309,11 +309,11 @@ export abstract class IndexTuningBase {
       if (entry.query === '') {
         continue;
       }
-      // The whole workload SQL is lowercased
-      const loweredQuery = entry.query.trim().toLowerCase();
+      // Keep the text as written: literals and quoted identifiers are case-sensitive
+      const trimmedQuery = entry.query.trim();
 
       // Replace parameter placeholders with dummy values
-      const queryText = await this.sqlBindParams.replaceParameters(loweredQuery);
+      const queryText = await this.sqlBindParams.replaceParameters(trimmedQuery);
 
       const { stmts } = await parseSql(queryText);
       const stmt = AstNode.from(stmts[0]?.stmt);

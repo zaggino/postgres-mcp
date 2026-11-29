@@ -192,7 +192,8 @@ export async function readPgStatStatements<T>(
 export const HYPOPG_RESET = 'SELECT hypopg_reset()';
 
 // In restricted mode a hypopg function is called by name, written out or as a Unicode-escaped identifier (U&"..."),
-// so matching both finds those calls. SQL text that ts_stat or ts_rewrite runs escapes it (see docs/TODO.md).
+// so matching both finds those calls. A view that calls one, or SQL text that ts_stat or ts_rewrite runs, escapes it
+// (see docs/TODO.md).
 const HYPOPG_CALL = /hypopg|u&"/iu;
 
 /**

@@ -965,13 +965,34 @@ test('greedy enumeration stops at the minimum time improvement', async () => {
 test('greedy enumeration of a workload the planner costs at zero recommends no index', async () => {
   const dta = createAdvisor();
   vi.spyOn(dta, 'evaluateConfigurationCost').mockResolvedValue(0);
-  vi.spyOn(dta, 'estimateIndexSize').mockResolvedValue(1024);
   vi.spyOn(dta, 'estimateTableSize').mockResolvedValue(1024 * 1024);
 
   const queries = [await queryWeight('SELECT * FROM test_table WHERE col1 = 1')];
   const candidates = new Set([new IndexRecommendation('test_table', ['col1'])]);
 
   await expect(dta.enumerateGreedy(queries, new Set(), 0, candidates)).resolves.toEqual([new Set(), 0]);
+});
+
+test('greedy enumeration recommends an index that brings the workload cost to zero and stops there', async () => {
+  const dta = createAdvisor();
+  vi.spyOn(dta, 'checkTime').mockReturnValue(false);
+  const toZero = new IndexRecommendation('test_table', ['col1']);
+  const toHalf = new IndexRecommendation('test_table', ['col2']);
+  vi.spyOn(dta, 'evaluateConfigurationCost').mockImplementation((_queries, config) => {
+    if (config.includes(toZero.indexDefinition)) {
+      return Promise.resolve(0);
+    }
+    return Promise.resolve(config.includes(toHalf.indexDefinition) ? 50 : 100);
+  });
+  vi.spyOn(dta, 'estimateIndexSize').mockResolvedValue(1024);
+  vi.spyOn(dta, 'estimateTableSize').mockResolvedValue(1024 * 1024);
+
+  const queries = [await queryWeight('SELECT * FROM test_table WHERE col1 = 1')];
+
+  await expect(dta.enumerateGreedy(queries, new Set(), 100, new Set([toZero, toHalf]))).resolves.toEqual([
+    new Set([toZero]),
+    0,
+  ]);
 });
 
 test('a workload the planner costs at zero is reported with a zero base cost', async () => {

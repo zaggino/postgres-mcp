@@ -13,7 +13,7 @@ import type { Identifier } from './literal.ts';
 import { paramSqlToQuery } from './literal.ts';
 import type { RawStmtJson } from './pg-ast.ts';
 import { asWrappedNode, parseSql, SqlParseError } from './pg-ast.ts';
-import type { DbConnPool, QueryOptions, ResultSet, Row, Table } from './sql-driver.ts';
+import type { DbConnPool, QueryOptions, ResultSet, Row, SqlExecutor, Table, TableOptions } from './sql-driver.ts';
 import { QueryTimeoutError } from './sql-driver.ts';
 
 const PG_CATALOG_PATTERN = /^pg_catalog\.(?<name>.+)$/u;
@@ -30,28 +30,8 @@ export class RestrictedQueryTimeoutError extends QueryTimeoutError {
   }
 }
 
-/** What SafeSqlDriver wraps; a SqlDriver satisfies it. */
-export interface SqlExecutor {
-  /** The connection pool behind the executor, when it has one; keys per-connection caches. */
-  readonly pool?: DbConnPool;
-  /** The last statement's columns and rows; no columns means it returned no result set. */
-  executeResultSet: (
-    query: string,
-    params?: readonly unknown[] | null,
-    forceReadonly?: boolean,
-    options?: QueryOptions
-  ) => Promise<ResultSet>;
-  /** Like executeResultSet without parameters, with rows as arrays so duplicate column names keep every value. */
-  executeTable: (query: string, forceReadonly?: boolean, options?: QueryOptions) => Promise<Table>;
-}
-
-/**
- * The key of a per-connection cache: the executor's pool; an executor without a pool is its own key. Read it after
- * the first query too: a driver built from a URL creates its pool lazily.
- */
-export function poolCacheKey(executor: SqlExecutor): DbConnPool | SqlExecutor {
-  return executor.pool ?? executor;
-}
+export type { SqlExecutor } from './sql-driver.ts';
+export { poolCacheKey } from './sql-driver.ts';
 
 /** The rows of the last statement's result; empty when it returned no rows or no result set. */
 export async function queryRows(executor: SqlExecutor, query: string, options?: QueryOptions): Promise<Row[]> {
@@ -277,9 +257,21 @@ export class SafeSqlDriver implements SqlExecutor {
     );
   }
 
-  async executeTable(query: string, _forceReadonly = true, options: QueryOptions = {}): Promise<Table> {
+  // The transform's own queries run through a SafeSqlDriver too, so they are validated and prefixed.
+  async executeTable(
+    query: string,
+    _forceReadonly = true,
+    { transform, ...options }: TableOptions = {}
+  ): Promise<Table> {
     return await this.#restricted(query, options, (prefixed, checkedOptions) =>
-      this.sqlDriver.executeTable(prefixed, true, checkedOptions)
+      this.sqlDriver.executeTable(
+        prefixed,
+        true,
+        // The outer #restricted maps the timeout, so the nested SafeSqlDriver's errors need no mapping.
+        transform
+          ? { ...checkedOptions, transform: (table, executor) => transform(table, new SafeSqlDriver(executor)) }
+          : checkedOptions
+      )
     );
   }
 

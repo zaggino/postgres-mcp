@@ -1,11 +1,13 @@
+import { CallToolResultSchema } from '@modelcontextprotocol/sdk/types.js';
 import { expect, it as test } from 'vitest';
 
 import { createServer } from '../../src/server.ts';
 import { decodeArrayColumns } from '../../src/sql/array-types.ts';
+import { AccessMode } from '../../src/sql/driver-factory.ts';
 import { SafeSqlDriver } from '../../src/sql/safe-sql.ts';
 import { QueryCancelledError } from '../../src/sql/sql-driver.ts';
 import { fakeExecutor } from '../support/fake-executor.ts';
-import { arrayRowsResult, noRowsResult, rowsResult } from '../support/fake-pool.ts';
+import { arrayRowsResult, databaseError, noRowsResult, rowsResult } from '../support/fake-pool.ts';
 import type { QueryHandler } from '../support/fake-pool.ts';
 import { callToolText, connectClient } from '../support/mcp-client.ts';
 import { createTestRegistry } from '../support/registry.ts';
@@ -25,12 +27,14 @@ function handlerWith(lookup: QueryHandler): QueryHandler {
   };
 }
 
-async function run(handler: QueryHandler) {
-  const { registry, fakes } = createTestRegistry(['a'], { handler });
+async function run(handler: QueryHandler, accessMode?: AccessMode) {
+  const { registry, fakes } = createTestRegistry(['a'], { handler, accessMode });
   const client = await connectClient(createServer(registry));
-  const call = () =>
-    callToolText(client, 'execute_sql', { database: 'a', sql: "SELECT ARRAY['a','b']::vt_enum[] AS v" });
-  return { call, fakes };
+  const sql = "SELECT ARRAY['a','b']::vt_enum[] AS v";
+  const call = () => callToolText(client, 'execute_sql', { database: 'a', sql });
+  const callResult = async () =>
+    CallToolResultSchema.parse(await client.callTool({ name: 'execute_sql', arguments: { database: 'a', sql } }));
+  return { call, callResult, fakes };
 }
 
 test('execute_sql returns an array column pg cannot parse as a JSON array, and looks the type up once per pool', async () => {
@@ -46,14 +50,41 @@ test('execute_sql returns an array column pg cannot parse as a JSON array, and l
   expect(fakes.get('a')?.queries.filter((query) => isLookup(query.text))).toHaveLength(1);
 });
 
-test('execute_sql keeps the array text and still succeeds when the type lookup fails', async () => {
-  const { call } = await run(
+test('a failed array-type lookup rolls back the execute_sql statement', async () => {
+  const { callResult, fakes } = await run(
     handlerWith(() => {
-      throw new Error('permission denied for table pg_type');
+      throw databaseError('permission denied for table pg_type', '42501');
     })
   );
 
-  expect(JSON.parse(await call())).toEqual([{ v: '{a,b}' }, { v: null }]);
+  const result = await callResult();
+  expect(result.isError).toBe(true);
+  expect(JSON.stringify(result.content)).toContain('The statement was rolled back');
+  expect(JSON.stringify(result.content)).toContain('permission denied for table pg_type');
+
+  const sent = fakes.get('a')?.queries.map((query) => query.text) ?? [];
+  const statement = sent.findIndex((text) => text.includes('vt_enum'));
+  const lookup = sent.findIndex(isLookup);
+  expect(statement).toBeGreaterThan(sent.indexOf('BEGIN'));
+  expect(lookup).toBeGreaterThan(statement);
+  expect(sent.at(-1)).toBe('ROLLBACK');
+  expect(sent).not.toContain('COMMIT');
+  expect(fakes.get('a')?.releases.at(-1)).toBe(false);
+});
+
+test('a malformed array-type lookup row rolls back the statement and keeps the connection', async () => {
+  const { callResult, fakes } = await run(
+    handlerWith(() => [rowsResult([{ oid: ARRAY_OID, element_oid: ELEMENT_OID }])])
+  );
+
+  const result = await callResult();
+
+  expect(result.isError).toBe(true);
+  expect(JSON.stringify(result.content)).toContain('The statement was rolled back');
+  const sent = fakes.get('a')?.queries.map((query) => query.text) ?? [];
+  expect(sent.at(-1)).toBe('ROLLBACK');
+  expect(sent).not.toContain('COMMIT');
+  expect(fakes.get('a')?.releases.at(-1)).toBe(false);
 });
 
 test('the array type lookup passes restricted mode', async () => {
@@ -62,9 +93,21 @@ test('the array type lookup passes restricted mode', async () => {
   );
   const table = { columns: [{ name: 'v', typeOid: ARRAY_OID }], rows: [['{x;y}']] };
 
-  const decoded = await decodeArrayColumns(new SafeSqlDriver(executor), table);
+  const decoded = await decodeArrayColumns(table, new SafeSqlDriver(executor));
 
   expect(decoded.rows).toEqual([[['x', 'y']]]);
+});
+
+test('restricted execute_sql runs the array type lookup through restricted-mode validation', async () => {
+  const { call, fakes } = await run(
+    handlerWith(() => [rowsResult([{ oid: ARRAY_OID, element_oid: ELEMENT_OID, delimiter: ',' }])]),
+    AccessMode.RESTRICTED
+  );
+
+  await call();
+
+  const lookup = fakes.get('a')?.queries.find((query) => isLookup(query.text));
+  expect(lookup?.text.startsWith('/* postgres-mcp */')).toBe(true);
 });
 
 test('execute_sql fails with the cancellation when the call is cancelled during the type lookup', async () => {

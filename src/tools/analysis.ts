@@ -70,8 +70,10 @@ function uniqueColumnKeys(names: readonly string[]): string[] {
 }
 
 export async function executeSql(sqlDriver: SqlExecutor, sql: string): Promise<CallToolResult> {
-  const table = await sqlDriver.executeTable(sql, false, await hypopgResetOptions(sqlDriver, sql));
-  const { columns, rows } = await decodeArrayColumns(sqlDriver, table);
+  const { columns, rows } = await sqlDriver.executeTable(sql, false, {
+    ...(await hypopgResetOptions(sqlDriver, sql)),
+    transform: decodeArrayColumns,
+  });
   if (columns.length === 0) {
     return formatTextResponse('No results');
   }

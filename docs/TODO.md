@@ -265,10 +265,6 @@ The per-sequence `SELECT … FROM <sequence>` in `src/database-health/sequence-h
 
 `ClientLike` has `query` (object rows) and `queryArrays` (array rows, `execute_sql` only), with `QueryResultLike`/`ArrayResultLike` and a fake pool that tells the shapes apart (`tests/support/fake-pool.ts`). Make pg array row mode the only wire representation: `executeTable` becomes the one primitive and `executeResultSet` builds object rows from it (last duplicate wins, as pg does), which removes `queryArrays`, `QueryResultLike` and the shape sniffing in the fake pool. Not tagged breaking.
 
-## 2026-11-28 · Major · Bug · A failed array-type lookup reports an error for a committed `execute_sql` write
-
-`decodeArrayColumns` (`src/sql/array-types.ts`) runs its `pg_type` lookup after `executeTable` has committed the statement, and rethrows a cancellation or timeout of that lookup. An unrestricted `INSERT ... RETURNING my_enum[]` that commits and then has its lookup cancelled or timed out returns `isError`, although the write happened, so a caller may retry it. Run the lookup on the same client before COMMIT (a post-query hook in `executeWithClient` in `src/sql/sql-driver.ts`), so an error always means nothing committed.
-
 ## 2026-11-28 · Minor · Feature · Object listings omit `MAINTAIN` and column-level privileges
 
 The `privileges` arrays in `src/tools/objects.ts` come from `has_table_privilege` on the relation for a fixed list of privileges. `MAINTAIN` (PostgreSQL 17) is left out because older servers reject it, and a role whose only grants are on columns gets `[]` although it can read those columns. Add `MAINTAIN` when the server is 17 or later (`getPostgresVersion` in `src/sql/extension-utils.ts`), and report column-level grants, for example as a per-column `privileges` array in `get_object_details`.
@@ -300,3 +296,15 @@ AWS RDS, Aurora and the community support PostgreSQL 18, but `ALL_VERSIONS` in `
 ## 2026-11-29 · Minor · Bug · `hypopg_reset()` may leave real indexes hidden
 
 `hypopg_hide_index` and `hypopg_unhide_index` are allowlisted, so `execute_sql` can hide a real index from the planner on its connection. The `hypopg_reset()` cleanup that `execute_sql` and the explain tool run is believed to drop only hypothetical indexes, not the hidden list, which `hypopg_unhide_all_indexes()` clears; not verified against the hypopg version the tests build. If so, a hidden index stays hidden on the pooled connection, and later plans and the index advisor ignore an index that exists. Check it with an integration test, and if it holds, run `hypopg_unhide_all_indexes()` in the cleanup too (allowlisting it).
+
+## 2026-11-29 · Minor · Bug · A failed array-type lookup can still follow a COMMIT the SQL issued itself
+
+In unrestricted mode, SQL that ends its own transaction (`COMMIT; SELECT ...`) has its later statements and the array-type lookup (`decodeArrayColumns`, run as `executeTable`'s transform in `src/sql/sql-driver.ts`) run outside the call's transaction, so a cancelled or timed-out lookup returns `isError` after a committed write. Remedy idea: report such a failure as the undecoded result with a warning when the transaction is no longer open. `pg` exposes no flag for that; a `SELECT txid_current_if_assigned()` or tracking the `ReadyForQuery` status would be needed.
+
+## 2026-11-29 · Minor · Refactor · One transaction primitive on SqlExecutor
+
+`executeTable`'s `transform` (`TableOptions` in `src/sql/sql-driver.ts`) is a one-caller hook for "run more queries in the call's transaction". A `SqlExecutor.transaction(fn, forceReadonly?, options?)` that hands `fn` the client-bound executor (wrapped in a `SafeSqlDriver` in restricted mode) would make `executeResultSet`/`executeTable` one-liners over it, let `execute_sql` call `decodeArrayColumns` itself, and remove `TableOptions`. The call's own statement would then be validated after `BEGIN` too (the transform's queries already are).
+
+## 2026-11-29 · Minor · Refactor · Transform failures are classified by error identity
+
+`SqlDriver.executeTable` in `src/sql/sql-driver.ts` decides whether a failed `transform` lost the connection by asking `ClientExecutor.threw(error)`, which looks the error object up in a `WeakSet` of what the client threw; `failureKind` and `mapExecutionError` then special-case `TransformError`. This holds only while the client's error object reaches the transform's `catch` unchanged: a transform or wrapper that rethrows it as a new error with `{ cause }` turns a lost socket into a kept connection and a pool marked reachable, and no test pins it. Either record the client's last failure on `ClientExecutor` and give `TransformError` a precomputed failure kind, or wrap what a `ClientLike` throws that is neither a `pg.DatabaseError` nor a cancellation in a `ConnectionLostError` at checkout, so `failureKind` is purely type-based (this fits "One transaction primitive on SqlExecutor").

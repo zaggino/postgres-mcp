@@ -309,11 +309,8 @@ export abstract class IndexTuningBase {
       if (entry.query === '') {
         continue;
       }
-      // Keep the text as written: literals and quoted identifiers are case-sensitive
-      const trimmedQuery = entry.query.trim();
-
       // Replace parameter placeholders with dummy values
-      const queryText = await this.sqlBindParams.replaceParameters(trimmedQuery);
+      const queryText = await this.sqlBindParams.replaceParameters(entry.query.trim());
 
       const { stmts } = await parseSql(queryText);
       const stmt = AstNode.from(stmts[0]?.stmt);

@@ -105,16 +105,16 @@ test('columns inside bare SQL/JSON structs are collected', async () => {
   });
 });
 
-const INT8 = { data_type: 'bigint', type_schema: 'pg_catalog', type_name: 'int8' };
-const FLOAT8 = { data_type: 'double precision', type_schema: 'pg_catalog', type_name: 'float8' };
-const TEXT = { data_type: 'text', type_schema: 'pg_catalog', type_name: 'text' };
+const INT8 = { type_schema: 'pg_catalog', type_name: 'int8' };
+const FLOAT8 = { type_schema: 'pg_catalog', type_name: 'float8' };
+const TEXT = { type_schema: 'pg_catalog', type_name: 'text' };
 
 test('a pg_stats integer beyond 2^53 is bound with every digit and cast to its type', async () => {
   const bind = new SqlBindParams(
     statsDriver({ ...INT8, common_vals: '{9007199254740993}', common_freqs: [0.5], histogram_bounds: null })
   );
   await expect(bind.replaceParameters('SELECT id FROM t WHERE t.id BETWEEN $1 AND $2')).resolves.toBe(
-    `SELECT id FROM t WHERE t.id between '8556839292003944'::"pg_catalog"."int8" and '9457559217478042'::"pg_catalog"."int8"`
+    `SELECT id FROM t WHERE t.id BETWEEN '8556839292003944'::"pg_catalog"."int8" AND '9457559217478042'::"pg_catalog"."int8"`
   );
 });
 
@@ -133,7 +133,7 @@ test('a NULL most common value is never written; the most frequent non-null valu
   );
   const result = await bind.replaceParameters('SELECT id FROM t WHERE t.n BETWEEN $1 AND $2');
 
-  expect(result).toBe(`SELECT id FROM t WHERE t.n between '950'::"pg_catalog"."int8" and '1050'::"pg_catalog"."int8"`);
+  expect(result).toBe(`SELECT id FROM t WHERE t.n BETWEEN '950'::"pg_catalog"."int8" AND '1050'::"pg_catalog"."int8"`);
 });
 
 test('a quoted array element containing a comma is one literal', async () => {
@@ -151,7 +151,7 @@ test('mismatched common value frequencies still bound from the first common valu
   );
   const result = await bind.replaceParameters('SELECT id FROM t WHERE t.n BETWEEN $1 AND $2');
 
-  expect(result).toBe(`SELECT id FROM t WHERE t.n between '950'::"pg_catalog"."int8" and '1050'::"pg_catalog"."int8"`);
+  expect(result).toBe(`SELECT id FROM t WHERE t.n BETWEEN '950'::"pg_catalog"."int8" AND '1050'::"pg_catalog"."int8"`);
 });
 
 test('a quote in a pg_stats text value cannot end the bound string literal', async () => {
@@ -170,7 +170,7 @@ test('a BETWEEN on $1 and $2 does not rewrite the prefix of $10', async () => {
 
   const result = await bind.replaceParameters('SELECT * FROM t WHERE a BETWEEN $1 AND $2 AND b = $10');
 
-  expect(result).toBe('SELECT * FROM t WHERE a between 10 and 100 AND b = 44');
+  expect(result).toBe('SELECT * FROM t WHERE a BETWEEN 10 AND 100 AND b = 44');
 });
 
 test('a column name with regex metacharacters is identified', () => {
@@ -197,7 +197,7 @@ test('a non-ASCII column in a BETWEEN is resolved to its statistics', async () =
 
   const result = await bind.replaceParameters('SELECT * FROM t WHERE größe BETWEEN $1 AND $2');
 
-  expect(result).toBe(`SELECT * FROM t WHERE größe between '950'::"pg_catalog"."int8" and '1050'::"pg_catalog"."int8"`);
+  expect(result).toBe(`SELECT * FROM t WHERE größe BETWEEN '950'::"pg_catalog"."int8" AND '1050'::"pg_catalog"."int8"`);
 });
 
 test('a BETWEEN column written in upper case is resolved to its statistics', async () => {
@@ -212,5 +212,58 @@ test('a BETWEEN column written in upper case is resolved to its statistics', asy
 
   const result = await bind.replaceParameters('SELECT * FROM t WHERE AGE BETWEEN $1 AND $2');
 
-  expect(result).toBe(`SELECT * FROM t WHERE AGE between '950'::"pg_catalog"."int8" and '1050'::"pg_catalog"."int8"`);
+  expect(result).toBe(`SELECT * FROM t WHERE AGE BETWEEN '950'::"pg_catalog"."int8" AND '1050'::"pg_catalog"."int8"`);
+});
+
+test('an int2 BETWEEN bound is clamped to the type range', async () => {
+  const bind = new SqlBindParams(
+    statsDriver({
+      type_schema: 'pg_catalog',
+      type_name: 'int2',
+      common_vals: '{32767}',
+      common_freqs: [0.5],
+      histogram_bounds: null,
+    })
+  );
+
+  const result = await bind.replaceParameters('SELECT * FROM t WHERE t.n BETWEEN $1 AND $2');
+
+  expect(result).toBe(
+    `SELECT * FROM t WHERE t.n BETWEEN '31129'::"pg_catalog"."int2" AND '32767'::"pg_catalog"."int2"`
+  );
+});
+
+test('a statistics value containing a placeholder is not rescanned', async () => {
+  const bind = new SqlBindParams(
+    statsDriver({ ...TEXT, common_vals: '{a$5b}', common_freqs: [0.5], histogram_bounds: null })
+  );
+
+  const result = await bind.replaceParameters('SELECT * FROM t WHERE t.name BETWEEN $1 AND $2 AND t.id = $3');
+
+  expect(result.split(`'a$5b'::"pg_catalog"."text"`)).toHaveLength(4);
+  expect(result).not.toContain('sample_value');
+});
+
+test('an interval column gets an interval value, typed from its statistics when it has them', async () => {
+  const bind = new SqlBindParams(
+    statsDriver({
+      type_schema: 'pg_catalog',
+      type_name: 'interval',
+      common_vals: '{"1 day","3 days"}',
+      common_freqs: [0.6, 0.4],
+      histogram_bounds: null,
+    })
+  );
+
+  await expect(bind.replaceParameters('SELECT * FROM t WHERE t.span = $1')).resolves.toBe(
+    `SELECT * FROM t WHERE t.span = '1 day'::"pg_catalog"."interval"`
+  );
+});
+
+test('BETWEEN and AND keep the case and spacing they were written in', async () => {
+  const bind = new SqlBindParams(noDatabase);
+
+  const result = await bind.replaceParameters('SELECT * FROM t WHERE a BETWEEN  $1\n  AND $2');
+
+  expect(result).toBe('SELECT * FROM t WHERE a BETWEEN  10\n  AND 100');
 });

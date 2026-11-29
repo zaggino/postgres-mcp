@@ -72,7 +72,7 @@ The `main` environment that `.github/workflows/release-please.yml` publishes fro
 
 ## 2026-11-26 · Minor · Tests · Index advisor integration tests can mask a regression
 
-`tests/integration/dta-calc.test.ts` skips when no recommendation is produced and retries twice, so a regression that stops recommendations can pass.
+`tests/integration/dta-calc.test.ts` skips when no recommendation is produced and retries twice, so a regression that stops recommendations can pass. The join-order-benchmark test now gets no recommendations and skips: it only produced them while the advisor lowercased workload SQL, which turned its literals into values matching no rows; its predicates need to be selective.
 
 ## 2026-11-26 · Minor · Tooling · `promise-function-async` and `strict-boolean-expressions` are switched off
 
@@ -169,7 +169,7 @@ About 30 `logLine` calls in `src/` (the SQL driver, index advisor, bind paramete
 
 ## 2026-11-27 · Minor · Refactor · Replace the Python-imitating helpers
 
-Several helpers exist only to reproduce Python's output or semantics: `pyTypeName` in `src/py-format.ts` (`<class 'dict'>` in the EXPLAIN result checks in `src/explain/explain-plan.ts`), `pyLog` and `pyDivide` in `src/index/dta-calc.ts`, and `pyFloatStr` (now unused; delete it). Replace `pyTypeName` with plain messages such as "expected a JSON array from EXPLAIN", and replace the arithmetic helpers with plain JavaScript where the Python error cases cannot occur.
+Several helpers exist only to reproduce Python's output or semantics: `pyTypeName` in `src/py-format.ts` (`<class 'dict'>` in the EXPLAIN result checks in `src/explain/explain-plan.ts`), `pyLog` and `pyDivide` in `src/index/dta-calc.ts`. Replace `pyTypeName` with plain messages such as "expected a JSON array from EXPLAIN", and replace the arithmetic helpers with plain JavaScript where the Python error cases cannot occur.
 
 ## 2026-11-27 · Minor · Docs · Code comments cite upstream as the reason for behaviour
 
@@ -255,4 +255,12 @@ Each call sends its session settings (`statement_timeout`, and in restricted mod
 
 ## 2026-11-29 · Minor · Bug · The advisor's table size ignores the table's schema
 
-`getTableSize` in `src/index/index-opt-base.ts` looks up `to_regclass` with the bare `relname` the column collectors return (`DatabaseTuningAdvisor` in `src/index/dta-calc.ts`), so a workload table outside the connection's `search_path`, or a schema-qualified one that shares its name with another table, gets NULL or the wrong table's size. The advisor then falls back to the row-count estimate or the 10 MB default. Carry the schema through the collectors to the size lookup.
+`getTableSize` in `src/index/index-opt-base.ts` looks up `to_regclass` with the bare `relname` the column collectors return (`DatabaseTuningAdvisor` in `src/index/dta-calc.ts`), so a workload table outside the connection's `search_path`, or a schema-qualified one that shares its name with another table, gets NULL or the wrong table's size. The advisor then falls back to the row-count estimate or the 10 MB default. Carry the schema through the collectors to the size lookup. `STATS_QUERY` in `src/sql/bind-params.ts` filters `pg_stats` by table name only, so with two schemas holding the same table name an arbitrary one's statistics and type are used.
+
+## 2026-11-29 · Minor · Refactor · Bind parameters from the parse tree instead of regexes
+
+`SqlBindParams` (`src/sql/bind-params.ts`) parses the query but binds `$n` by regex over the text (identifier classes, escaping, clause scanning, case folding). A visitor over `ParamRef` nodes (with `location`, a UTF-8 byte offset to map to a string index) and their `A_Expr`/`BETWEEN`/`IN` parents would give table, column and operator per parameter, delete the regex layer, and fix `IN ($1, $2)`, whose parameters never match a column today (`precedingContext` cuts at `(` and `,`) and always get a generic value.
+
+## 2026-11-29 · Minor · Tests · SqlBindParams tests spy on its internals
+
+The `replace parameters` tests in `tests/unit/index/dta-calc.test.ts` spy on `extractStmtColumns`/`identifyParameterColumn`/`getColumnStatistics` and hand-build `ColumnStats`; move them to `tests/unit/sql/bind-params.test.ts` on the `statsDriver` seam and make those methods private.

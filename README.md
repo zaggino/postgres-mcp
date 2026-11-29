@@ -22,7 +22,7 @@ The fork no longer tracks upstream and fixes inherited defects as it finds them.
 - `execute_sql` resets hypothetical indexes (`hypopg_reset()`) on its connection after a call whose SQL names a hypopg function, so they last for that call only; upstream left them on the pooled connection, where later plans could use them.
 - Index recommendation results have no advisor debug trace; upstream adds `_langfuse_trace` unless `POSTGRES_MCP_INCLUDE_LANGFUSE_TRACE=false`.
 - The experimental LLM index tuning method (`method="llm"`) is not included. `method` accepts only `"dta"`.
-- Restricted mode runs statements in an enforced read-only transaction.
+- Restricted mode runs statements in an enforced read-only transaction. It also sets `standard_conforming_strings = on` in every call's session, so a role or database that turns it off cannot make Postgres read a string literal differently from the validator.
 - The default access mode is `restricted`. Upstream defaults to `unrestricted`.
 - SQL is parsed with the PostgreSQL 18 grammar (`libpg-query`) instead of the PostgreSQL 17 grammar (pglast).
 - Sample values taken from table statistics are quoted as literals when the index advisor fills query parameters. Upstream inserted them into the SQL unescaped.

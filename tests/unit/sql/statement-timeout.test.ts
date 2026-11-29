@@ -31,12 +31,15 @@ function issued(fake: ReturnType<typeof createFakePool>): string[] {
   return fake.queries.map((q) => q.text).slice(1);
 }
 
-test('restricted mode sets a 30 second server-side statement_timeout right after BEGIN', async () => {
+test('restricted mode sets a 30 second statement_timeout and standard_conforming_strings in one statement right after BEGIN', async () => {
   const { fake, conn } = setup();
 
   await queryRows(getSqlDriver(AccessMode.RESTRICTED, conn, { statementTimeoutSeconds: 30 }), 'SELECT 1');
 
-  expect(issued(fake).slice(0, 2)).toEqual(['BEGIN TRANSACTION READ ONLY', 'SET statement_timeout = 30000']);
+  expect(issued(fake).slice(0, 2)).toEqual([
+    'BEGIN TRANSACTION READ ONLY',
+    'SET statement_timeout = 30000; SET standard_conforming_strings = on',
+  ]);
 });
 
 test('unrestricted mode sets no statement_timeout by default', async () => {

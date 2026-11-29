@@ -396,6 +396,7 @@ export function poolCacheKey(executor: SqlExecutor): DbConnPool | SqlExecutor {
 interface ExecutionOptions extends QueryOptions {
   forceReadonly: boolean;
   statementTimeoutSeconds: number;
+  standardConformingStrings: boolean;
   signal: AbortSignal | undefined;
 }
 
@@ -487,7 +488,7 @@ async function executeWithClient<R>(
   run: (client: ClientLike) => Promise<R>,
   options: ExecutionOptions
 ): Promise<R> {
-  const { forceReadonly, statementTimeoutSeconds, signal, cleanup } = options;
+  const { forceReadonly, statementTimeoutSeconds, standardConformingStrings, signal, cleanup } = options;
   const { begin, end } = transactionStatements(forceReadonly);
   // node-postgres runs in autocommit, so a transaction is opened explicitly
   // for every query to keep the closing COMMIT/ROLLBACK meaningful.
@@ -498,11 +499,18 @@ async function executeWithClient<R>(
     await client.query(begin);
     transactionStarted = true;
 
+    const sessionSettings: string[] = [];
     if (statementTimeoutSeconds > 0) {
+      sessionSettings.push(`SET statement_timeout = ${statementTimeoutSeconds * 1000}`);
+    }
+    if (standardConformingStrings) {
+      sessionSettings.push('SET standard_conforming_strings = on');
+    }
+    if (sessionSettings.length > 0) {
       // Session-level, not SET LOCAL: SET LOCAL ends with the transaction, so unrestricted SQL such as
       // `COMMIT; SELECT pg_sleep(100)` escaped the limit. A session SET survives a user COMMIT within the call,
-      // and every call re-issues it.
-      await client.query(`SET statement_timeout = ${statementTimeoutSeconds * 1000}`);
+      // and the same holds for standard_conforming_strings. Every call re-issues both.
+      await client.query(sessionSettings.join('; '));
     }
 
     const result = await runUserQuery(client, run, signal, () => {
@@ -673,6 +681,11 @@ export interface SqlDriverOptions {
   signal?: AbortSignal;
   /** Server-side statement_timeout per query; 0 or undefined means none. */
   statementTimeoutSeconds?: number;
+  /**
+   * Set `standard_conforming_strings = on` in every call's session, so the server reads string literals the way
+   * restricted-mode validation parsed them.
+   */
+  standardConformingStrings?: boolean;
 }
 
 /**
@@ -748,9 +761,11 @@ export class SqlDriver implements SqlExecutor {
   readonly engineUrl: string | undefined;
   readonly signal: AbortSignal | undefined;
   readonly statementTimeoutSeconds: number;
+  readonly standardConformingStrings: boolean;
 
-  constructor({ conn, engineUrl, signal, statementTimeoutSeconds }: SqlDriverOptions) {
+  constructor({ conn, engineUrl, signal, statementTimeoutSeconds, standardConformingStrings }: SqlDriverOptions) {
     this.signal = signal;
+    this.standardConformingStrings = standardConformingStrings ?? false;
     this.statementTimeoutSeconds = statementTimeoutSeconds ?? 0;
     if (conn) {
       this.conn = conn;
@@ -822,6 +837,7 @@ export class SqlDriver implements SqlExecutor {
         ...options,
         forceReadonly,
         statementTimeoutSeconds: this.statementTimeoutSeconds,
+        standardConformingStrings: this.standardConformingStrings,
         signal: this.signal,
       });
       conn.markReachable();

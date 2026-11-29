@@ -201,4 +201,34 @@ describeWithPostgres('execute_sql value types', ({ connectionString }) => {
 
     expect(result).toEqual({ text: '[{"a":1,"a_3":2,"a_2":3}]', isError: false });
   });
+
+  test('restricted execute_sql reads backslashes in string literals as the validator does when the role turns standard_conforming_strings off', async () => {
+    if (!admin) {
+      throw new Error('Admin pool was not set up');
+    }
+    // With the setting off Postgres reads backslash-b as a backspace, so without the per-call SET this returns "a" + U+0008.
+    await admin.query('ALTER ROLE postgres SET standard_conforming_strings = off');
+    const restricted = new DatabaseRegistry({
+      accessMode: AccessMode.RESTRICTED,
+      idleMinutes: 0,
+      statementTimeoutSeconds: 30,
+      databases: [{ name: 'app', source: 'cli', uri: { uri: connectionString() } }],
+      servers: [],
+    });
+    const restrictedClient = await connectClient(createServer(restricted));
+    try {
+      const result = toolResult(
+        await restrictedClient.callTool({
+          name: 'execute_sql',
+          arguments: { database: 'app', sql: String.raw`SELECT 'a\b' AS v` },
+        })
+      );
+
+      expect(result).toEqual({ text: String.raw`[{"v":"a\\b"}]`, isError: false });
+    } finally {
+      await restrictedClient.close();
+      await restricted.closeAll();
+      await admin.query('ALTER ROLE postgres RESET standard_conforming_strings');
+    }
+  });
 });

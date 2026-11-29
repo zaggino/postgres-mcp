@@ -269,10 +269,6 @@ The per-sequence `SELECT … FROM <sequence>` in `src/database-health/sequence-h
 
 The `privileges` arrays in `src/tools/objects.ts` come from `has_table_privilege` on the relation for a fixed list of privileges. `MAINTAIN` (PostgreSQL 17) is left out because older servers reject it, and a role whose only grants are on columns gets `[]` although it can read those columns. Add `MAINTAIN` when the server is 17 or later (`getPostgresVersion` in `src/sql/extension-utils.ts`), and report column-level grants, for example as a per-column `privileges` array in `get_object_details`.
 
-## 2026-11-28 · Minor · Security · Restricted-mode parsing assumes `standard_conforming_strings` is on
-
-`SafeSqlDriver` (`src/sql/safe-sql.ts`) validates the parse tree `libpg-query` builds, which reads string literals as if `standard_conforming_strings` were on. If a role or database sets it off, the server reads a backslash in a literal as an escape, so text the validator saw inside a string constant can end up outside it on the server. This applies to every statement and to the `CREATE INDEX` inside `hypopg_create_index`. No working payload is known. Set `standard_conforming_strings = on` in each call's session alongside `statement_timeout` (`executeWithClient` in `src/sql/sql-driver.ts`), or reject backslashes in string constants in restricted mode.
-
 ## 2026-11-28 · Minor · Refactor · The hypothetical index check compares each part and then the whole
 
 `checkHypotheticalIndex` in `src/explain/hypothetical-index.ts` parses a reference `CREATE INDEX i ON t (c)` on every call, compares the table and each column parse against it, and then compares the generated definition with the composition. The last comparison alone already proves hypopg gets exactly the requested index; the per-part comparisons only make the error name the table or the column. Keep only the one-element check per column and compare the definition with `{ relation, accessMethod, elements, including: [], whereClause: undefined, unique: false }`, accepting that some rejections then name the definition instead of the part.

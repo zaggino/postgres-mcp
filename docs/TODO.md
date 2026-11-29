@@ -248,3 +248,7 @@ An unqualified column inside a subquery gets only the subquery's tables as candi
 ## 2026-11-29 · Minor · Bug · The catalog column lookup keys tables by bare name
 
 Collectors drop the schema, so two tables of the same name in different schemas are conflated, and a table outside `search_path` is unknown to `CatalogColumns` (handled only by the single-candidate fallback).
+
+## 2026-11-29 · Minor · Tests · Condition column collector lacks scope tests
+
+`ConditionColumnCollector` (`src/index/condition-column-collector.ts`) has no unit test for three scope cases that `ColumnCollector` covers: a condition on a FROM-subquery alias or WITH name (`WHERE s.id > 5`) must not create a phantom table, a condition column after a subquery in the same scope must still be collected, and a WITH name used inside a nested subquery or shadowing a real table must resolve as in Postgres. A regression in its own scope handling would go unnoticed. Moot if the collectors are merged into one scope-chain walk.

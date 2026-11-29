@@ -962,6 +962,31 @@ test('greedy enumeration stops at the minimum time improvement', async () => {
   expect(higherThresholdIndexes.size).toBe(1);
 });
 
+test('greedy enumeration of a workload the planner costs at zero recommends no index', async () => {
+  const dta = createAdvisor();
+  vi.spyOn(dta, 'evaluateConfigurationCost').mockResolvedValue(0);
+  vi.spyOn(dta, 'estimateIndexSize').mockResolvedValue(1024);
+  vi.spyOn(dta, 'estimateTableSize').mockResolvedValue(1024 * 1024);
+
+  const queries = [await queryWeight('SELECT * FROM test_table WHERE col1 = 1')];
+  const candidates = new Set([new IndexRecommendation('test_table', ['col1'])]);
+
+  await expect(dta.enumerateGreedy(queries, new Set(), 0, candidates)).resolves.toEqual([new Set(), 0]);
+});
+
+test('a workload the planner costs at zero is reported with a zero base cost', async () => {
+  const dta = createAdvisor();
+  vi.spyOn(dta, 'evaluateConfigurationCost').mockResolvedValue(0);
+  vi.spyOn(dta, 'estimateIndexSize').mockResolvedValue(1024);
+
+  const queries = [await queryWeight('SELECT * FROM test_table WHERE col1 = 1')];
+  const config: IndexConfiguration = [new Set([new IndexRecommendation('test_table', ['col1'])]), 0];
+  const [recommendation] = await dta.formatRecommendations(queries, config);
+
+  expect(recommendation?.individualBaseCost).toBe(0);
+  expect(recommendation?.progressiveBaseCost).toBe(0);
+});
+
 test('explain plan diff reports the change from a sequential to an index scan', () => {
   const beforePlan = {
     Plan: {
@@ -1022,20 +1047,4 @@ test('explain plan diff reports the change from a sequential to an index scan', 
 
   expect(ExplainPlanArtifact.createPlanDiff({}, {})).toBeNull();
   expect(ExplainPlanArtifact.createPlanDiff({ NotAPlan: {} }, { NotAPlan: {} })).toBeNull();
-});
-
-test('a workload the planner costs at zero is reported with a zero base cost', async () => {
-  const dta = new DatabaseTuningAdvisor(createDriver(), {
-    budgetMb: 1000,
-    maxRuntimeSeconds: 120,
-  });
-  vi.spyOn(dta, 'evaluateConfigurationCost').mockResolvedValue(0);
-  vi.spyOn(dta, 'estimateIndexSize').mockResolvedValue(1024);
-
-  const queries = [await queryWeight('SELECT * FROM test_table WHERE col1 = 1')];
-  const config: IndexConfiguration = [new Set([new IndexRecommendation('test_table', ['col1'])]), 0];
-  const [recommendation] = await dta.formatRecommendations(queries, config);
-
-  expect(recommendation?.individualBaseCost).toBe(0);
-  expect(recommendation?.progressiveBaseCost).toBe(0);
 });

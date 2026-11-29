@@ -270,6 +270,10 @@ export class DatabaseTuningAdvisor extends IndexTuningBase {
     currentCost: number,
     candidateIndexes: Set<IndexRecommendation>
   ): Promise<IndexConfiguration> {
+    // No index can lower a workload the planner costs at zero (and the relative improvement would divide by it).
+    if (currentCost <= 0) {
+      return [currentIndexes, currentCost];
+    }
     const alpha = this.paretoAlpha;
     const { minTimeImprovement } = this;
 

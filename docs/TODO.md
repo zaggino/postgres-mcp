@@ -300,3 +300,7 @@ AWS RDS, Aurora and the community support PostgreSQL 18, but `ALL_VERSIONS` in `
 ## 2026-11-29 · Minor · Bug · `hypopg_reset()` may leave real indexes hidden
 
 `hypopg_hide_index` and `hypopg_unhide_index` are allowlisted, so `execute_sql` can hide a real index from the planner on its connection. The `hypopg_reset()` cleanup that `execute_sql` and the explain tool run is believed to drop only hypothetical indexes, not the hidden list, which `hypopg_unhide_all_indexes()` clears; not verified against the hypopg version the tests build. If so, a hidden index stays hidden on the pooled connection, and later plans and the index advisor ignore an index that exists. Check it with an integration test, and if it holds, run `hypopg_unhide_all_indexes()` in the cleanup too (allowlisting it).
+
+## 2026-11-29 · Minor · Bug · The index advisor fails when an index brings the workload cost to zero
+
+`enumerateGreedy` in `src/index/dta-calc.ts` scores each candidate with `pyLog(testTime)`, which throws `RangeError('math domain error')` when the planner costs the workload at 0 with that index, so `analyze_workload_indexes` and `analyze_query_indexes` fail instead of recommending it. The zero base cost returns early; a candidate that reaches zero is the remaining case. Treat a zero test cost as the best objective (`Math.log(0)` is `-Infinity`) instead of throwing.

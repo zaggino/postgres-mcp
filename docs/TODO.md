@@ -251,7 +251,7 @@ Replace the tuples with `{ query, stmt, weight }`, `{ indexes, cost }` and `{ qu
 
 ## 2026-11-28 · Minor · Refactor · `SqlExecutor` carries parameters only `SafeSqlDriver` uses
 
-`executeResultSet(query, params?, forceReadonly?, options?)` and `executeTable(query, forceReadonly?)` are the public seam, but only `SafeSqlDriver` passes `params` and `forceReadonly` to its inner driver, and `SafeSqlDriver` ignores the `forceReadonly` it receives. Type `SafeSqlDriver`'s inner driver as the concrete driver contract and shrink the public seam to `executeResultSet(query, options?)` (`options.cleanup` is used by the explain tool) and `executeTable(query, options?)` if the `execute_sql` hypopg entry below takes the cleanup route, else `executeTable(query)`. Also move the static `SafeSqlDriver.executeParamQuery`, which works on any executor, to a free function next to `queryRows`.
+`executeResultSet(query, params?, forceReadonly?, options?)` and `executeTable(query, forceReadonly?, options?)` are the public seam, but only `SafeSqlDriver` passes `params` and `forceReadonly` to its inner driver, and `SafeSqlDriver` ignores the `forceReadonly` it receives. Type `SafeSqlDriver`'s inner driver as the concrete driver contract and shrink the public seam to `executeResultSet(query, options?)` (`options.cleanup` is used by the explain tool) and `executeTable(query, options?)` (`options.cleanup` is used by `execute_sql`). Also move the static `SafeSqlDriver.executeParamQuery`, which works on any executor, to a free function next to `queryRows`.
 
 ## 2026-11-28 · Minor · Bug · One unreadable sequence fails the whole sequence check
 
@@ -289,10 +289,10 @@ The `privileges` arrays in `src/tools/objects.ts` come from `has_table_privilege
 
 `parseIndexStmt`, its field allowlists and `withoutLocations` (parse-tree shape validation used by `src/sql/safe-sql.ts` and `src/explain/hypothetical-index.ts`) sit above the unrelated `IndexDefinition` value class, so the restricted validator imports the value-class module to reach the parser. Move the parser to `src/sql/index-stmt.ts` and leave `IndexDefinition` and `namePart` where they are.
 
-## 2026-11-28 · Minor · Bug · Hypothetical indexes created through `execute_sql` stay on the pooled connection
-
-`hypopg_create_index` is allowlisted, so `execute_sql` can create hypothetical indexes, and nothing resets them: they stay on that pooled backend until it closes. A later plain `explain_query` or `execute_sql` `EXPLAIN` that lands on it plans against indexes that do not exist (the explain path with hypothetical indexes is safe, because it starts with `hypopg_reset()`). Across a pool of five, a client also cannot rely on reaching the same backend again. Either reset hypopg after every `execute_sql` call through the driver's `cleanup` option (`QueryOptions` in `src/sql/sql-driver.ts`; `execute_sql` uses `executeTable`, which would need the option too) when hypopg is installed, or remove the hypopg functions from what `execute_sql` accepts and point callers to `explain_query`'s `hypothetical_indexes`. Either way, the leading `hypopg_reset()` in `generateExplainPlanWithHypotheticalIndexes` (`src/explain/explain-plan.ts`) then becomes redundant.
-
 ## 2026-11-29 · Minor · Tests · PostgreSQL 18 is not in the integration matrix
 
 AWS RDS, Aurora and the community support PostgreSQL 18, but `ALL_VERSIONS` in `tests/support/postgres.ts` stops at 17. Add `'18'` once the HypoPG build in `tests/Dockerfile.postgres-hypopg` works on the 18 image, then update the README FAQ ("What Postgres versions are supported?") and `AGENTS.md`.
+
+## 2026-11-29 · Minor · Bug · The execute_sql hypopg reset depends on the SQL text
+
+`executeSql` in `src/tools/analysis.ts` adds the `hypopg_reset()` cleanup only when the SQL mentions `hypopg` and the extension is installed before the call. In unrestricted mode a function that wraps `hypopg_create_index`, or a `CREATE EXTENSION hypopg` in the same call, escapes it and leaves hypothetical indexes on the pooled connection; the leading reset in `generateExplainPlanWithHypotheticalIndexes` keeps `explain_query` safe. Restricted mode is not affected (hypopg functions are allowlisted by name). A cleanup that needs no gate (a driver hook that checks `to_regproc('hypopg_reset')` on the same connection) would close it.

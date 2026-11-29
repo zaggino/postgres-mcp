@@ -710,6 +710,6 @@ describe('SafeSqlDriver.executeTable', () => {
 
     await new SafeSqlDriver(inner).executeTable('SELECT 1');
 
-    expect(inner.executeTable.mock.calls).toEqual([[`${PREFIX}SELECT 1`, true]]);
+    expect(inner.executeTable.mock.calls).toEqual([[`${PREFIX}SELECT 1`, true, {}]]);
   });
 });

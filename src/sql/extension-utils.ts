@@ -188,6 +188,9 @@ export async function readPgStatStatements<T>(
   }
 }
 
+/** Drops every hypothetical index of the backend; run as a driver `cleanup` so none outlives its call. */
+export const HYPOPG_RESET = 'SELECT hypopg_reset()';
+
 /** Throws a UsageError with install instructions when HypoPG is not installed in the database. */
 export async function requireHypopg(sqlDriver: SqlExecutor): Promise<void> {
   const status = await checkExtension(sqlDriver, 'hypopg', false);

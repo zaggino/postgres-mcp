@@ -5,7 +5,7 @@ import { logLine } from '../log.ts';
 import { pyTypeName } from '../py-format.ts';
 import { SqlBindParams } from '../sql/bind-params.ts';
 import * as cell from '../sql/cells.ts';
-import { checkPostgresVersionRequirement } from '../sql/extension-utils.ts';
+import { HYPOPG_RESET, checkPostgresVersionRequirement } from '../sql/extension-utils.ts';
 import type { IndexDefinition } from '../sql/index-definition.ts';
 import type { SqlExecutor } from '../sql/safe-sql.ts';
 import { SafeSqlDriver, queryRows } from '../sql/safe-sql.ts';
@@ -13,7 +13,6 @@ import type { Row } from '../sql/sql-driver.ts';
 
 const BIND_VARIABLE_PATTERN = /\$\d+/u;
 const LIKE_PATTERN = /\bLIKE\b/iu;
-const HYPOPG_RESET = 'SELECT hypopg_reset()';
 
 /**
  * The plan as plain JSON values. The pool parses json losslessly, so every cost and row count arrives as a raw JSON

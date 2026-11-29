@@ -3,7 +3,6 @@ import pg from 'pg';
 import { expect, it as test, vi } from 'vitest';
 
 import { DatabaseRegistry } from '../../src/database-registry.ts';
-import { isJsonObject } from '../../src/json.ts';
 import { createServer } from '../../src/server.ts';
 import { AccessMode } from '../../src/sql/driver-factory.ts';
 import type { QueryHandler } from '../support/fake-pool.ts';
@@ -251,30 +250,19 @@ function withRecommendableIndex(): QueryHandler {
 }
 
 test('analyze_query_indexes returns a recommendation as structuredContent and the same result as JSON text', async () => {
-  vi.stubEnv('POSTGRES_MCP_INCLUDE_LANGFUSE_TRACE', 'true');
-  try {
-    const { result } = await callTool(
-      'analyze_query_indexes',
-      { queries: ["SELECT * FROM users WHERE name = 'x'"] },
-      withRecommendableIndex()
-    );
+  const { result } = await callTool(
+    'analyze_query_indexes',
+    { queries: ["SELECT * FROM users WHERE name = 'x'"] },
+    withRecommendableIndex()
+  );
 
-    const { content, structuredContent, isError } = CallToolResultSchema.parse(result);
-    const [item] = content;
-    const fromText: unknown = JSON.parse(item?.type === 'text' ? item.text : '');
-    if (!isJsonObject(fromText)) {
-      throw new Error('Expected a JSON object');
-    }
-    const { _langfuse_trace: trace, ...textResult } = fromText;
-    expect(isError).toBeUndefined();
-    expect(structuredContent).toMatchObject({
-      summary: { total_recommendations: 1, base_cost: 100, new_cost: 50, improvement_multiple: 2 },
-      recommendations: [{ index_target_table: 'users', index_target_columns: ['name'] }],
-    });
-    expect(structuredContent).not.toHaveProperty('_langfuse_trace');
-    expect(textResult).toEqual(structuredContent);
-    expect(Array.isArray(trace)).toBe(true);
-  } finally {
-    vi.unstubAllEnvs();
-  }
+  const { content, structuredContent, isError } = CallToolResultSchema.parse(result);
+  const [item] = content;
+  const fromText: unknown = JSON.parse(item?.type === 'text' ? item.text : '');
+  expect(isError).toBeUndefined();
+  expect(structuredContent).toMatchObject({
+    summary: { total_recommendations: 1, base_cost: 100, new_cost: 50, improvement_multiple: 2 },
+    recommendations: [{ index_target_table: 'users', index_target_columns: ['name'] }],
+  });
+  expect(fromText).toEqual(structuredContent);
 });

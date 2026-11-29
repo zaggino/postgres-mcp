@@ -31,7 +31,6 @@ function toReplicationSlot(row: Row): ReplicationSlot {
 }
 
 export class ReplicationCalc {
-  private serverVersion: number | null = null;
   private readonly sqlDriver: SqlExecutor;
 
   constructor(sqlDriver: SqlExecutor) {
@@ -103,17 +102,11 @@ export class ReplicationCalc {
   }
 
   private async getReplicationLag(): Promise<number | null> {
-    // Use appropriate functions based on PostgreSQL version
-    const lagCondition =
-      (await this.getServerVersion()) >= 100_000
-        ? 'pg_last_wal_receive_lsn() = pg_last_wal_replay_lsn()'
-        : 'pg_last_xlog_receive_location() = pg_last_xlog_replay_location()';
-
     const result = await this.#tryQuery(
       `
                 SELECT
                     CASE
-                        WHEN NOT pg_is_in_recovery() OR ${lagCondition} THEN 0
+                        WHEN NOT pg_is_in_recovery() OR pg_last_wal_receive_lsn() = pg_last_wal_replay_lsn() THEN 0
                         ELSE EXTRACT (EPOCH FROM NOW() - pg_last_xact_replay_timestamp())
                     END
                 AS replication_lag
@@ -127,10 +120,6 @@ export class ReplicationCalc {
   }
 
   private async getReplicationSlots(): Promise<ReplicationSlot[]> {
-    if ((await this.getServerVersion()) < 90_400) {
-      return [];
-    }
-
     const result = await this.#tryQuery(
       `
                 SELECT
@@ -148,24 +137,10 @@ export class ReplicationCalc {
     return result !== null && result.length > 0;
   }
 
-  /** PostgreSQL server version as a number (e.g. 100000 for version 10.0). */
-  private async getServerVersion(): Promise<number> {
-    if (this.serverVersion === null) {
-      const result = await queryRows(this.sqlDriver, 'SHOW server_version_num');
-      const text = cell.text(cell.single(result), 'server_version_num');
-      const version = Number.parseInt(text, 10);
-      if (!Number.isSafeInteger(version)) {
-        throw cell.CellError.unexpected('server_version_num', 'integer text', text);
-      }
-      this.serverVersion = version;
-    }
-    return this.serverVersion;
-  }
-
   /**
-   * Run an optional probe. Returns null when the server rejects the query (a missing view or privilege, an older
-   * server) or restricted mode refuses it, so the feature counts as unsupported; any other failure, such as a
-   * timeout or a cancellation, propagates. Restricted mode refuses the WAL functions of the lag query, so lag is
+   * Run an optional probe. Returns null when the server rejects the query (a missing view or privilege) or restricted
+   * mode refuses it, so the feature counts as unsupported; any other failure, such as a timeout or a cancellation,
+   * propagates. Restricted mode refuses the WAL functions of the lag query, so lag is
    * never reported there (see "Replication health check returns nothing in restricted mode" in docs/TODO.md).
    */
   async #tryQuery(sql: string): Promise<Row[] | null> {

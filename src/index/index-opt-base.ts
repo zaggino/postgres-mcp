@@ -1,11 +1,9 @@
 import { readFileSync } from 'node:fs';
 
 import { errorMessage, UsageError } from '../errors.ts';
-import type { DtaTracer } from '../explain/explain-plan.ts';
 import { ExplainPlanTool } from '../explain/explain-plan.ts';
 import { isJsonObject } from '../json.ts';
 import { logLine } from '../log.ts';
-import { formatFixed } from '../py-format.ts';
 import { SqlBindParams, TableAliasVisitor } from '../sql/bind-params.ts';
 import * as cell from '../sql/cells.ts';
 import { requireHypopg, requirePgStatStatements } from '../sql/extension-utils.ts';
@@ -50,11 +48,6 @@ export type QueryWeight = readonly [query: string, stmt: AstNode, weight: number
 
 /** The chosen indexes and the cost of the workload with them. */
 export type IndexConfiguration = [indexes: Set<IndexRecommendation>, cost: number];
-
-/** Pretty print a list for debugging. */
-export function ppList(items: readonly unknown[]): string {
-  return (items.length > 0 ? '\n  - ' : '') + items.map((item) => String(item)).join('\n  - ');
-}
 
 /** Stable identity of a set of indexes, independent of order and duplicates. */
 export function configurationKey(indexes: readonly IndexDefinition[]): string {
@@ -176,30 +169,16 @@ export class IndexRecommendationAnalysis {
 
 /** Results of index tuning analysis. */
 export class IndexTuningResult {
-  /** Session ID for tracing. */
-  sessionId: string;
   /** Tuning budget in MB. */
   budgetMb: number;
   /** 'args', 'query_list', 'query_store', 'sql_file' */
   workloadSource = 'n/a';
   workload: WorkloadQuery[] | null = null;
   recommendations: IndexRecommendationAnalysis[] = [];
-  dtaTraces: string[] = [];
 
-  constructor(sessionId: string, budgetMb: number) {
-    this.sessionId = sessionId;
+  constructor(budgetMb: number) {
     this.budgetMb = budgetMb;
   }
-}
-
-interface IndexLike {
-  columns: readonly string[];
-  table: string;
-}
-
-export function candidateStr(indexes: Iterable<IndexLike>): string {
-  const items = [...indexes];
-  return items.length > 0 ? items.map((idx) => `${idx.table}(${idx.columns.join(',')})`).join(', ') : '(no indexes)';
 }
 
 export interface AnalyzeWorkloadOptions {
@@ -219,7 +198,7 @@ export interface AnalyzeWorkloadOptions {
   workload?: WorkloadQuery[];
 }
 
-export abstract class IndexTuningBase implements DtaTracer {
+export abstract class IndexTuningBase {
   readonly sqlDriver: SqlExecutor;
 
   costCache = new Map<string, number>();
@@ -232,8 +211,6 @@ export abstract class IndexTuningBase implements DtaTracer {
   budgetMb = -1;
   /** `performance.now()` at the start of the current analysis. */
   analysisStartTime = 0;
-
-  dtaTraces: string[] = [];
 
   constructor(sqlDriver: SqlExecutor) {
     this.sqlDriver = sqlDriver;
@@ -255,9 +232,7 @@ export abstract class IndexTuningBase implements DtaTracer {
       limit = MAX_NUM_INDEX_TUNING_QUERIES,
       maxIndexSizeMb = -1,
     } = options;
-    const sessionId = String(Math.floor(Date.now() / 1000));
     this.analysisStartTime = performance.now();
-    this.dtaTraces = [];
 
     // Clear the cache at the beginning of each analysis
     this.sizeEstimateCache = new Map();
@@ -266,9 +241,7 @@ export abstract class IndexTuningBase implements DtaTracer {
       this.budgetMb = maxIndexSizeMb;
     }
 
-    const session = new IndexTuningResult(sessionId, maxIndexSizeMb);
-    // dtaTrace appends to this same array, so every exit returns the full trace
-    session.dtaTraces = this.dtaTraces;
+    const session = new IndexTuningResult(maxIndexSizeMb);
 
     await this.runPrechecks();
 
@@ -300,12 +273,8 @@ export abstract class IndexTuningBase implements DtaTracer {
     const queryWeights = this.convertWorkloadToQueryWeights(parsedWorkload);
 
     if (queryWeights.length === 0) {
-      this.dtaTrace('No query provided');
       return session;
     }
-
-    const workloadQueries = queryWeights.map(([query]) => query);
-    this.dtaTrace(`Workload queries (${workloadQueries.length}): ${ppList(workloadQueries)}`);
 
     const recommendations = await this.generateRecommendations(queryWeights);
     session.recommendations = await this.formatRecommendations(queryWeights, recommendations);
@@ -381,12 +350,7 @@ export abstract class IndexTuningBase implements DtaTracer {
     }
 
     const explainPlanTool = new ExplainPlanTool(this.sqlDriver);
-    const plan = await explainPlanTool.generateExplainPlanWithHypotheticalIndexes(
-      queryText,
-      uniqueIndexes(indexes),
-      false,
-      this
-    );
+    const plan = await explainPlanTool.generateExplainPlanWithHypotheticalIndexes(queryText, uniqueIndexes(indexes));
 
     const result = isJsonObject(plan) ? { ...plan } : {};
     this.explainPlansCache.set(cacheKey, result);
@@ -440,11 +404,6 @@ export abstract class IndexTuningBase implements DtaTracer {
     return ![...visitor.tables].every((table) => table.startsWith('pg_') || table.startsWith('aurora_'));
   }
 
-  /** Record a step of the DTA thinking process. */
-  dtaTrace(message: string): void {
-    this.dtaTraces.push(message);
-  }
-
   /** Evaluate total cost with selective enabling and caching. */
   async evaluateConfigurationCost(
     weightedWorkload: readonly QueryWeight[],
@@ -454,14 +413,10 @@ export abstract class IndexTuningBase implements DtaTracer {
     const cacheKey = configurationKey(unique);
     const cached = this.costCache.get(cacheKey);
     if (cached !== undefined) {
-      this.dtaTrace(`  - Using cached cost for configuration: ${candidateStr(unique)}`);
       return cached;
     }
 
-    this.dtaTrace(`  - Evaluating cost for configuration: ${candidateStr(unique)}`);
-
     if (weightedWorkload.length === 0) {
-      this.dtaTrace('    + no queries to evaluate the configuration against');
       return Number.POSITIVE_INFINITY;
     }
 
@@ -473,7 +428,6 @@ export abstract class IndexTuningBase implements DtaTracer {
 
     const avgCost = totalCost / weightedWorkload.length;
     this.costCache.set(cacheKey, avgCost);
-    this.dtaTrace(`    + config cost: ${formatFixed(avgCost, 2)} (from ${weightedWorkload.length} queries)`);
     return avgCost;
   }
 
@@ -531,7 +485,6 @@ export abstract class IndexTuningBase implements DtaTracer {
 
       const size = await this.estimateIndexSize(indexConfig.table, indexConfig.columns);
       if (budgetBytes < 0 || totalSize + size <= budgetBytes) {
-        this.dtaTrace(`Adding index: ${candidateStr([indexConfig])}`);
         recommendations.push(
           new IndexRecommendationAnalysis({
             indexRecommendation: new IndexRecommendation(
@@ -551,8 +504,6 @@ export abstract class IndexTuningBase implements DtaTracer {
         );
         progressiveBaseCost = progressiveCost;
         totalSize += size;
-      } else {
-        this.dtaTrace(`Skipping index: ${candidateStr([indexConfig])} because it exceeds budget`);
       }
     }
 

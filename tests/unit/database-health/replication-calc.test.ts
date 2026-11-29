@@ -11,9 +11,6 @@ function replicaExecutor(options: { lag?: Row[]; lagError?: Error; slots?: Row[]
     if (query.includes('pg_is_in_recovery()') && !query.includes('replication_lag')) {
       return [{ pg_is_in_recovery: true }];
     }
-    if (query.includes('server_version_num')) {
-      return [{ server_version_num: '160000' }];
-    }
     if (query.includes('replication_lag')) {
       if (options.lagError) {
         throw options.lagError;

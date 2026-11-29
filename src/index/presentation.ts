@@ -6,12 +6,6 @@ import { costBenefit, NO_COSTS } from './advisor-result.ts';
 import type { IndexTuningResult } from './index-opt-base.ts';
 import { IndexTuningBase } from './index-opt-base.ts';
 
-/** The advisor result, plus its debug trace when POSTGRES_MCP_INCLUDE_LANGFUSE_TRACE asks for it. */
-export interface AdvisorOutput {
-  result: AdvisorResult;
-  trace?: string[];
-}
-
 const LONG_TEXT_WARNING =
   'This index is potentially problematic because it includes a long text column. ' +
   'You might not be able to create this index if the index row size becomes too large ' +
@@ -44,7 +38,7 @@ export class TextPresentation {
    * Analyze the query history (frequently executed and costly queries) and
    * recommend indexes.
    */
-  analyzeWorkload(maxIndexSizeMb: number): Promise<AdvisorOutput> {
+  analyzeWorkload(maxIndexSizeMb: number): Promise<AdvisorResult> {
     return this.executeAnalysis({
       minCalls: 50,
       minAvgTimeMs: 5,
@@ -54,7 +48,7 @@ export class TextPresentation {
   }
 
   /** Analyze a list of SQL queries and recommend indexes. */
-  analyzeQueries(queries: string[], maxIndexSizeMb: number): Promise<AdvisorOutput> {
+  analyzeQueries(queries: string[], maxIndexSizeMb: number): Promise<AdvisorResult> {
     // An empty list would fall through to the pg_stat_statements workload
     if (queries.length === 0) {
       return Promise.reject(new UsageError('No queries provided for analysis'));
@@ -70,7 +64,7 @@ export class TextPresentation {
   }
 
   /** Execute indexing analysis; resolves with the recommendations, rejects when the analysis fails. */
-  async executeAnalysis(options: ExecuteAnalysisOptions): Promise<AdvisorOutput> {
+  async executeAnalysis(options: ExecuteAnalysisOptions): Promise<AdvisorResult> {
     const session = await this.indexTuning.analyzeWorkload(options);
 
     const analyses = session.recommendations;
@@ -86,9 +80,7 @@ export class TextPresentation {
       query_impact: await this.generateQueryImpact(session),
     };
 
-    // Debugging output that costs an agent tokens on every call, so only on request
-    const includeTrace = process.env.POSTGRES_MCP_INCLUDE_LANGFUSE_TRACE?.toLowerCase() === 'true';
-    return includeTrace ? { result, trace: session.dtaTraces } : { result };
+    return result;
   }
 
   buildRecommendationsList(session: IndexTuningResult): AdvisorRecommendation[] {

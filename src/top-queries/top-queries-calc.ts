@@ -1,48 +1,8 @@
 import { toJson } from '../json.ts';
-import { getPostgresVersion, requirePgStatStatements } from '../sql/extension-utils.ts';
+import { requirePgStatStatements } from '../sql/extension-utils.ts';
 import { literal } from '../sql/literal.ts';
 import type { SqlExecutor } from '../sql/safe-sql.ts';
 import { SafeSqlDriver, queryRows } from '../sql/safe-sql.ts';
-
-/** Column names for the pg_stat_statements view, which vary by PostgreSQL version. */
-export interface PgStatStatementsColumns {
-  meanTime: string;
-  stddevTime: string;
-  totalTime: string;
-  /** Full fraction expression. */
-  walBytesFrac: string;
-  /** Full SELECT expression (handles the missing column in PG12). */
-  walBytesSelect: string;
-}
-
-/**
- * Version-appropriate pg_stat_statements column names.
- *
- * PostgreSQL 13 introduced pg_stat_statements v2.0: the timing columns were
- * renamed (`total_time` to `total_exec_time`, etc.) and `wal_bytes` was added.
- * See https://www.postgresql.org/docs/13/release-13.html#id-1.11.6.11.4
- */
-function getPgStatStatementsColumns(pgVersion: number): PgStatStatementsColumns {
-  if (pgVersion >= 13) {
-    // PostgreSQL 13+ with pg_stat_statements v2.0
-    return {
-      totalTime: 'total_exec_time',
-      meanTime: 'mean_exec_time',
-      stddevTime: 'stddev_exec_time',
-      walBytesSelect: 'wal_bytes',
-      walBytesFrac: 'wal_bytes / NULLIF(SUM(wal_bytes) OVER (), 0) AS total_wal_bytes_frac',
-    };
-  }
-
-  // PostgreSQL 12 and older with pg_stat_statements v1.x
-  return {
-    totalTime: 'total_time',
-    meanTime: 'mean_time',
-    stddevTime: 'stddev_time',
-    walBytesSelect: '0 AS wal_bytes', // Column doesn't exist in PG12
-    walBytesFrac: '0 AS total_wal_bytes_frac',
-  };
-}
 
 /** Tool for retrieving the slowest SQL queries. */
 export class TopQueriesCalc {
@@ -59,19 +19,14 @@ export class TopQueriesCalc {
   async getTopQueriesByTime(limit = 10, sortBy: 'total' | 'mean' = 'mean'): Promise<string> {
     await requirePgStatStatements(this.sqlDriver, 'report slow queries');
 
-    // Get version-appropriate column names
-    const pgVersion = await getPostgresVersion(this.sqlDriver);
-    const cols = getPgStatStatementsColumns(pgVersion);
-
-    // Determine which column to sort by based on the sortBy parameter
-    const orderByColumn = sortBy === 'total' ? cols.totalTime : cols.meanTime;
+    const orderByColumn = sortBy === 'total' ? 'total_exec_time' : 'mean_exec_time';
 
     const query = `
               SELECT
                   query,
                   calls,
-                  ${cols.totalTime},
-                  ${cols.meanTime},
+                  total_exec_time,
+                  mean_exec_time,
                   rows
               FROM pg_stat_statements
               ORDER BY ${orderByColumn} DESC
@@ -92,10 +47,6 @@ export class TopQueriesCalc {
   async getTopResourceQueries(fracThreshold = 0.05): Promise<string> {
     await requirePgStatStatements(this.sqlDriver, 'report slow queries');
 
-    // Get version-appropriate column names
-    const pgVersion = await getPostgresVersion(this.sqlDriver);
-    const cols = getPgStatStatementsColumns(pgVersion);
-
     const threshold = literal(fracThreshold);
     const query = `
               WITH resource_fractions AS (
@@ -103,14 +54,14 @@ export class TopQueriesCalc {
                       query,
                       calls,
                       rows,
-                      ${cols.totalTime} AS total_exec_time,
-                      ${cols.meanTime} AS mean_exec_time,
-                      ${cols.stddevTime} AS stddev_exec_time,
+                      total_exec_time,
+                      mean_exec_time,
+                      stddev_exec_time,
                       shared_blks_hit,
                       shared_blks_read,
                       shared_blks_dirtied,
-                      ${cols.walBytesSelect},
-                      ${cols.totalTime} / NULLIF(SUM(${cols.totalTime}) OVER (), 0)
+                      wal_bytes,
+                      total_exec_time / NULLIF(SUM(total_exec_time) OVER (), 0)
                           AS total_exec_time_frac,
                       (shared_blks_hit + shared_blks_read)
                           / NULLIF(SUM(shared_blks_hit + shared_blks_read) OVER (), 0)
@@ -119,7 +70,7 @@ export class TopQueriesCalc {
                           AS shared_blks_read_frac,
                       shared_blks_dirtied / NULLIF(SUM(shared_blks_dirtied) OVER (), 0)
                           AS shared_blks_dirtied_frac,
-                      ${cols.walBytesFrac}
+                      wal_bytes / NULLIF(SUM(wal_bytes) OVER (), 0) AS total_wal_bytes_frac
                   FROM pg_stat_statements
               )
               SELECT

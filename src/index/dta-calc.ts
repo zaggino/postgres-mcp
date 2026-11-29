@@ -1,5 +1,4 @@
 import { isJsonObject } from '../json.ts';
-import { formatFixed, formatPercent, naturalSize, pyFloatStr } from '../py-format.ts';
 import { ColumnCollector, TableAliasVisitor } from '../sql/bind-params.ts';
 import * as cell from '../sql/cells.ts';
 import { literal } from '../sql/literal.ts';
@@ -8,7 +7,7 @@ import type { SqlExecutor } from '../sql/safe-sql.ts';
 import { queryRows } from '../sql/safe-sql.ts';
 import type { Row } from '../sql/sql-driver.ts';
 import type { IndexConfiguration, QueryWeight } from './index-opt-base.ts';
-import { candidateStr, IndexRecommendation, IndexTuningBase } from './index-opt-base.ts';
+import { IndexRecommendation, IndexTuningBase } from './index-opt-base.ts';
 
 const MEGABYTE = 1024 * 1024;
 
@@ -164,8 +163,6 @@ export class DatabaseTuningAdvisor extends IndexTuningBase {
 
     const allCandidates = await this.generateCandidates(queryWeights, existingIndexDefs);
 
-    this.dtaTrace(`All candidates (${allCandidates.length}): ${candidateStr(allCandidates)}`);
-
     // Only the empty seed is used: the greedy search starts from no indexes.
     const seedsList: Set<IndexRecommendation>[] = [new Set()];
 
@@ -176,7 +173,6 @@ export class DatabaseTuningAdvisor extends IndexTuningBase {
         break;
       }
 
-      this.dtaTrace('Evaluating seed:');
       const currentCost = await this.evaluateConfigurationCost(
         queryWeights,
         [...seed].map((idx) => idx.indexDefinition)
@@ -235,16 +231,10 @@ export class DatabaseTuningAdvisor extends IndexTuningBase {
     const filteredCandidates = candidates.filter((c) => !this.indexExists(c, existingDefs));
 
     // filter out candidates with columns not used in query conditions
-    const conditionFiltered1 = this.filterCandidatesByQueryConditions(workload, filteredCandidates);
+    const usedColumnCandidates = this.filterCandidatesByQueryConditions(workload, filteredCandidates);
 
     // filter out long text columns
-    const conditionFiltered = await this.filterLongTextColumns(conditionFiltered1);
-
-    this.dtaTrace(`Generated ${candidates.length} total candidates`);
-    this.dtaTrace(`Filtered to ${filteredCandidates.length} after removing existing indexes.`);
-    this.dtaTrace(`Filtered to ${conditionFiltered1.length} after removing unused columns.`);
-    this.dtaTrace(`Filtered to ${conditionFiltered.length} after removing long text columns.`);
-    return conditionFiltered;
+    return await this.filterLongTextColumns(usedColumnCandidates);
   }
 
   /** table -> {column -> number of queries using it} */
@@ -283,10 +273,6 @@ export class DatabaseTuningAdvisor extends IndexTuningBase {
     const alpha = this.paretoAlpha;
     const { minTimeImprovement } = this;
 
-    this.dtaTrace('\n[GREEDY SEARCH] Starting enumeration');
-    this.dtaTrace(`  - Parameters: alpha=${pyFloatStr(alpha)}, min_time_improvement=${pyFloatStr(minTimeImprovement)}`);
-    this.dtaTrace(`  - Initial indexes: ${currentIndexes.size}, Candidates: ${candidateIndexes.size}`);
-
     // The tables involved in this analysis
     const tables = new Set<string>();
     for (const idx of candidateIndexes) {
@@ -299,8 +285,6 @@ export class DatabaseTuningAdvisor extends IndexTuningBase {
       baseRelationSize += await this.getTableSize(table);
     }
 
-    this.dtaTrace(`  - Base relation size: ${naturalSize(baseRelationSize)}`);
-
     // Calculate current indexes size
     const indexesSize = await this.sumIndexSizes(currentIndexes);
 
@@ -310,19 +294,8 @@ export class DatabaseTuningAdvisor extends IndexTuningBase {
     let currentObjective =
       currentCost > 0 && currentSpace > 0 ? pyLog(currentTime) + alpha * pyLog(currentSpace) : Number.POSITIVE_INFINITY;
 
-    this.dtaTrace(
-      `  - Initial configuration: Time=${formatFixed(currentTime, 2)}, ` +
-        `Space=${naturalSize(currentSpace)} (Base: ${naturalSize(baseRelationSize)}, ` +
-        `Indexes: ${naturalSize(indexesSize)}), ` +
-        `Objective=${formatFixed(currentObjective, 4)}`
-    );
-
-    const addedIndexes: IndexRecommendation[] = [];
-    let iteration = 1;
-
     // Exits through the stopping criteria inside the loop.
     while (true) {
-      this.dtaTrace(`\n[ITERATION ${iteration}] Evaluating candidates`);
       let bestIndex: IndexRecommendation | undefined;
       let bestTime = currentTime;
       let bestSpace = currentSpace;
@@ -330,21 +303,13 @@ export class DatabaseTuningAdvisor extends IndexTuningBase {
       let bestTimeImprovement = 0;
 
       for (const candidate of candidateIndexes) {
-        this.dtaTrace(`Evaluating candidate: ${candidateStr([candidate])}`);
         // Additional size from this index
         const indexSize = await this.estimateIndexSize(candidate.table, candidate.columns);
-        this.dtaTrace(`    + Index size: ${naturalSize(indexSize)}`);
         // Total space with this index = current space + new index size
         const testSpace = currentSpace + indexSize;
-        this.dtaTrace(`    + Total space: ${naturalSize(testSpace)}`);
 
         // Check budget constraint
         if (this.exceedsBudget(testSpace - baseRelationSize)) {
-          this.dtaTrace(
-            `  - Skipping candidate: ${candidateStr([candidate])} because total ` +
-              `index size (${naturalSize(testSpace - baseRelationSize)}) exceeds ` +
-              `budget (${naturalSize(this.budgetMb * MEGABYTE)})`
-          );
           continue;
         }
 
@@ -353,16 +318,12 @@ export class DatabaseTuningAdvisor extends IndexTuningBase {
           queries,
           [...currentIndexes, candidate].map((idx) => idx.indexDefinition)
         );
-        this.dtaTrace(`    + Eval cost (time): ${pyFloatStr(testTime)}`);
 
         // Relative time improvement
         const timeImprovement = pyDivide(currentTime - testTime, currentTime);
 
         // Skip if time improvement is below threshold
         if (timeImprovement < minTimeImprovement) {
-          this.dtaTrace(
-            `  - Skipping candidate: ${candidateStr([candidate])} because time improvement is below threshold`
-          );
           continue;
         }
 
@@ -370,91 +331,38 @@ export class DatabaseTuningAdvisor extends IndexTuningBase {
 
         // Select the index with the best time improvement that meets our threshold
         if (testObjective < bestObjective && timeImprovement > bestTimeImprovement) {
-          this.dtaTrace(`  - Updating best candidate: ${candidateStr([candidate])}`);
           bestIndex = candidate;
           bestTime = testTime;
           bestSpace = testSpace;
           bestObjective = testObjective;
           bestTimeImprovement = timeImprovement;
-        } else {
-          this.dtaTrace(
-            `  - Skipping candidate: ${candidateStr([candidate])} because it doesn't have the best objective improvement`
-          );
         }
       }
 
       // If no improvement or no valid candidates, stop
       if (bestIndex === undefined) {
-        this.dtaTrace(`STOPPED SEARCH: No indexes found with time improvement >= ${formatPercent(minTimeImprovement)}`);
         break;
       }
-
-      const timeImprovement = pyDivide(currentTime - bestTime, currentTime);
-      const spaceIncrease = pyDivide(bestSpace - currentSpace, currentSpace);
-      const objectiveImprovement = currentObjective - bestObjective;
-
-      this.dtaTrace(
-        `  - Selected index: ${candidateStr([bestIndex])}` +
-          `\n    + Time improvement: ${formatPercent(timeImprovement)}` +
-          `\n    + Space increase: ${formatPercent(spaceIncrease)}` +
-          `\n    + New objective: ${formatFixed(bestObjective, 4)} (improvement: ${formatFixed(objectiveImprovement, 4)})`
-      );
 
       // Add the best index and update metrics
       currentIndexes.add(bestIndex);
       candidateIndexes.delete(bestIndex);
-      addedIndexes.push(bestIndex);
 
       currentTime = bestTime;
       currentSpace = bestSpace;
       currentObjective = bestObjective;
 
-      iteration += 1;
-
       // Check the time limit after doing at least one iteration
       if (this.checkTime()) {
-        this.dtaTrace('STOPPED SEARCH: Time limit reached');
         break;
       }
     }
-
-    await this.traceSearchComplete(addedIndexes.length, currentIndexes, {
-      baseRelationSize,
-      currentObjective,
-      currentSpace,
-      currentTime,
-    });
 
     return [currentIndexes, currentTime];
   }
 
   private exceedsBudget(indexBytes: number): boolean {
     return this.budgetMb > 0 && indexBytes > this.budgetMb * MEGABYTE;
-  }
-
-  private async traceSearchComplete(
-    addedCount: number,
-    currentIndexes: Iterable<IndexRecommendation>,
-    state: {
-      baseRelationSize: number;
-      currentObjective: number;
-      currentSpace: number;
-      currentTime: number;
-    }
-  ): Promise<void> {
-    this.dtaTrace('\n[SEARCH COMPLETE]');
-    if (addedCount === 0) {
-      this.dtaTrace('No indexes added - baseline configuration is optimal');
-      return;
-    }
-    const indexesSize = await this.sumIndexSizes(currentIndexes);
-    this.dtaTrace(
-      `  - Final configuration: ${addedCount} indexes added` +
-        `\n    + Final time: ${formatFixed(state.currentTime, 2)}` +
-        `\n    + Final space: ${naturalSize(state.currentSpace)} (Base: ${naturalSize(state.baseRelationSize)}, ` +
-        `Indexes: ${naturalSize(indexesSize)})` +
-        `\n    + Final objective: ${formatFixed(state.currentObjective, 4)}`
-    );
   }
 
   private async sumIndexSizes(indexes: Iterable<IndexRecommendation>): Promise<number> {

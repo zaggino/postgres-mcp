@@ -3,7 +3,7 @@ import { afterAll, beforeAll, beforeEach, describe } from 'vitest';
 
 import { resetPostgresVersionCache } from '../../src/sql/extension-utils.ts';
 
-const ALL_VERSIONS = ['12', '15', '16'];
+const ALL_VERSIONS = ['15', '16', '17'];
 const POSTGRES_PASSWORD = 'test_password';
 const POSTGRES_DB = 'test_db';
 const CONTEXT_DIR = import.meta.dirname.replace(/[\\/]support$/u, '');
@@ -54,8 +54,6 @@ function ensureImage(major: string): Promise<string> {
 export interface PostgresContext {
   /** Connection string of the container for the current PostgreSQL version. */
   connectionString: () => string;
-  /** Major version, e.g. `"16"`. */
-  version: string;
 }
 
 /**
@@ -69,7 +67,6 @@ export function describeWithPostgres(name: string, define: (context: PostgresCon
     if (!(dockerAvailable || requireDocker)) {
       describe.skip(suiteName, () => {
         define({
-          version,
           connectionString: () => '',
         });
       });
@@ -113,7 +110,7 @@ export function describeWithPostgres(name: string, define: (context: PostgresCon
         await container?.stop({ timeout: 1 });
       });
 
-      define({ version, connectionString: () => connectionString });
+      define({ connectionString: () => connectionString });
     });
   }
 }

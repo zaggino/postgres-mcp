@@ -7,7 +7,6 @@ import { fakeExecutor } from '../../support/fake-executor.ts';
 
 const extensionUtils = vi.hoisted(() => ({
   requirePgStatStatements: vi.fn(),
-  getPostgresVersion: vi.fn(),
 }));
 
 vi.mock('../../../src/sql/extension-utils.ts', () => extensionUtils);
@@ -18,35 +17,32 @@ function row(cells: Row): Row {
   return cells;
 }
 
-/** A driver that simulates the given PostgreSQL major version. */
-function createDriver(pgVersion: number): {
+function createDriver(): {
   driver: SqlExecutor;
   executeResultSet: ReturnType<typeof vi.fn<ExecuteResultSet>>;
 } {
-  extensionUtils.getPostgresVersion.mockResolvedValue(pgVersion);
-  const [total, mean] = pgVersion >= 13 ? ['total_exec_time', 'mean_exec_time'] : ['total_time', 'mean_time'];
   const driver = fakeExecutor((query) =>
     query.includes('pg_stat_statements')
       ? [
           row({
             query: 'SELECT * FROM users',
             calls: 100,
-            [total]: 1000,
-            [mean]: 10,
+            total_exec_time: 1000,
+            mean_exec_time: 10,
             rows: 1000,
           }),
           row({
             query: 'SELECT * FROM orders',
             calls: 50,
-            [total]: 750,
-            [mean]: 15,
+            total_exec_time: 750,
+            mean_exec_time: 15,
             rows: 500,
           }),
           row({
             query: 'SELECT * FROM products',
             calls: 200,
-            [total]: 500,
-            [mean]: 2.5,
+            total_exec_time: 500,
+            mean_exec_time: 2.5,
             rows: 2000,
           }),
         ]
@@ -65,30 +61,8 @@ describe(TopQueriesCalc, () => {
     extensionUtils.requirePgStatStatements.mockResolvedValue(undefined);
   });
 
-  it('sorts by total_time on PostgreSQL 12 when sorting by total', async () => {
-    const { driver, executeResultSet } = createDriver(12);
-
-    const result = await new TopQueriesCalc(driver).getTopQueriesByTime(3, 'total');
-
-    expect(result).toContain('Top 3 slowest queries by total execution time');
-    expect(result).toContain('SELECT * FROM users');
-    expect(executedQuery(executeResultSet)).toContain('total_time');
-    expect(executedQuery(executeResultSet)).toContain('ORDER BY total_time DESC');
-  });
-
-  it('sorts by mean_time on PostgreSQL 12 when sorting by mean', async () => {
-    const { driver, executeResultSet } = createDriver(12);
-
-    const result = await new TopQueriesCalc(driver).getTopQueriesByTime(3, 'mean');
-
-    expect(result).toContain('Top 3 slowest queries by mean execution time per call');
-    expect(result).toContain('SELECT * FROM orders');
-    expect(executedQuery(executeResultSet)).toContain('mean_time');
-    expect(executedQuery(executeResultSet)).toContain('ORDER BY mean_time DESC');
-  });
-
-  it('sorts by total_exec_time on PostgreSQL 13 when sorting by total', async () => {
-    const { driver, executeResultSet } = createDriver(13);
+  it('sorts by total_exec_time when sorting by total', async () => {
+    const { driver, executeResultSet } = createDriver();
 
     const result = await new TopQueriesCalc(driver).getTopQueriesByTime(3, 'total');
 
@@ -98,8 +72,8 @@ describe(TopQueriesCalc, () => {
     expect(executedQuery(executeResultSet)).toContain('ORDER BY total_exec_time DESC');
   });
 
-  it('sorts by mean_exec_time on PostgreSQL 13 when sorting by mean', async () => {
-    const { driver, executeResultSet } = createDriver(13);
+  it('sorts by mean_exec_time when sorting by mean', async () => {
+    const { driver, executeResultSet } = createDriver();
 
     const result = await new TopQueriesCalc(driver).getTopQueriesByTime(3, 'mean');
 
@@ -110,7 +84,6 @@ describe(TopQueriesCalc, () => {
   });
 
   it('writes a call count above 2^53 exactly and a NaN time as a string', async () => {
-    extensionUtils.getPostgresVersion.mockResolvedValue(13);
     const driver = fakeExecutor((query) =>
       query.includes('pg_stat_statements')
         ? [
@@ -131,36 +104,12 @@ describe(TopQueriesCalc, () => {
     expect(result).toContain('"mean_exec_time":"NaN"');
   });
 
-  it('aliases the PostgreSQL 12 columns and zeroes wal_bytes in resource queries', async () => {
-    const { driver, executeResultSet } = createDriver(12);
-
-    await new TopQueriesCalc(driver).getTopResourceQueries(0.05);
-
-    const query = executedQuery(executeResultSet);
-    expect(query).toContain('stddev_time AS stddev_exec_time');
-    expect(query).toContain('total_time AS total_exec_time');
-    expect(query).toContain('mean_time AS mean_exec_time');
-    expect(query).toContain('0 AS wal_bytes');
-  });
-
   it('applies the given threshold to every resource fraction', async () => {
-    const { driver, executeResultSet } = createDriver(13);
+    const { driver, executeResultSet } = createDriver();
 
     await new TopQueriesCalc(driver).getTopResourceQueries(0.25);
 
     const query = executedQuery(executeResultSet);
     expect(query.match(/_frac > 0\.25/gu)).toHaveLength(5);
-  });
-
-  it('uses the PostgreSQL 13 columns and wal_bytes in resource queries', async () => {
-    const { driver, executeResultSet } = createDriver(13);
-
-    await new TopQueriesCalc(driver).getTopResourceQueries(0.05);
-
-    const query = executedQuery(executeResultSet);
-    expect(query).toContain('stddev_exec_time');
-    expect(query).toContain('total_exec_time');
-    expect(query).toContain('mean_exec_time');
-    expect(query).toContain('wal_bytes');
   });
 });

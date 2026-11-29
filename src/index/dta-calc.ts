@@ -23,8 +23,6 @@ export interface DatabaseTuningAdvisorOptions {
   minTimeImprovement?: number;
   /** Weight of the space term of the objective function. */
   paretoAlpha?: number;
-  /** How many top single-column indexes to pick as seeds. */
-  seedColumnsCount?: number;
 }
 
 export interface IndexInfo {
@@ -123,7 +121,6 @@ export class DatabaseTuningAdvisor extends IndexTuningBase {
   maxRuntimeSeconds: number;
   maxIndexWidth: number;
   minColumnUsage: number;
-  seedColumnsCount: number;
   paretoAlpha: number;
   minTimeImprovement: number;
 
@@ -133,8 +130,6 @@ export class DatabaseTuningAdvisor extends IndexTuningBase {
     this.maxRuntimeSeconds = options.maxRuntimeSeconds ?? 30;
     this.maxIndexWidth = options.maxIndexWidth ?? 3;
     this.minColumnUsage = options.minColumnUsage ?? 1;
-    this.seedColumnsCount = options.seedColumnsCount ?? 3;
-    this.analysisStartTime = 0;
     this.paretoAlpha = options.paretoAlpha ?? 2;
     this.minTimeImprovement = options.minTimeImprovement ?? 0.1;
   }
@@ -148,44 +143,19 @@ export class DatabaseTuningAdvisor extends IndexTuningBase {
     return elapsedSeconds > this.maxRuntimeSeconds;
   }
 
-  /** Generate index recommendations using a 'seed + greedy' approach with a time cutoff. */
+  /** Generate index recommendations with a greedy search from no indexes, under a time cutoff. */
   protected override async generateRecommendations(queryWeights: readonly QueryWeight[]): Promise<IndexConfiguration> {
     const existingIndexDefs = new Set((await this.getExistingIndexes()).map((idx) => idx.definition));
 
     const allCandidates = await this.generateCandidates(queryWeights, existingIndexDefs);
 
-    // Only the empty seed is used: the greedy search starts from no indexes.
-    const seedsList: Set<IndexRecommendation>[] = [new Set()];
-
-    let bestConfig: IndexConfiguration = [new Set(), Number.POSITIVE_INFINITY];
-
-    for (const seed of seedsList) {
-      if (this.checkTime()) {
-        break;
-      }
-
-      const currentCost = await this.evaluateConfigurationCost(
-        queryWeights,
-        [...seed].map((idx) => idx.indexDefinition)
-      );
-      // The candidates themselves, so the search keeps everything the candidate step set on them
-      const candidateIndexes = new Set(allCandidates);
-      for (const idx of seed) {
-        candidateIndexes.delete(idx);
-      }
-      const [finalIndexes, finalCost] = await this.enumerateGreedy(
-        queryWeights,
-        new Set(seed),
-        currentCost,
-        candidateIndexes
-      );
-
-      if (finalCost < bestConfig[1]) {
-        bestConfig = [finalIndexes, finalCost];
-      }
+    if (this.checkTime()) {
+      return [new Set(), Number.POSITIVE_INFINITY];
     }
 
-    return bestConfig;
+    const currentCost = await this.evaluateConfigurationCost(queryWeights, []);
+    // The candidates themselves, so the search keeps everything the candidate step set on them
+    return await this.enumerateGreedy(queryWeights, new Set(), currentCost, new Set(allCandidates));
   }
 
   /** Generates index candidates from queries, with batch creation. */
@@ -196,7 +166,7 @@ export class DatabaseTuningAdvisor extends IndexTuningBase {
     // The parser must be loaded before the synchronous index comparison.
     await loadParser();
 
-    const tableColumnsUsage = this.countColumnUsage(workload);
+    const tableColumnsUsage = await this.countColumnUsage(workload);
 
     // Filter out columns that appear in fewer than minColumnUsage queries
     const tableColumns = new Map<string, string[]>();
@@ -222,17 +192,17 @@ export class DatabaseTuningAdvisor extends IndexTuningBase {
     const filteredCandidates = candidates.filter((c) => !this.indexExists(c, existingDefs));
 
     // filter out candidates with columns not used in query conditions
-    const usedColumnCandidates = this.filterCandidatesByQueryConditions(workload, filteredCandidates);
+    const usedColumnCandidates = await this.filterCandidatesByQueryConditions(workload, filteredCandidates);
 
     // filter out long text columns
     return await this.filterLongTextColumns(usedColumnCandidates);
   }
 
   /** table -> {column -> number of queries using it} */
-  private countColumnUsage(workload: readonly QueryWeight[]): Map<string, Map<string, number>> {
+  private async countColumnUsage(workload: readonly QueryWeight[]): Promise<Map<string, Map<string, number>>> {
     const tableColumnsUsage = new Map<string, Map<string, number>>();
     for (const [, stmt] of workload) {
-      const columnsPerTable = this.sqlBindParams.extractStmtColumns(stmt);
+      const columnsPerTable = await this.sqlBindParams.extractStmtColumns(stmt);
       for (const [tbl, cols] of columnsPerTable) {
         let usage = tableColumnsUsage.get(tbl);
         if (!usage) {
@@ -264,9 +234,19 @@ export class DatabaseTuningAdvisor extends IndexTuningBase {
     const alpha = this.paretoAlpha;
     const { minTimeImprovement } = this;
 
+    // Equal definitions are one candidate, and a definition already chosen is not a candidate again.
+    const chosenKeys = new Set([...currentIndexes].map((idx) => idx.indexDefinition.key));
+    const candidatesByKey = new Map<string, IndexRecommendation>();
+    for (const candidate of candidateIndexes) {
+      const { key } = candidate.indexDefinition;
+      if (!chosenKeys.has(key) && !candidatesByKey.has(key)) {
+        candidatesByKey.set(key, candidate);
+      }
+    }
+
     // The tables involved in this analysis
     const tables = new Set<string>();
-    for (const idx of candidateIndexes) {
+    for (const idx of candidatesByKey.values()) {
       tables.add(idx.table);
     }
 
@@ -294,7 +274,7 @@ export class DatabaseTuningAdvisor extends IndexTuningBase {
       let bestObjective = currentObjective;
       let bestTimeImprovement = 0;
 
-      for (const candidate of candidateIndexes) {
+      for (const candidate of candidatesByKey.values()) {
         // Additional size from this index
         const indexSize = await this.estimateIndexSize(candidate.table, candidate.columns);
         // Total space with this index = current space + new index size
@@ -339,7 +319,7 @@ export class DatabaseTuningAdvisor extends IndexTuningBase {
 
       // Add the best index and update metrics
       currentIndexes.add(bestIndex);
-      candidateIndexes.delete(bestIndex);
+      candidatesByKey.delete(bestIndex.indexDefinition.key);
 
       currentTime = bestTime;
       currentSpace = bestSpace;
@@ -367,10 +347,10 @@ export class DatabaseTuningAdvisor extends IndexTuningBase {
   }
 
   /** Filter out index candidates that contain columns not used in query conditions. */
-  filterCandidatesByQueryConditions(
+  async filterCandidatesByQueryConditions(
     workload: readonly QueryWeight[],
     candidates: IndexRecommendation[]
-  ): IndexRecommendation[] {
+  ): Promise<IndexRecommendation[]> {
     if (workload.length === 0 || candidates.length === 0) {
       return candidates;
     }
@@ -382,7 +362,8 @@ export class DatabaseTuningAdvisor extends IndexTuningBase {
       const collector = new ConditionColumnCollector();
       collector.visit(stmt);
 
-      for (const [table, cols] of collector.conditionColumns) {
+      const resolved = await this.catalogColumns.resolve(collector.conditionColumns, collector.unresolved);
+      for (const [table, cols] of resolved) {
         let merged = conditionColumns.get(table);
         if (!merged) {
           merged = new Set();

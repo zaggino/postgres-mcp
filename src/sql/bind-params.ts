@@ -1,6 +1,7 @@
 import { errorMessage } from '../errors.ts';
 import { isJsonObject } from '../json.ts';
 import { log } from '../log.ts';
+import { CatalogColumns } from './catalog-columns.ts';
 import * as cell from './cells.ts';
 import { ColumnCollector, TableAliasVisitor } from './column-collector.ts';
 import type { Identifier } from './literal.ts';
@@ -444,8 +445,11 @@ export class SqlBindParams {
   private readonly sqlDriver: SqlExecutor;
   private readonly columnStatsCache = new Map<string, ColumnStats | null>();
 
-  constructor(sqlDriver: SqlExecutor) {
+  private readonly catalogColumns: CatalogColumns;
+
+  constructor(sqlDriver: SqlExecutor, catalogColumns: CatalogColumns = new CatalogColumns(sqlDriver)) {
     this.sqlDriver = sqlDriver;
+    this.catalogColumns = catalogColumns;
   }
 
   /**
@@ -609,7 +613,7 @@ export class SqlBindParams {
       const aliasVisitor = new TableAliasVisitor();
       aliasVisitor.visit(stmt);
       return {
-        tableColumns: this.extractStmtColumns(stmt),
+        tableColumns: await this.extractStmtColumns(stmt),
         aliases: new Map([...aliasVisitor.aliases].map(([alias, table]) => [alias.toLowerCase(), table])),
       };
     } catch {
@@ -623,12 +627,12 @@ export class SqlBindParams {
     return (await this.parseScope(query)).tableColumns;
   }
 
-  /** Extract columns from a parsed SelectStmt. */
-  extractStmtColumns(stmt: AstNode): Map<string, Set<string>> {
+  /** Extract columns from a parsed SelectStmt; an unqualified column goes to the tables of its scope that have it. */
+  async extractStmtColumns(stmt: AstNode): Promise<Map<string, Set<string>>> {
     try {
       const collector = new ColumnCollector();
       collector.visit(stmt);
-      return collector.columns;
+      return await this.catalogColumns.resolve(collector.columns, collector.unresolved);
     } catch {
       log('WARNING', `Error extracting columns from query: ${stmt.type}`);
       return new Map();

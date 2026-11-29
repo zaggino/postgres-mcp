@@ -12,6 +12,7 @@ import { identifier } from '../../../src/sql/literal.ts';
 import { AstNode, loadParser, parseSql } from '../../../src/sql/pg-ast.ts';
 import type { SqlExecutor } from '../../../src/sql/safe-sql.ts';
 import type { Row } from '../../../src/sql/sql-driver.ts';
+import { catalogRows, isCatalogQuery } from '../../support/catalog.ts';
 import { fakeExecutor } from '../../support/fake-executor.ts';
 
 const ID_FALLBACK_PATTERN = /id = (?:46|'46')/u;
@@ -29,9 +30,15 @@ function rows(...items: Row[]): Row[] {
   return items;
 }
 
-/** A driver answering every query through `handler` (an empty result by default). */
+/** The columns the catalog has for the tables the queries of these tests read. */
+const CATALOG = {
+  users: ['id', 'name', 'email', 'age', 'status', 'created'],
+  orders: ['id', 'user_id', 'status', 'total', 'amount', 'order_date'],
+};
+
+/** A driver answering the catalog column lookup from `CATALOG` and every other query through `handler` (empty by default). */
 function createDriver(handler: QueryHandler = () => []) {
-  return fakeExecutor((query) => handler(query));
+  return fakeExecutor((query) => (isCatalogQuery(query) ? catalogRows(CATALOG) : handler(query)));
 }
 
 /** Answers the n-th query with the n-th response, and later queries with no result set. */
@@ -507,7 +514,6 @@ test('basic workload analysis recommends indexes for the queried columns', async
       budgetMb: 50,
       maxRuntimeSeconds: 300,
       maxIndexWidth: 2,
-      seedColumnsCount: 2,
     }
   );
 
@@ -523,7 +529,7 @@ test('basic workload analysis recommends indexes for the queried columns', async
 
 test('replace parameters binds a string column to its most common value', async () => {
   const bind = createAdvisor().sqlBindParams;
-  vi.spyOn(bind, 'extractStmtColumns').mockReturnValue(new Map([['users', new Set(['name', 'id', 'status'])]]));
+  vi.spyOn(bind, 'extractStmtColumns').mockResolvedValue(new Map([['users', new Set(['name', 'id', 'status'])]]));
   const identify = vi.spyOn(bind, 'identifyParameterColumn').mockReturnValue(['users', 'name']);
   vi.spyOn(bind, 'getColumnStatistics').mockResolvedValue({
     kind: 'text',
@@ -541,7 +547,7 @@ test('replace parameters binds a string column to its most common value', async 
 
 test('replace parameters binds a numeric column by range or equality', async () => {
   const bind = createAdvisor().sqlBindParams;
-  vi.spyOn(bind, 'extractStmtColumns').mockReturnValue(new Map([['orders', new Set(['id', 'amount', 'user_id'])]]));
+  vi.spyOn(bind, 'extractStmtColumns').mockResolvedValue(new Map([['orders', new Set(['id', 'amount', 'user_id'])]]));
   vi.spyOn(bind, 'identifyParameterColumn').mockReturnValue(['orders', 'amount']);
   vi.spyOn(bind, 'getColumnStatistics').mockResolvedValue({
     kind: 'float',
@@ -560,7 +566,9 @@ test('replace parameters binds a numeric column by range or equality', async () 
 
 test('replace parameters binds a date column to a date literal', async () => {
   const bind = createAdvisor().sqlBindParams;
-  vi.spyOn(bind, 'extractStmtColumns').mockReturnValue(new Map([['orders', new Set(['id', 'order_date', 'user_id'])]]));
+  vi.spyOn(bind, 'extractStmtColumns').mockResolvedValue(
+    new Map([['orders', new Set(['id', 'order_date', 'user_id'])]])
+  );
   vi.spyOn(bind, 'identifyParameterColumn').mockReturnValue(['orders', 'order_date']);
   vi.spyOn(bind, 'getColumnStatistics').mockResolvedValue({
     kind: 'temporal',
@@ -577,7 +585,7 @@ test('replace parameters binds a date column to a date literal', async () => {
 
 test('replace parameters binds a LIKE parameter to a LIKE pattern', async () => {
   const bind = createAdvisor().sqlBindParams;
-  vi.spyOn(bind, 'extractStmtColumns').mockReturnValue(new Map([['users', new Set(['name', 'email'])]]));
+  vi.spyOn(bind, 'extractStmtColumns').mockResolvedValue(new Map([['users', new Set(['name', 'email'])]]));
   vi.spyOn(bind, 'identifyParameterColumn').mockReturnValue(['users', 'name']);
   vi.spyOn(bind, 'getColumnStatistics').mockResolvedValue({
     kind: 'text',
@@ -594,7 +602,7 @@ test('replace parameters binds a LIKE parameter to a LIKE pattern', async () => 
 
 test('replace parameters binds several parameters of a complex query by column', async () => {
   const bind = createAdvisor().sqlBindParams;
-  vi.spyOn(bind, 'extractStmtColumns').mockReturnValue(
+  vi.spyOn(bind, 'extractStmtColumns').mockResolvedValue(
     new Map([
       ['users', new Set(['id', 'name', 'status'])],
       ['orders', new Set(['id', 'user_id', 'amount', 'order_date'])],
@@ -656,7 +664,7 @@ test('replace parameters binds several parameters of a complex query by column',
 
 test('replace parameters falls back to generic values when no column information is available', async () => {
   const bind = createAdvisor().sqlBindParams;
-  vi.spyOn(bind, 'extractStmtColumns').mockReturnValue(new Map());
+  vi.spyOn(bind, 'extractStmtColumns').mockResolvedValue(new Map());
 
   const simple = await bind.replaceParameters('SELECT * FROM users WHERE id = $1');
   expect(simple).toMatch(ID_FALLBACK_PATTERN);
@@ -759,15 +767,20 @@ test('condition column collector keeps only the columns used in conditions', asy
 
   const collector = new ColumnCollector();
   collector.visit(parsed);
-  expect(toRecord(collector.columns)).toEqual({
-    users: ['age', 'hobby', 'name'],
-  });
+  expect(toRecord(collector.columns)).toEqual({});
+  expect(collector.unresolved).toEqual([
+    { column: 'hobby', tables: ['users'] },
+    { column: 'name', tables: ['users'] },
+    { column: 'age', tables: ['users'] },
+  ]);
 
   const conditions = new ConditionColumnCollector();
   conditions.visit(parsed);
-  expect(toRecord(conditions.conditionColumns)).toEqual({
-    users: ['age', 'name'],
-  });
+  expect(toRecord(conditions.conditionColumns)).toEqual({});
+  expect(conditions.unresolved).toEqual([
+    { column: 'name', tables: ['users'] },
+    { column: 'age', tables: ['users'] },
+  ]);
 });
 
 test('condition column collector includes JOIN condition columns', async () => {
@@ -791,6 +804,16 @@ test('condition column collector includes JOIN condition columns', async () => {
     users: ['active', 'id'],
     orders: ['status', 'user_id'],
   });
+});
+
+test('condition column collector credits a correlated reference to the enclosing query table', async () => {
+  const parsed = await parseStatement(
+    'SELECT o.a FROM orders o WHERE EXISTS (SELECT 1 FROM items i WHERE i.oid = o.id)'
+  );
+
+  const conditions = new ConditionColumnCollector();
+  conditions.visit(parsed);
+  expect(toRecord(conditions.conditionColumns)).toEqual({ orders: ['id'], items: ['oid'] });
 });
 
 test('condition column collector resolves column aliases in conditions', async () => {
@@ -870,7 +893,7 @@ test('filter candidates by query conditions drops candidates with unused columns
     new IndexRecommendation('orders', ['order_date']), // order_date not in conditions
   ];
 
-  const filtered = dta.filterCandidatesByQueryConditions(queries, candidates);
+  const filtered = await dta.filterCandidatesByQueryConditions(queries, candidates);
 
   expect(tableColumns(filtered)).toEqual([
     ['users', ['name']],
@@ -933,12 +956,43 @@ test('condition collector resolves an ORDER BY on a column alias', async () => {
   });
 });
 
+test('condition collector includes the ON conditions of a three-way join', async () => {
+  const parsed = await parseStatement(`
+    SELECT a.x FROM a
+    JOIN b ON a.id = b.a_id
+    JOIN c ON b.id = c.b_id
+    `);
+
+  const collector = new ConditionColumnCollector();
+  collector.visit(parsed);
+
+  expect(toRecord(collector.conditionColumns)).toEqual({
+    a: ['id'],
+    b: ['a_id', 'id'],
+    c: ['b_id'],
+  });
+});
+
+test('condition collector keeps a subquery select list out of the outer table', async () => {
+  const parsed = await parseStatement(`
+    SELECT u.name FROM users u
+    WHERE u.id IN (SELECT o.user_id FROM orders o WHERE o.total > 5)
+    `);
+
+  const collector = new ConditionColumnCollector();
+  collector.visit(parsed);
+
+  expect(toRecord(collector.conditionColumns)).toEqual({
+    users: ['id'],
+    orders: ['total'],
+  });
+});
+
 test('greedy enumeration stops at the minimum time improvement', async () => {
   const dta = new DatabaseTuningAdvisor(createDriver(), {
     budgetMb: 1000,
     maxRuntimeSeconds: 120,
   });
-  vi.spyOn(dta, 'checkTime').mockReturnValue(false);
 
   const queries = [await queryWeight('SELECT * FROM test_table WHERE col1 = 1')];
   const candidateIndexes = new Set<IndexRecommendation>();
@@ -981,6 +1035,64 @@ test('greedy enumeration stops at the minimum time improvement', async () => {
   expect(higherThresholdIndexes.size).toBe(1);
 });
 
+test('greedy enumeration called directly stops once maxRuntimeSeconds have elapsed since construction', async () => {
+  const START_MS = 1_000_000_000;
+  const STEP_MS = 10_000;
+  let clock = START_MS;
+  vi.spyOn(performance, 'now').mockImplementation(() => clock);
+
+  const queries = [await queryWeight('SELECT * FROM test_table WHERE col1 = 1')];
+  const candidates = () => new Set([0, 1, 2, 3].map((i) => new IndexRecommendation('test_table', [`col${i}`])));
+
+  async function indexesChosen(maxRuntimeSeconds: number): Promise<number> {
+    clock = START_MS;
+    const dta = new DatabaseTuningAdvisor(createDriver(), { maxRuntimeSeconds });
+    // Each cost evaluation takes ten seconds; every extra index halves the cost
+    vi.spyOn(dta, 'evaluateConfigurationCost').mockImplementation((_queries, config) => {
+      clock += STEP_MS;
+      return Promise.resolve(1000 / 2 ** config.length);
+    });
+    vi.spyOn(dta, 'estimateIndexSize').mockResolvedValue(1024);
+    vi.spyOn(dta, 'estimateTableSize').mockResolvedValue(1024 * 1024);
+    const [chosen] = await dta.enumerateGreedy(queries, new Set(), 1000, candidates());
+    return chosen.size;
+  }
+
+  try {
+    // The first round (four evaluations, 40 s) exceeds 15 s: one index
+    await expect(indexesChosen(15)).resolves.toBe(1);
+    // A limit not reached keeps adding indexes
+    await expect(indexesChosen(100_000)).resolves.toBe(4);
+  } finally {
+    vi.restoreAllMocks();
+  }
+});
+
+test('greedy enumeration treats equal candidates as one and never re-adds a chosen index', async () => {
+  const dta = createAdvisor();
+  vi.spyOn(dta, 'evaluateConfigurationCost').mockImplementation((_queries, config) =>
+    Promise.resolve(config.length === 0 ? 100 : 10)
+  );
+  vi.spyOn(dta, 'estimateIndexSize').mockResolvedValue(1024);
+  vi.spyOn(dta, 'estimateTableSize').mockResolvedValue(1024 * 1024);
+
+  const queries = [await queryWeight('SELECT * FROM test_table WHERE col1 = 1')];
+  const twin = new IndexRecommendation('test_table', ['col1']);
+  const candidates = new Set([twin, new IndexRecommendation('test_table', ['col1'])]);
+
+  const [chosen, cost] = await dta.enumerateGreedy(queries, new Set(), 100, candidates);
+  expect([...chosen].map((idx) => idx.definition)).toEqual([twin.definition]);
+  expect(cost).toBe(10);
+
+  const [again] = await dta.enumerateGreedy(
+    queries,
+    new Set([twin]),
+    10,
+    new Set([new IndexRecommendation('test_table', ['col1'])])
+  );
+  expect(again.size).toBe(1);
+});
+
 test('greedy enumeration of a workload the planner costs at zero recommends no index', async () => {
   const dta = createAdvisor();
   vi.spyOn(dta, 'evaluateConfigurationCost').mockResolvedValue(0);
@@ -994,7 +1106,6 @@ test('greedy enumeration of a workload the planner costs at zero recommends no i
 
 test('greedy enumeration recommends an index that brings the workload cost to zero and stops there', async () => {
   const dta = createAdvisor();
-  vi.spyOn(dta, 'checkTime').mockReturnValue(false);
   const toZero = new IndexRecommendation('test_table', ['col1']);
   const toHalf = new IndexRecommendation('test_table', ['col2']);
   vi.spyOn(dta, 'evaluateConfigurationCost').mockImplementation((_queries, config) => {

@@ -13,8 +13,8 @@ export class ConditionColumnCollector extends Visitor {
   /** Target-list aliases seen so far, by name. */
   readonly conditionAliases = new Map<string, ColumnAlias>();
   private inCondition = false;
+  /** One scope per SelectStmt being visited; their count is the query level. */
   private readonly scopes: Scope[] = [];
-  private queryLevel = 0;
 
   /**
    * Visit a SelectStmt node: collect its column aliases, then visit its
@@ -22,9 +22,8 @@ export class ConditionColumnCollector extends Visitor {
    * GROUP BY is deliberately not treated as a condition.
    */
   visitSelectStmt(_ancestors: readonly AstNode[], node: AstNode): void {
-    this.queryLevel += 1;
     this.scopes.push(scopeOf(node.nodes('fromClause')));
-    collectColumnAliases(node, this.queryLevel, this.conditionAliases);
+    collectColumnAliases(node, this.scopes.length, this.conditionAliases);
 
     const conditions = [
       node.node('whereClause'),
@@ -40,7 +39,6 @@ export class ConditionColumnCollector extends Visitor {
     this.inCondition = cached;
 
     this.scopes.pop();
-    this.queryLevel -= 1;
   }
 
   /**
@@ -48,18 +46,14 @@ export class ConditionColumnCollector extends Visitor {
    * a column alias processes the aliased expression instead.
    */
   visitColumnRef(_ancestors: readonly AstNode[], node: AstNode): void {
-    if (!this.inCondition) {
-      return;
-    }
-
-    const scope = this.scopes.at(-1);
+    const scope = this.inCondition ? this.scopes.at(-1) : undefined;
     if (!scope) {
       return;
     }
 
     const alias = aliasOf(node, this.conditionAliases);
     if (alias) {
-      if (alias.level === this.queryLevel) {
+      if (alias.level === this.scopes.length) {
         this.visit(alias.node);
       }
       return;

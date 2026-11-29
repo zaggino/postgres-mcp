@@ -6,7 +6,7 @@ import { parseIndexStmt } from './index-definition.ts';
 import type { Identifier } from './literal.ts';
 import { paramSqlToQuery } from './literal.ts';
 import type { AstValue, RawStmtJson } from './pg-ast.ts';
-import { asWrappedNode, classifyField, classifyItem, parseSql, SqlParseError } from './pg-ast.ts';
+import { asWrappedNode, classifyField, classifyValue, parseSql, SqlParseError } from './pg-ast.ts';
 import type { DbConnPool, QueryOptions, ResultSet, Row, SqlExecutor, Table, TableOptions } from './sql-driver.ts';
 import { QueryTimeoutError } from './sql-driver.ts';
 
@@ -85,9 +85,9 @@ function checkHypotheticalIndexDefinition(args: unknown): void {
   }
   const { elements, including, whereClause } = parseIndexStmt(definition);
   for (const element of [...elements, ...including]) {
-    validateValue(classifyItem(element.expr));
+    validateValue(classifyValue(element.expr));
   }
-  validateValue(classifyItem(whereClause));
+  validateValue(classifyValue(whereClause));
 }
 
 function checkFunctionCall(fields: JsonObject): void {
@@ -163,10 +163,10 @@ function validateNode(type: string, fields: JsonObject): void {
 function validateValue(classified: AstValue): void {
   if (classified.kind === 'list') {
     for (const item of classified.items) {
-      validateValue(classifyItem(item));
+      validateValue(item);
     }
   } else if (classified.kind === 'node') {
-    validateNode(classified.type, classified.fields);
+    validateNode(classified.node.type, classified.node.fields);
   } else if (classified.kind === 'struct') {
     throw new Error('Unrecognised structure in parse tree');
   }

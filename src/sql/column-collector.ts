@@ -26,14 +26,14 @@ export class TableAliasVisitor extends Visitor {
 
 /** The tables a query level reads, and its table aliases resolved to table names. */
 export interface Scope {
-  aliases: ReadonlyMap<string, string>;
-  tables: ReadonlySet<string>;
+  readonly aliases: ReadonlyMap<string, string>;
+  readonly tables: ReadonlySet<string>;
 }
 
 /** A target-list alias: the aliased expression and the query level that defines it. */
 export interface ColumnAlias {
-  level: number;
-  node: AstNode | undefined;
+  readonly level: number;
+  readonly node: AstNode | undefined;
 }
 
 /**
@@ -87,15 +87,9 @@ export class ColumnCollector extends Visitor {
   /** Collected columns, keyed by table. */
   readonly columns = new Map<string, Set<string>>();
   private readonly contextStack: Scope[] = [];
-  private insideSelect: boolean;
+  private insideSelect = false;
   private readonly columnAliases = new Map<string, ColumnAlias>();
-  private currentQueryLevel: number;
-
-  constructor() {
-    super();
-    this.insideSelect = false;
-    this.currentQueryLevel = 0;
-  }
+  private currentQueryLevel = 0;
 
   /** Visit a SelectStmt node and process its targetList for column aliases. */
   visitSelectStmt(_ancestors: readonly AstNode[], node: AstNode): void {

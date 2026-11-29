@@ -33,6 +33,10 @@ describeWithPostgres('restricted mode session defaults', ({ connectionString }) 
         await databaseClient.query(
           `CREATE FUNCTION public.lower(text) RETURNS text LANGUAGE sql AS $$ SELECT 'shadowed'::text $$`
         );
+        // The session settings run while this path is in effect; an unqualified set_config there would call this one.
+        await databaseClient.query(
+          `CREATE FUNCTION public.set_config(text, text, boolean) RETURNS text LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'shadowed set_config'; END $$`
+        );
       } finally {
         await databaseClient.end();
       }

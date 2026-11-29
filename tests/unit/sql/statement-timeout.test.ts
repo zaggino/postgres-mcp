@@ -32,7 +32,7 @@ function issued(fake: ReturnType<typeof createFakePool>): string[] {
 }
 
 const PG_CATALOG_FIRST =
-  "SELECT set_config('search_path', CASE WHEN current_setting('search_path') = '' THEN 'pg_catalog' ELSE 'pg_catalog, ' || current_setting('search_path') END, false) WHERE btrim(split_part(current_setting('search_path'), ',', 1)) <> 'pg_catalog'";
+  "SELECT pg_catalog.set_config('search_path', CASE WHEN pg_catalog.current_setting('search_path') OPERATOR(pg_catalog.=) '' THEN 'pg_catalog' ELSE 'pg_catalog, ' OPERATOR(pg_catalog.||) pg_catalog.current_setting('search_path') END, false) WHERE pg_catalog.btrim(pg_catalog.split_part(pg_catalog.current_setting('search_path'), ',', 1)) OPERATOR(pg_catalog.<>) 'pg_catalog'";
 
 test('restricted mode sets the timeout, string and search_path settings before BEGIN', async () => {
   const { fake, conn } = setup();

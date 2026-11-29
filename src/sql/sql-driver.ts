@@ -464,6 +464,14 @@ function transactionStatements(forceReadonly: boolean): { begin: string; end: st
 }
 
 /**
+ * Puts `pg_catalog` first on the current `search_path` unless it already is, keeping the rest; handles an empty path.
+ * Every function and operator in it is qualified with `pg_catalog`, because it runs while the unsafe path is still in
+ * effect: an unqualified `set_config` could resolve to a same-signature function earlier on that path.
+ */
+const PG_CATALOG_FIRST =
+  "SELECT pg_catalog.set_config('search_path', CASE WHEN pg_catalog.current_setting('search_path') OPERATOR(pg_catalog.=) '' THEN 'pg_catalog' ELSE 'pg_catalog, ' OPERATOR(pg_catalog.||) pg_catalog.current_setting('search_path') END, false) WHERE pg_catalog.btrim(pg_catalog.split_part(pg_catalog.current_setting('search_path'), ',', 1)) OPERATOR(pg_catalog.<>) 'pg_catalog'";
+
+/**
  * The session settings a call applies, in order, sent before BEGIN in their own message.
  *
  * Before BEGIN so they are session-level: SET LOCAL ends with the transaction, so unrestricted SQL such as
@@ -485,10 +493,6 @@ function sessionSettings({
     ...(restrictedSession ? ['SET standard_conforming_strings = on', PG_CATALOG_FIRST] : []),
   ];
 }
-
-/** Puts `pg_catalog` first on the current `search_path` unless it already is, keeping the rest; handles an empty path. */
-const PG_CATALOG_FIRST =
-  "SELECT set_config('search_path', CASE WHEN current_setting('search_path') = '' THEN 'pg_catalog' ELSE 'pg_catalog, ' || current_setting('search_path') END, false) WHERE btrim(split_part(current_setting('search_path'), ',', 1)) <> 'pg_catalog'";
 
 /**
  * Runs the cleanup statement in a transaction of the call's kind, as one round trip; false if it failed. A failure

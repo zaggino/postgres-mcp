@@ -2,7 +2,7 @@ import { beforeAll, expect, test, vi } from 'vitest';
 
 import { ExplainPlanArtifact } from '../../../src/artifacts.ts';
 import { ConditionColumnCollector, DatabaseTuningAdvisor } from '../../../src/index/dta-calc.ts';
-import type { QueryWeight } from '../../../src/index/index-opt-base.ts';
+import type { IndexConfiguration, QueryWeight } from '../../../src/index/index-opt-base.ts';
 import { IndexRecommendation, IndexTuningBase } from '../../../src/index/index-opt-base.ts';
 import { ColumnCollector, PgFloat } from '../../../src/sql/bind-params.ts';
 import { CellError } from '../../../src/sql/cells.ts';
@@ -960,6 +960,52 @@ test('greedy enumeration stops at the minimum time improvement', async () => {
   dta.minTimeImprovement = 0.25;
   const [higherThresholdIndexes] = await dta.enumerateGreedy(queries, new Set(), baseCost, new Set(candidateIndexes));
   expect(higherThresholdIndexes.size).toBe(1);
+});
+
+test('greedy enumeration of a workload the planner costs at zero recommends no index', async () => {
+  const dta = createAdvisor();
+  vi.spyOn(dta, 'evaluateConfigurationCost').mockResolvedValue(0);
+  vi.spyOn(dta, 'estimateTableSize').mockResolvedValue(1024 * 1024);
+
+  const queries = [await queryWeight('SELECT * FROM test_table WHERE col1 = 1')];
+  const candidates = new Set([new IndexRecommendation('test_table', ['col1'])]);
+
+  await expect(dta.enumerateGreedy(queries, new Set(), 0, candidates)).resolves.toEqual([new Set(), 0]);
+});
+
+test('greedy enumeration recommends an index that brings the workload cost to zero and stops there', async () => {
+  const dta = createAdvisor();
+  vi.spyOn(dta, 'checkTime').mockReturnValue(false);
+  const toZero = new IndexRecommendation('test_table', ['col1']);
+  const toHalf = new IndexRecommendation('test_table', ['col2']);
+  vi.spyOn(dta, 'evaluateConfigurationCost').mockImplementation((_queries, config) => {
+    if (config.includes(toZero.indexDefinition)) {
+      return Promise.resolve(0);
+    }
+    return Promise.resolve(config.includes(toHalf.indexDefinition) ? 50 : 100);
+  });
+  vi.spyOn(dta, 'estimateIndexSize').mockResolvedValue(1024);
+  vi.spyOn(dta, 'estimateTableSize').mockResolvedValue(1024 * 1024);
+
+  const queries = [await queryWeight('SELECT * FROM test_table WHERE col1 = 1')];
+
+  await expect(dta.enumerateGreedy(queries, new Set(), 100, new Set([toZero, toHalf]))).resolves.toEqual([
+    new Set([toZero]),
+    0,
+  ]);
+});
+
+test('a workload the planner costs at zero is reported with a zero base cost', async () => {
+  const dta = createAdvisor();
+  vi.spyOn(dta, 'evaluateConfigurationCost').mockResolvedValue(0);
+  vi.spyOn(dta, 'estimateIndexSize').mockResolvedValue(1024);
+
+  const queries = [await queryWeight('SELECT * FROM test_table WHERE col1 = 1')];
+  const config: IndexConfiguration = [new Set([new IndexRecommendation('test_table', ['col1'])]), 0];
+  const [recommendation] = await dta.formatRecommendations(queries, config);
+
+  expect(recommendation?.individualBaseCost).toBe(0);
+  expect(recommendation?.progressiveBaseCost).toBe(0);
 });
 
 test('explain plan diff reports the change from a sequential to an index scan', () => {

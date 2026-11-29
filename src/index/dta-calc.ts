@@ -294,8 +294,9 @@ export class DatabaseTuningAdvisor extends IndexTuningBase {
     let currentObjective =
       currentCost > 0 && currentSpace > 0 ? pyLog(currentTime) + alpha * pyLog(currentSpace) : Number.POSITIVE_INFINITY;
 
-    // Exits through the stopping criteria inside the loop.
-    while (true) {
+    // No index can lower a zero cost (and the relative improvement divides by it), so the search stops there;
+    // otherwise it exits through the stopping criteria inside the loop.
+    while (currentTime > 0) {
       let bestIndex: IndexRecommendation | undefined;
       let bestTime = currentTime;
       let bestSpace = currentSpace;
@@ -327,7 +328,8 @@ export class DatabaseTuningAdvisor extends IndexTuningBase {
           continue;
         }
 
-        const testObjective = pyLog(testTime) + alpha * pyLog(testSpace);
+        // A configuration the planner costs at zero cannot be beaten.
+        const testObjective = testTime > 0 ? pyLog(testTime) + alpha * pyLog(testSpace) : Number.NEGATIVE_INFINITY;
 
         // Select the index with the best time improvement that meets our threshold
         if (testObjective < bestObjective && timeImprovement > bestTimeImprovement) {

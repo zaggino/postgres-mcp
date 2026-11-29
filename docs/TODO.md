@@ -257,10 +257,6 @@ Replace the tuples with `{ query, stmt, weight }`, `{ indexes, cost }` and `{ qu
 
 The per-sequence `SELECT … FROM <sequence>` in `src/database-health/sequence-health-calc.ts` errors with "permission denied" before `has_sequence_privilege` is consulted, so a role that cannot read one sequence gets no sequence report. Skip, or report, an unreadable sequence instead.
 
-## 2026-11-28 · Minor · Bug · A zero workload cost is reported as a base cost of 1
-
-`generateRecommendations` in `src/index/index-opt-base.ts` computes the base cost as `evaluateConfigurationCost(...) || 1`, so a workload the planner costs at 0 reports `base_cost: 1` in the advisor's `benefit_*` objects and summary, and its improvement multiple is computed against that 1. `costBenefit` (`src/index/advisor-result.ts`) already reports a zero cost as a null multiple; drop the fallback so the real cost reaches the output.
-
 ## 2026-11-28 · Minor · Refactor · The outputSchema rule is held by convention, not types
 
 `registerDatabaseTool` in `src/server.ts` sets `isError` on every failure of a tool with an `outputSchema`, which holds only because such a tool's body throws instead of returning an error result (`src/tools/analysis.ts`). A body that returns `formatError(...)` or text without `structuredContent` type-checks and then fails SDK output validation with an opaque error. Let the wrapper build `{ content, structuredContent }` from a typed body return for these tools; it fits with "Each tool is split between `src/server.ts` and `src/tools/`".

@@ -472,7 +472,7 @@ export abstract class IndexTuningBase {
     const recommendations: IndexRecommendationAnalysis[] = [];
     let totalSize = 0;
     const budgetBytes = this.budgetMb * MEGABYTE;
-    const individualBaseCost = (await this.evaluateConfigurationCost(queryWeights, [])) || 1;
+    const individualBaseCost = await this.evaluateConfigurationCost(queryWeights, []);
     let progressiveBaseCost = individualBaseCost;
     const indexesSoFar: IndexRecommendation[] = [];
     for (const indexConfig of bestConfig[0]) {

@@ -1,4 +1,3 @@
-import type { vi } from 'vitest';
 import { describe, expect, it } from 'vitest';
 
 import type { SqlExecutor } from '../../../src/sql/safe-sql.ts';
@@ -7,55 +6,54 @@ import { TopQueriesCalc } from '../../../src/top-queries/top-queries-calc.ts';
 import type { RowHandler } from '../../support/fake-executor.ts';
 import { fakeExecutor } from '../../support/fake-executor.ts';
 
-type ExecuteResultSet = SqlExecutor['executeResultSet'];
+type ExecuteResultSetSpy = ReturnType<typeof fakeExecutor>['executeResultSet'];
 
 function row(cells: Row): Row {
   return cells;
 }
 
-/** Answers the extension check as installed, and every other query through `handler`. */
-function withPgStatStatements(handler: RowHandler): RowHandler {
-  return (query, params) =>
-    query.includes('FROM pg_extension') ? [row({ extversion: '1.11' })] : handler(query, params);
+/** A fake executor that answers the extension check as installed, and every other query through `handler`. */
+function pgStatStatementsExecutor(handler: RowHandler) {
+  return fakeExecutor((query, params) =>
+    query.includes('FROM pg_extension') ? [row({ extversion: '1.11' })] : handler(query, params)
+  );
 }
 
 function createDriver(): {
   driver: SqlExecutor;
-  executeResultSet: ReturnType<typeof vi.fn<ExecuteResultSet>>;
+  executeResultSet: ExecuteResultSetSpy;
 } {
-  const driver = fakeExecutor(
-    withPgStatStatements((query) =>
-      query.includes('pg_stat_statements')
-        ? [
-            row({
-              query: 'SELECT * FROM users',
-              calls: 100,
-              total_exec_time: 1000,
-              mean_exec_time: 10,
-              rows: 1000,
-            }),
-            row({
-              query: 'SELECT * FROM orders',
-              calls: 50,
-              total_exec_time: 750,
-              mean_exec_time: 15,
-              rows: 500,
-            }),
-            row({
-              query: 'SELECT * FROM products',
-              calls: 200,
-              total_exec_time: 500,
-              mean_exec_time: 2.5,
-              rows: 2000,
-            }),
-          ]
-        : undefined
-    )
+  const driver = pgStatStatementsExecutor((query) =>
+    query.includes('pg_stat_statements')
+      ? [
+          row({
+            query: 'SELECT * FROM users',
+            calls: 100,
+            total_exec_time: 1000,
+            mean_exec_time: 10,
+            rows: 1000,
+          }),
+          row({
+            query: 'SELECT * FROM orders',
+            calls: 50,
+            total_exec_time: 750,
+            mean_exec_time: 15,
+            rows: 500,
+          }),
+          row({
+            query: 'SELECT * FROM products',
+            calls: 200,
+            total_exec_time: 500,
+            mean_exec_time: 2.5,
+            rows: 2000,
+          }),
+        ]
+      : undefined
   );
   return { driver, executeResultSet: driver.executeResultSet };
 }
 
-function executedQuery(executeResultSet: ReturnType<typeof vi.fn<ExecuteResultSet>>): string {
+function executedQuery(executeResultSet: ExecuteResultSetSpy): string {
   return String(executeResultSet.mock.lastCall?.[0]);
 }
 
@@ -83,20 +81,18 @@ describe(TopQueriesCalc, () => {
   });
 
   it('writes a call count above 2^53 exactly and a NaN time as a string', async () => {
-    const driver = fakeExecutor(
-      withPgStatStatements((query) =>
-        query.includes('pg_stat_statements')
-          ? [
-              row({
-                query: 'SELECT 1',
-                calls: 9_007_199_254_740_993n,
-                total_exec_time: 1,
-                mean_exec_time: Number.NaN,
-                rows: 1,
-              }),
-            ]
-          : undefined
-      )
+    const driver = pgStatStatementsExecutor((query) =>
+      query.includes('pg_stat_statements')
+        ? [
+            row({
+              query: 'SELECT 1',
+              calls: 9_007_199_254_740_993n,
+              total_exec_time: 1,
+              mean_exec_time: Number.NaN,
+              rows: 1,
+            }),
+          ]
+        : undefined
     );
 
     const result = await new TopQueriesCalc(driver).getTopQueriesByTime(1);

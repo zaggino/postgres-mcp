@@ -458,9 +458,9 @@ test('keeps the version cache separate for each connection pool', async () => {
   const versioned =
     (version: string): QueryHandler =>
     ({ text }) =>
-      text === 'SHOW server_version' ? [rowsResult([{ server_version: version }])] : [noRowsResult];
-  const a = createFakePool(versioned('15.4'));
-  const b = createFakePool(versioned('16.2'));
+      text === 'SHOW server_version_num' ? [rowsResult([{ server_version_num: version }])] : [noRowsResult];
+  const a = createFakePool(versioned('150004'));
+  const b = createFakePool(versioned('160002'));
 
   const versionA = await getPostgresVersion(
     getSqlDriver(AccessMode.UNRESTRICTED, new DbConnPool('postgresql://h/a', () => a.pool), {
@@ -478,11 +478,11 @@ test('keeps the version cache separate for each connection pool', async () => {
 
 test('caches the version per executor when the executor has no pool', async () => {
   const executor = (version: string) => {
-    const driver: SqlExecutor = fakeExecutor(() => [{ server_version: version }]);
+    const driver: SqlExecutor = fakeExecutor(() => [{ server_version_num: version }]);
     return { executeResultSet: driver.executeResultSet, driver };
   };
-  const a = executor('15.4');
-  const b = executor('16.2');
+  const a = executor('150004');
+  const b = executor('160002');
 
   const versions = [
     await getPostgresVersion(a.driver),
@@ -492,4 +492,11 @@ test('caches the version per executor when the executor has no pool', async () =
 
   expect(versions).toEqual([15, 15, 16]);
   expect(a.executeResultSet).toHaveBeenCalledOnce();
+});
+
+test('reads the major version of a pre-release server from server_version_num', async () => {
+  // A server reporting server_version 17beta1 sends server_version_num 170000.
+  const driver: SqlExecutor = fakeExecutor(() => [{ server_version_num: '170000' }]);
+
+  await expect(getPostgresVersion(driver)).resolves.toBe(17);
 });

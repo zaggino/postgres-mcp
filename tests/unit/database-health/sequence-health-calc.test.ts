@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 
 import { SequenceHealthCalc } from '../../../src/database-health/sequence-health-calc.ts';
-import { fakeExecutor } from '../../support/fake-executor.ts';
+import { fakeExecutor, sentQueries } from '../../support/fake-executor.ts';
 
 describe('SequenceHealthCalc.parseSequenceName', () => {
   it('parses a simple unquoted sequence name', () => {
@@ -60,7 +60,10 @@ describe('SequenceHealthCalc.sequenceDangerCheck', () => {
     const calc = new SequenceHealthCalc(
       fakeExecutor((query) => {
         if (query.includes('has_sequence_privilege')) {
-          return [{ readable: true, last_value: 32_000 }];
+          return [{ readable: true }];
+        }
+        if (query.includes('last_value')) {
+          return [{ last_value: 32_000 }];
         }
         return [
           {
@@ -75,5 +78,27 @@ describe('SequenceHealthCalc.sequenceDangerCheck', () => {
     );
 
     await expect(calc.sequenceDangerCheck()).resolves.toContain('(32,000 of 32,767, 767 remaining)');
+  });
+
+  it('skips a sequence the role cannot read, reports the others, and never selects from it', async () => {
+    const executor = fakeExecutor((query) => {
+      if (query.includes('has_sequence_privilege')) {
+        return [{ readable: !query.includes('locked_seq') }];
+      }
+      if (query.includes('last_value')) {
+        return [{ last_value: 32_000 }];
+      }
+      return [
+        { table: 'a', column: 'id', column_type: 'smallint', default_value: "nextval('open_seq'::regclass)" },
+        { table: 'b', column: 'id', column_type: 'smallint', default_value: "nextval('locked_seq'::regclass)" },
+      ];
+    });
+
+    const report = await new SequenceHealthCalc(executor).sequenceDangerCheck();
+
+    expect(report).toBe(
+      "Sequences approaching maximum value:\nSequence 'public.open_seq' used for a.id has used 97.7% of available values (32,000 of 32,767, 767 remaining)\nSkipped 1 sequence(s) the current role cannot read: public.locked_seq"
+    );
+    expect(sentQueries(executor.executeResultSet).filter((q) => q.includes('FROM "public"."locked_seq"'))).toEqual([]);
   });
 });

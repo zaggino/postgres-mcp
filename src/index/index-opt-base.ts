@@ -3,12 +3,13 @@ import { readFileSync } from 'node:fs';
 import { errorMessage, UsageError } from '../errors.ts';
 import { ExplainPlanTool } from '../explain/explain-plan.ts';
 import { isJsonObject } from '../json.ts';
-import { logLine } from '../log.ts';
+import { log, logLine } from '../log.ts';
 import { SqlBindParams } from '../sql/bind-params.ts';
 import * as cell from '../sql/cells.ts';
 import { TableAliasVisitor } from '../sql/column-collector.ts';
 import { readPgStatStatements, requireHypopg } from '../sql/extension-utils.ts';
 import { IndexDefinition } from '../sql/index-definition.ts';
+import { identifier } from '../sql/literal.ts';
 import { AstNode, parseSql } from '../sql/pg-ast.ts';
 import type { SqlExecutor } from '../sql/safe-sql.ts';
 import { SafeSqlDriver, queryRows } from '../sql/safe-sql.ts';
@@ -547,12 +548,14 @@ export abstract class IndexTuningBase {
 
     let size: number;
     try {
-      const query = 'SELECT pg_total_relation_size(quote_ident({})) as rel_size';
-      const result = await SafeSqlDriver.executeParamQuery(this.sqlDriver, query, [table]);
+      // to_regclass takes the quoted identifier as text and gives NULL for a missing table.
+      const query = 'SELECT pg_total_relation_size(to_regclass({})) AS rel_size';
+      const result = await SafeSqlDriver.executeParamQuery(this.sqlDriver, query, [identifier(table).toSql()]);
 
-      size = cell.integer(cell.single(result), 'rel_size');
+      const relSize = cell.nullableInteger(cell.single(result), 'rel_size');
+      size = relSize ?? (await this.estimateTableSize(table));
     } catch (error) {
-      logLine(`Error getting table size for ${table}: ${errorMessage(error)}`);
+      log('WARNING', `Error getting table size for ${table}: ${errorMessage(error)}`);
       size = await this.estimateTableSize(table);
     }
     this.tableSizeCache.set(table, size);
@@ -562,16 +565,14 @@ export abstract class IndexTuningBase {
   /** Estimate the size of a table if we can't get it from the database. */
   async estimateTableSize(table: string): Promise<number> {
     try {
-      // The table name becomes a string literal here, which is not valid SQL
-      // after FROM; the resulting error leads to the default size.
       const result = await SafeSqlDriver.executeParamQuery(this.sqlDriver, 'SELECT count(*) as row_count FROM {}', [
-        table,
+        identifier(table),
       ]);
       const rowCount = cell.integer(cell.single(result), 'row_count');
       // Rough estimate: assume 1KB per row
       return rowCount * 1024;
     } catch (error) {
-      logLine(`Error estimating table size for ${table}: ${errorMessage(error)}`);
+      log('WARNING', `Error estimating table size for ${table}: ${errorMessage(error)}`);
     }
 
     return DEFAULT_TABLE_SIZE_BYTES;

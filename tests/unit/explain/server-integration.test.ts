@@ -98,7 +98,7 @@ test('explain_query with hypothetical indexes explains with them when hypopg is 
 });
 
 test('explain_query with hypothetical indexes reports a missing hypopg extension', async () => {
-  useDriver(fakeExecutor((query) => (query === 'SHOW server_version' ? [{ server_version: '16.0' }] : [])));
+  useDriver(fakeExecutor((query) => (query === 'SHOW server_version_num' ? [{ server_version_num: '160000' }] : [])));
 
   const text = await explainQuery({
     sql: "SELECT * FROM users WHERE email = 'test@example.com'",

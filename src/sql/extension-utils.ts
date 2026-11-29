@@ -27,7 +27,8 @@ export function resetPostgresVersionCache(): void {
 }
 
 /**
- * Get the major PostgreSQL version as an integer (e.g. 16 for PostgreSQL 16.2).
+ * Get the major PostgreSQL version as an integer (e.g. 16 for PostgreSQL 16.2). Read from `server_version_num`
+ * (e.g. 160002), so a pre-release such as `17beta1` parses.
  */
 export async function getPostgresVersion(sqlDriver: SqlExecutor): Promise<number> {
   const cached = versions.get(poolCacheKey(sqlDriver));
@@ -35,13 +36,14 @@ export async function getPostgresVersion(sqlDriver: SqlExecutor): Promise<number
     return cached;
   }
 
-  const versionString = cell.text(cell.single(await queryRows(sqlDriver, 'SHOW server_version')), 'server_version');
-  // Extract the major version (before the first dot)
-  const majorVersion = versionString.split('.')[0] ?? '';
-  if (!INTEGER.test(majorVersion)) {
-    throw new Error(`Invalid PostgreSQL version: ${versionString}`);
+  const versionNum = cell.text(
+    cell.single(await queryRows(sqlDriver, 'SHOW server_version_num')),
+    'server_version_num'
+  );
+  if (!INTEGER.test(versionNum)) {
+    throw new Error(`Invalid PostgreSQL version: ${versionNum}`);
   }
-  const version = Number.parseInt(majorVersion, 10);
+  const version = Math.floor(Number.parseInt(versionNum, 10) / 10_000);
 
   versions.set(poolCacheKey(sqlDriver), version);
   return version;

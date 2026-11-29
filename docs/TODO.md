@@ -10,14 +10,6 @@ Follow-ups for this repository. Each entry is a heading of the form `## YYYY-MM-
 
 Its agent instructions require the file itself to be updated in the same change that makes a statement in it wrong, and a lesson to be recorded for any non-obvious pitfall, not only after a correction from the user. Its tests follow "one test file per behaviour". Decide which of these to adopt in `AGENTS.md`.
 
-## 2026-11-26 · Minor · Bug · Table-size estimate always falls back to 10 MB
-
-`getTableSize` in `src/index/index-opt-base.ts` runs `pg_total_relation_size(quote_ident({}))`; the placeholder is expanded to a string literal and `quote_ident` returns text, which `pg_total_relation_size` does not accept. The query always fails and `estimateTableSize` supplies the fallback, so index-size limits use a wrong table size.
-
-## 2026-11-26 · Minor · Bug · Replication health check returns nothing in restricted mode
-
-`ReplicationCalc` in `src/database-health/replication-calc.ts` uses WAL functions such as `pg_last_wal_receive_lsn()` that are not in the function allowlist in `src/sql/allowlists.ts`. In restricted mode the lag query is rejected and the check reports nothing. `ReplicationCalc.#tryQuery` treats that `QueryValidationError` as "not available"; once the allowlist accepts the lag query, drop the `QueryValidationError` case there, so a later allowlist regression in internal SQL is reported instead of hidden.
-
 ## 2026-11-26 · Minor · Bug · Bind-parameter collector has a dead `AEXPR_OP` branch and may miss `IN (SELECT ...)`
 
 The `A_Expr` visitor of `ColumnCollector` in `src/sql/column-collector.ts` ends with a branch for `kind === "AEXPR_OP"` with a `SelectStmt` right-hand side, ported from upstream's `kind == 0` whose comment meant `IN`. The block just above already visits any `SelectStmt` right-hand side in its own scope, so the branch only repeats that visit. `libpg-query` parses `x IN (SELECT ...)` as a `SubLink` (`ANY_SUBLINK`), not an `A_Expr`, and `x IN (1, 2)` as `AEXPR_IN` with a `List`, so neither form reaches the branch. Delete it, and check whether the columns of an `IN (SELECT ...)` subquery are collected in the subquery's scope.
@@ -78,10 +70,6 @@ The fallback plan built in `src/explain/explain-plan.ts` has no `Node Type`, so 
 
 `src/database-health/index-health-calc.ts` splits column lists on `", "`, so an expression index containing a comma is split into bogus columns.
 
-## 2026-11-26 · Minor · Bug · Vacuum health default `maxValue` looks like a typo
-
-`src/database-health/vacuum-health-calc.ts` defaults `maxValue` to 2146483648, probably meant to be 2147483647 (2^31 - 1).
-
 ## 2026-11-26 · Minor · Refactor · Seed-column handling in the advisor is partly dead
 
 `seedColumnsCount` and `minColumnUsage` in `src/index/dta-calc.ts` are only partly used: `generateRecommendations` starts the greedy search from the empty seed alone, so no seed pass uses them. Either implement the seed pass or remove the options.
@@ -93,10 +81,6 @@ The fallback plan built in `src/explain/explain-plan.ts` has no `Node Type`, so 
 ## 2026-11-26 · Minor · Bug · Time limit is not hit immediately without `analyzeWorkload`
 
 `analysisStartTime` in `src/index/dta-calc.ts` defaults to 0 and is compared with `performance.now()`. Calling `enumerateGreedy` without `analyzeWorkload` therefore does not stop at the time limit at once, as it should.
-
-## 2026-11-26 · Minor · Bug · `getPostgresVersion` rejects pre-release versions
-
-`getPostgresVersion` in `src/sql/extension-utils.ts` cannot parse server versions such as `17beta1`, so the version lookup fails on a pre-release server.
 
 ## 2026-11-26 · Minor · Security · Publishing has no approval gate
 
@@ -240,10 +224,6 @@ Replace the tuples with `{ query, stmt, weight }`, `{ indexes, cost }` and `{ qu
 ## 2026-11-28 · Minor · Refactor · `SqlExecutor` carries parameters only `SafeSqlDriver` uses
 
 `executeResultSet(query, params?, forceReadonly?, options?)` and `executeTable(query, forceReadonly?, options?)` are the public seam, but only `SafeSqlDriver` passes `params` and `forceReadonly` to its inner driver, and `SafeSqlDriver` ignores the `forceReadonly` it receives. Type `SafeSqlDriver`'s inner driver as the concrete driver contract and shrink the public seam to `executeResultSet(query, options?)` (`options.cleanup` is used by the explain tool) and `executeTable(query, options?)` (`options.cleanup` is used by `execute_sql`). Also move the static `SafeSqlDriver.executeParamQuery`, which works on any executor, to a free function next to `queryRows`.
-
-## 2026-11-28 · Minor · Bug · One unreadable sequence fails the whole sequence check
-
-The per-sequence `SELECT … FROM <sequence>` in `src/database-health/sequence-health-calc.ts` errors with "permission denied" before `has_sequence_privilege` is consulted, so a role that cannot read one sequence gets no sequence report. Skip, or report, an unreadable sequence instead.
 
 ## 2026-11-28 · Minor · Refactor · The outputSchema rule is held by convention, not types
 

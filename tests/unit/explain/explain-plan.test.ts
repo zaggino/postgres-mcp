@@ -117,7 +117,9 @@ describe(ExplainPlanTool, () => {
     const { driver, executeResultSet } = createDriver();
     executeResultSet.mockImplementation((query) =>
       Promise.resolve(
-        query === 'SHOW server_version' ? cell({ server_version: '16.0' }) : cell({ 'QUERY PLAN': [seqScanPlan] })
+        query === 'SHOW server_version_num'
+          ? cell({ server_version_num: '160000' })
+          : cell({ 'QUERY PLAN': [seqScanPlan] })
       )
     );
 
@@ -132,8 +134,8 @@ describe(ExplainPlanTool, () => {
     bindParams.replacement = 'SELECT * FROM users WHERE id = 42';
     const { driver, executeResultSet } = createDriver();
     executeResultSet.mockImplementation((query) => {
-      if (query === 'SHOW server_version') {
-        return Promise.resolve(cell({ server_version: '15.4' }));
+      if (query === 'SHOW server_version_num') {
+        return Promise.resolve(cell({ server_version_num: '150004' }));
       }
       if (query.includes('EXPLAIN') && query.includes('id = 42')) {
         return Promise.resolve(cell({ 'QUERY PLAN': [seqScanPlan] }));
@@ -145,7 +147,7 @@ describe(ExplainPlanTool, () => {
 
     expect(result).toBeInstanceOf(ExplainPlanArtifact);
     const sent = sentQueries(executeResultSet);
-    expect(sent.some((q) => q.includes('server_version'))).toBe(true);
+    expect(sent.some((q) => q.includes('server_version_num'))).toBe(true);
     const explainCall = sent.find((q) => q.includes('EXPLAIN'));
     expect(explainCall).toBeDefined();
     expect(explainCall).not.toContain('GENERIC_PLAN');
@@ -156,8 +158,8 @@ describe(ExplainPlanTool, () => {
     bindParams.replacement = 'SELECT * FROM users WHERE id = 42';
     const { driver, executeResultSet } = createDriver();
     executeResultSet.mockImplementation((query) => {
-      if (query === 'SHOW server_version') {
-        return Promise.resolve(cell({ server_version: '15.4' }));
+      if (query === 'SHOW server_version_num') {
+        return Promise.resolve(cell({ server_version_num: '150004' }));
       }
       return Promise.resolve(
         query.includes('EXPLAIN') && query.includes('id = 42') ? cell({ 'QUERY PLAN': [analyzedPlan] }) : noResultSet
@@ -230,8 +232,8 @@ describe(ExplainPlanTool, () => {
     bindParams.replacement = "SELECT * FROM users WHERE name LIKE '%John%'";
     const { driver, executeResultSet } = createDriver();
     executeResultSet.mockImplementation((query) => {
-      if (query === 'SHOW server_version') {
-        return Promise.resolve(cell({ server_version: '16.0' }));
+      if (query === 'SHOW server_version_num') {
+        return Promise.resolve(cell({ server_version_num: '160000' }));
       }
       if (query.includes('EXPLAIN') && query.includes("LIKE '%John%'")) {
         return Promise.resolve(cell({ 'QUERY PLAN': [seqScanPlan] }));
@@ -243,7 +245,7 @@ describe(ExplainPlanTool, () => {
 
     expect(result).toBeInstanceOf(ExplainPlanArtifact);
     const sent = sentQueries(executeResultSet);
-    expect(sent.some((q) => q.includes('server_version'))).toBe(true);
+    expect(sent.some((q) => q.includes('server_version_num'))).toBe(true);
     const explainCall = sent.find((q) => q.includes('EXPLAIN'));
     expect(explainCall).toBeDefined();
     expect(explainCall).not.toContain('GENERIC_PLAN');

@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 
 import { ReplicationCalc } from '../../../src/database-health/replication-calc.ts';
+import { SafeSqlDriver } from '../../../src/sql/safe-sql.ts';
 import { QueryCancelledError, QueryTimeoutError } from '../../../src/sql/sql-driver.ts';
 import type { Row } from '../../../src/sql/sql-driver.ts';
 import { fakeExecutor } from '../../support/fake-executor.ts';
@@ -49,6 +50,14 @@ describe('replicationHealthCheck', () => {
 
     expect(report).toContain('- slot_a\n');
     expect(report).toContain('- slot_b (database: app)');
+  });
+});
+
+describe('replicationHealthCheck in restricted mode', () => {
+  it('reports the replication lag, so the lag query passes validation', async () => {
+    const calc = new ReplicationCalc(new SafeSqlDriver(replicaExecutor({ lag: [{ replication_lag: '2.5' }] })));
+
+    await expect(calc.replicationHealthCheck()).resolves.toContain('Replication lag: 2.5 seconds');
   });
 });
 

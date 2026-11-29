@@ -9,12 +9,15 @@ interface TransactionIdMetrics {
   transactionsLeft: number;
 }
 
+/** The 2^31 transaction ID wraparound horizon less a one-million-transaction safety margin, not a typo for 2^31 - 1. */
+const WRAPAROUND_LIMIT_XIDS = 2 ** 31 - 1_000_000;
+
 export class VacuumHealthCalc {
   private readonly maxValue: number;
   private readonly sqlDriver: SqlExecutor;
   private readonly threshold: number;
 
-  constructor(sqlDriver: SqlExecutor, threshold = 10_000_000, maxValue = 2_146_483_648) {
+  constructor(sqlDriver: SqlExecutor, threshold = 10_000_000, maxValue = WRAPAROUND_LIMIT_XIDS) {
     this.sqlDriver = sqlDriver;
     this.threshold = threshold;
     this.maxValue = maxValue;

@@ -352,10 +352,15 @@ export interface QueryOptions {
    * A statement run on the same connection once the call's transaction has ended, if the call's query was sent, whether
    * it succeeded or failed, to undo session state the call left behind (such as hypopg's hypothetical indexes). If it
    * fails, the connection is closed instead of returned to the pool; its failure never replaces the call's own result
-   * or error. It is not cancelled with the call, so it must be instant. Restricted mode validates and prefixes it like
+   * or error. It is not cancelled with the call, so it must be instant; the session's statement timeout still bounds it. Restricted mode validates and prefixes it like
    * the query.
    */
   cleanup?: string;
+  /**
+   * Sets `standard_conforming_strings = on` in the session before the call's transaction, so the server reads string
+   * literals in the query and the cleanup the way a parser assuming the default does; restricted mode sets it.
+   */
+  standardStrings?: boolean;
 }
 
 /** Options of `executeTable`. */
@@ -458,6 +463,26 @@ function transactionStatements(forceReadonly: boolean): { begin: string; end: st
 }
 
 /**
+ * The session settings a call applies, in order, sent before BEGIN in their own message.
+ *
+ * Before BEGIN so they are session-level: SET LOCAL ends with the transaction, so unrestricted SQL such as
+ * `COMMIT; SELECT pg_sleep(100)` escaped the limit, and a SET inside the transaction reverts with its ROLLBACK, leaving
+ * the cleanup without it. In their own message because Postgres lexes a whole message before running any of it.
+ *
+ * They are only ever set, never reset, so a pooled connection keeps them after the call. That is safe because both
+ * values are the same for every call in a process: one access mode, one statement timeout.
+ */
+function sessionSettings({
+  statementTimeoutSeconds,
+  standardStrings,
+}: Pick<ExecutionOptions, 'statementTimeoutSeconds' | 'standardStrings'>): string[] {
+  return [
+    ...(statementTimeoutSeconds > 0 ? [`SET statement_timeout = ${statementTimeoutSeconds * 1000}`] : []),
+    ...(standardStrings ? ['SET standard_conforming_strings = on'] : []),
+  ];
+}
+
+/**
  * Runs the cleanup statement in a transaction of the call's kind, as one round trip; false if it failed. A failure
  * mid-batch leaves the transaction open, which is harmless because the connection is then closed. The line breaks end
  * a trailing `--` comment in the cleanup, which would otherwise swallow the closing statement.
@@ -488,6 +513,7 @@ async function executeWithClient<R>(
   options: ExecutionOptions
 ): Promise<R> {
   const { forceReadonly, statementTimeoutSeconds, signal, cleanup } = options;
+  const settings = sessionSettings(options);
   const { begin, end } = transactionStatements(forceReadonly);
   // node-postgres runs in autocommit, so a transaction is opened explicitly
   // for every query to keep the closing COMMIT/ROLLBACK meaningful.
@@ -495,15 +521,12 @@ async function executeWithClient<R>(
   let queryStartedAt: number | null = null;
   let reusable = true;
   try {
+    if (settings.length > 0) {
+      await client.query(settings.join('; '));
+    }
+
     await client.query(begin);
     transactionStarted = true;
-
-    if (statementTimeoutSeconds > 0) {
-      // Session-level, not SET LOCAL: SET LOCAL ends with the transaction, so unrestricted SQL such as
-      // `COMMIT; SELECT pg_sleep(100)` escaped the limit. A session SET survives a user COMMIT within the call,
-      // and every call re-issues it.
-      await client.query(`SET statement_timeout = ${statementTimeoutSeconds * 1000}`);
-    }
 
     const result = await runUserQuery(client, run, signal, () => {
       queryStartedAt = performance.now();
@@ -677,8 +700,8 @@ export interface SqlDriverOptions {
 
 /**
  * An executor bound to one checked-out client, so its queries run inside the call's transaction, and the one place a
- * query's last result is shaped. The transaction already decides read-only, so `forceReadonly` is ignored; `cleanup`
- * and `transform` have no meaning inside it and throw.
+ * query's last result is shaped. The transaction already decides read-only and the call already set the session, so
+ * `forceReadonly` and `standardStrings` are ignored; `cleanup` and `transform` have no meaning inside it and throw.
  */
 class ClientExecutor implements SqlExecutor {
   readonly pool: DbConnPool;

@@ -352,7 +352,7 @@ export interface QueryOptions {
    * A statement run on the same connection once the call's transaction has ended, if the call's query was sent, whether
    * it succeeded or failed, to undo session state the call left behind (such as hypopg's hypothetical indexes). If it
    * fails, the connection is closed instead of returned to the pool; its failure never replaces the call's own result
-   * or error. It is not cancelled with the call, so it must be instant. Restricted mode validates and prefixes it like
+   * or error. It is not cancelled with the call, so it must be instant; the session's statement timeout still bounds it. Restricted mode validates and prefixes it like
    * the query.
    */
   cleanup?: string;
@@ -463,10 +463,14 @@ function transactionStatements(forceReadonly: boolean): { begin: string; end: st
 }
 
 /**
- * The session settings a call applies, in order. They are sent before BEGIN, in their own message, so they are
- * session-level: SET LOCAL ends with the transaction, so unrestricted SQL such as `COMMIT; SELECT pg_sleep(100)` escaped
- * the limit, and a SET inside the transaction reverts with a ROLLBACK, leaving the cleanup without it. Their own message
- * because Postgres lexes a whole message before running any of it. Every call re-issues them.
+ * The session settings a call applies, in order, sent before BEGIN in their own message.
+ *
+ * Before BEGIN so they are session-level: SET LOCAL ends with the transaction, so unrestricted SQL such as
+ * `COMMIT; SELECT pg_sleep(100)` escaped the limit, and a SET inside the transaction reverts with its ROLLBACK, leaving
+ * the cleanup without it. In their own message because Postgres lexes a whole message before running any of it.
+ *
+ * They are only ever set, never reset, so a pooled connection keeps them after the call. That is safe because both
+ * values are the same for every call in a process: one access mode, one statement timeout.
  */
 function sessionSettings({
   statementTimeoutSeconds,

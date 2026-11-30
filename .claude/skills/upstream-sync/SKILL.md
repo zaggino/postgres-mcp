@@ -12,22 +12,23 @@ Upstream is Python and the fork no longer tracks it (`AGENTS.md`, "Upstream is a
 The marker is the line in `docs/upstream.md` that starts `Upstream reviewed through commit`; the SHA in backticks after it is the last upstream commit already reviewed.
 
 ```sh
-gh api "repos/crystaldba/postgres-mcp/compare/<marker-sha>...main" \
+gh api "repos/crystaldba/postgres-mcp/compare/<marker-sha>...main" --jq '.total_commits'
+gh api --paginate "repos/crystaldba/postgres-mcp/compare/<marker-sha>...main?per_page=100" \
   --jq '.commits[] | "\(.sha[0:7]) \(.commit.author.date[0:10]) \(.commit.message | split("\n")[0])"'
 ```
 
-No output means nothing new: report that and stop, without a pull request; the marker's date moves only with a reviewed commit. If the compare fails (the marker SHA no longer resolves upstream), stop and report it; do not guess a range. The compare API lists at most 250 commits; with more, review the first 250 and move the marker to the last of them. No upstream remote and no merge: the GitHub "behind" counter stays non-zero by design.
+The first command prints the number of new commits, the second lists them oldest first; the endpoint pages its commits (30 by default), so keep `--paginate`. A total of 0 means nothing new: report that and stop, without a pull request; the marker's date moves only with a reviewed commit. If the compare fails (the marker SHA no longer resolves upstream), stop and report it; do not guess a range. The compare API lists at most 250 commits; when the total is larger, review the 250 listed and move the marker to the last of them. No upstream remote and no merge: the GitHub "behind" counter stays non-zero by design.
 
 ## 2. Triage every commit
 
-Read each commit's pull request (`gh pr view <n> -R crystaldba/postgres-mcp --json title,body,files`) and diff (`gh api repos/crystaldba/postgres-mcp/commits/<sha> --jq '.files[] | .filename, .patch'`), find the code here that does the same job (see `AGENTS.md`, Architecture), and put the commit in one class:
+The PR number is the last `(#N)` in the commit subject; for a commit without one, `gh api repos/crystaldba/postgres-mcp/commits/<sha>/pulls` finds it. Read each commit's pull request (`gh pr view <n> -R crystaldba/postgres-mcp --json title,body,files`) and diff (`gh api repos/crystaldba/postgres-mcp/commits/<sha> --jq '.files[] | .filename, .patch'`), find the code here that does the same job (see `AGENTS.md`, Architecture), and put the commit in one class:
 
-| Class                     | Meaning                                                                                                     | Outcome                       |
-| ------------------------- | ----------------------------------------------------------------------------------------------------------- | ----------------------------- |
-| **Applies**               | The defect, gap or feature exists here too.                                                                 | New TODO entry, or extend the open one |
-| **Already covered**       | This code already has the fix or feature. Cite the file and line, or the PR here.                           | None                          |
-| **Intentional difference**| This fork chose otherwise on purpose (for example `isError` semantics, the access-mode design).             | None, unless step 3 says so   |
-| **N/A**                   | Upstream-only: Docker image, PyPI, Python tooling, the LLM tuning method, upstream's own docs and CI setup. | None                          |
+| Class                      | Meaning                                                                                                     | Outcome                                |
+| -------------------------- | ----------------------------------------------------------------------------------------------------------- | -------------------------------------- |
+| **Applies**                | The defect, gap or feature exists here too.                                                                 | New TODO entry, or extend the open one |
+| **Already covered**        | This code already has the fix or feature. Cite the file and line, or the PR here.                           | None                                   |
+| **Intentional difference** | This fork chose otherwise on purpose (for example `isError` semantics, the access-mode design).             | None, unless step 3 says so            |
+| **N/A**                    | Upstream-only: Docker image, PyPI, Python tooling, the LLM tuning method, upstream's own docs and CI setup. | None                                   |
 
 - A commit that bundles several changes is triaged per change, and each change that applies is its own entry.
 - For each change that applies, search `docs/TODO.md` for an open entry on the same issue and extend it (its date stays; its priority and type may change) instead of adding a duplicate.
@@ -37,7 +38,7 @@ Read each commit's pull request (`gh pr view <n> -R crystaldba/postgres-mcp --js
 
 ## 3. Check `docs/upstream.md` against each commit
 
-`docs/upstream.md` tells someone moving from upstream what differs. A commit that makes upstream match an existing entry here (for example, upstream adding a flag an entry says it lacks) makes that entry wrong: list the entry and the correction, which is deleting the entry when no difference is left or rewording what it says upstream does (`AGENTS.md`, "Keep 'Differences from upstream' current"). Do this for every commit that is not **N/A**, an **Applies** one included. An **Intentional difference** that the page does not mention yet is a candidate entry: propose it rather than writing it.
+`docs/upstream.md` tells someone moving from upstream what differs. A commit that makes upstream match an existing entry here (for example, upstream adding a flag an entry says it lacks) makes that entry wrong: list the entry and the correction, which is deleting the entry when no difference is left or upstream is now ahead (the gap is then the **Applies** TODO entry), or rewording what it says upstream does (`AGENTS.md`, "Keep 'Differences from upstream' current"). Do this for every commit that is not **N/A**, an **Applies** one included. An **Intentional difference** that the page does not mention yet is a candidate entry: propose it rather than writing it.
 
 ## 4. Present the triage and wait
 
@@ -46,7 +47,7 @@ Show the user one table: upstream PR (linked), title, class, the evidence (file 
 ## 5. Write
 
 - **`docs/TODO.md`**: the approved new entries and extensions, following `AGENTS.md` ("Follow-ups"). Each links the upstream pull request (`[crystaldba/postgres-mcp#N](https://github.com/crystaldba/postgres-mcp/pull/N)`) as the reference for its fix.
-- **`docs/upstream.md`**: the approved corrections; each approved candidate, appended as an entry starting with the link of the PR here that made the difference; and the marker moved to the last commit reviewed, as a 7-character SHA with today's date.
+- **`docs/upstream.md`**: the approved corrections; each approved candidate, appended as an entry starting with the link of the PR here that made the difference; and the marker moved to the last commit reviewed, as a 7-character SHA in backticks followed by `on` and the review date.
 
 ## 6. Deliver
 

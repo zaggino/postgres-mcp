@@ -2,7 +2,7 @@
 
 postgres-mcp is a fork of [crystaldba/postgres-mcp](https://github.com/crystaldba/postgres-mcp) (Postgres MCP Pro), forked at commit `8637996`. The fork no longer tracks upstream and fixes inherited defects as it finds them.
 
-Upstream reviewed through commit `03c9b31` (2026-11-30). New upstream commits are reviewed with the `upstream-sync` skill (`.claude/skills/upstream-sync/SKILL.md`), which records the ones that apply here in [TODO.md](TODO.md).
+Upstream reviewed through commit `03c9b31` on 2026-11-30. New upstream commits are reviewed with the `upstream-sync` skill (`.claude/skills/upstream-sync/SKILL.md`), which records the ones that apply here in [TODO.md](TODO.md).
 
 This page lists every change made here that still differs from upstream as of the commit above and that someone moving from upstream would notice, with the pull request that made it, oldest first; where upstream is ahead, the gap is an entry in [TODO.md](TODO.md). It covers new features, changes to inherited behaviour, and fixes of bugs upstream has too. Refactors and other changes with no visible effect are left out, and so are fixes of bugs in code upstream does not have.
 

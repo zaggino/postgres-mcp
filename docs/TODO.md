@@ -173,9 +173,9 @@ The `privileges` arrays in `src/tools/objects.ts` come from `has_table_privilege
 
 `parseIndexStmt`, its field allowlists and `withoutLocations` (parse-tree shape validation used by `src/sql/query-validator.ts` and `src/explain/hypothetical-index.ts`) sit above the unrelated `IndexDefinition` value class, so the restricted validator imports the value-class module to reach the parser. Move the parser to `src/sql/index-stmt.ts` and leave `IndexDefinition` and `namePart` where they are.
 
-## 2026-11-29 · Minor · Tests · PostgreSQL 18 is not in the integration matrix
+## 2026-11-29 · Minor · Tests · PostgreSQL 18 and 19 are not in the integration matrix
 
-AWS RDS, Aurora and the community support PostgreSQL 18, but `ALL_VERSIONS` in `tests/support/postgres.ts` stops at 17. Add `'18'` once the HypoPG build in `tests/Dockerfile.postgres-hypopg` works on the 18 image, then update `AGENTS.md`.
+AWS RDS, Aurora and the community support PostgreSQL 18, and 19 is released, but `ALL_VERSIONS` in `tests/support/postgres.ts` stops at 17. Add `'18'` and `'19'` once the HypoPG build in `tests/Dockerfile.postgres-hypopg` works on their images, then update the supported versions in `AGENTS.md`, the README and `docs/upstream.md`. Upstream added both in [crystaldba/postgres-mcp#262](https://github.com/crystaldba/postgres-mcp/pull/262).
 
 ## 2026-11-29 · Minor · Bug · The execute_sql hypopg reset depends on the SQL text
 
@@ -256,3 +256,27 @@ The precheck (`shadowPrecheck` in `src/sql/shadow-check.ts`, run by `ClientExecu
 ## 2026-11-30 · Minor · Bug · A WITH on a data-modifying statement is invisible to its SELECT
 
 The `WithClause` branch of `ColumnWalk.walk` (`src/sql/column-collector.ts`) adds the CTE names only to the levels of the CTE bodies, so in `WITH c AS (...) INSERT INTO t SELECT x FROM c` the SELECT is walked with no CTE names visible and `c` counts as a table. A WITH on an INSERT, UPDATE, DELETE or MERGE should make its names visible to the whole statement.
+
+## 2026-11-30 · Major · Bug · Unrestricted calls leave session state on pooled connections
+
+`DbConnPool` (`src/sql/sql-driver.ts`) returns a connection to the pool after an unrestricted call without resetting it; the only cleanup is `hypopg_reset()`, and only when the SQL names a hypopg function. A `SET` (`search_path`, `role`, and `statement_timeout` when no timeout is configured), a temporary table, a prepared statement, a `LISTEN` or a session advisory lock left by one `execute_sql` call therefore changes or blocks later calls, other tools included, that get the same connection. In restricted mode only a `PREPARE` outlives the call, and a later `PREPARE` of the same name then fails. Upstream fixed this in [crystaldba/postgres-mcp#247](https://github.com/crystaldba/postgres-mcp/pull/247) by running `DISCARD ALL` outside a transaction and then, when HypoPG is installed, a schema-qualified `hypopg_reset()` on every returned connection. The same would work here: `sessionSettings` applies the server's own settings again before every call, so a `DISCARD ALL` on release loses nothing. It cannot go through the `cleanup` option, which runs inside a transaction. A reset on every release, guarded as "The execute_sql hypopg reset depends on the SQL text" describes, would also resolve that entry.
+
+## 2026-11-30 · Major · Bug · The advisor's greedy pick depends on candidate order
+
+The greedy search in `DatabaseTuningAdvisor` (`src/index/dta-calc.ts`) accepts a candidate only when its objective is below both the current configuration's and the best candidate's so far in the round, and its time improvement strictly exceeds that candidate's (`testObjective < bestObjective && timeImprovement > bestTimeImprovement`). Once a smaller index is picked, its objective becomes the bar, so a later candidate with a larger time improvement but a larger index is rejected. On equal improvement the first candidate wins rather than the smaller index, and candidates are visited in generation order. The result is stable for a given workload but changes with the order of its queries and can miss the better index. Upstream fixed the same logic in [crystaldba/postgres-mcp#261](https://github.com/crystaldba/postgres-mcp/pull/261): candidates are visited in sorted order, a pick must improve on the current configuration, and ties go to the lower objective.
+
+## 2026-11-30 · Minor · Bug · Advisor candidates can lead with an ORDER BY-only column
+
+`generateCandidates` in `src/index/dta-calc.ts` generates each column set once, in the order `countColumnUsage` first met the columns in the query walk (`src/sql/column-collector.ts`), ORDER BY columns included. When a sort column is met before a filter column, `(sort_col, filter_col)` is the only candidate for that set, so the order that serves the filter is never evaluated. Upstream's [crystaldba/postgres-mcp#261](https://github.com/crystaldba/postgres-mcp/pull/261) puts WHERE, JOIN and HAVING columns first, ORDER BY-only columns last, then orders by name.
+
+## 2026-11-30 · Minor · Tests · The test image builds HypoPG from its default branch
+
+`tests/Dockerfile.postgres-hypopg` clones HypoPG's default branch, so a HypoPG change can break or change the integration tests with no change here. Pin it to a release tag, as upstream did in [crystaldba/postgres-mcp#262](https://github.com/crystaldba/postgres-mcp/pull/262).
+
+## 2026-11-30 · Minor · Feature · Restricted mode rejects AT TIME ZONE and timezone()
+
+`timezone` is not on the function allowlist (`src/sql/allowlists.ts`), and the parser turns `x AT TIME ZONE z` and `x AT LOCAL` into calls to `pg_catalog.timezone`, so restricted mode refuses all three, a common way to read timestamps. Upstream added `timezone` in [crystaldba/postgres-mcp#209](https://github.com/crystaldba/postgres-mcp/pull/209). Adding it is an allowlist decision with its reason in a comment.
+
+## 2026-11-30 · Minor · Security · The column exemption lets a function-alias scalar call a function off the allowlist
+
+The attribute arm of `shadowPrecheck` (`src/sql/shadow-check.ts`) lets an attribute name through when any permanent relation in the database has a column of that name, because the parser cannot tell which relation a reference means. For a function in FROM that returns a scalar, no relation is involved: if some table has a column named `pg_terminate_backend`, `SELECT x.pg_terminate_backend FROM CAST(12345 AS int) AS x` passes the precheck and Postgres runs `pg_terminate_backend(12345)`. It needs a column of a permanent relation, the catalogs included, named after a one-argument function off the allowlist; in the stock catalogs only `name` and `oid` qualify and are harmless, so the exposure comes from application tables. Upstream's [crystaldba/postgres-mcp#268](https://github.com/crystaldba/postgres-mcp/pull/268) checks qualified column names against the function catalog alone whenever a function appears in FROM; dropping the exemption for a query with a `RangeFunction` would do the same here.

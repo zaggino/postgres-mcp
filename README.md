@@ -79,8 +79,8 @@ To run a clone instead (see [Run the server](#run-the-server)), use `node` as th
 
 ### Access modes
 
+- **Restricted**: the default mode. SQL is parsed and checked against allowlists, runs in a read-only transaction, and each statement is limited to 30 seconds by default. Objects defined in the database (views, domains, casts, policies, extension functions) are trusted, so restricted mode is only as safe as the roles that can create objects in it. See [Protected SQL execution](#protected-sql-execution).
 - **Unrestricted**: full read/write access to data and schema. Suitable for development.
-- **Restricted**: SQL is parsed and checked against allowlists, runs in a read-only transaction, and each statement is limited to 30 seconds by default. Objects defined in the database (views, domains, casts, policies, extension functions) are trusted, so restricted mode is only as safe as the roles that can create objects in it. See [Protected SQL execution](#protected-sql-execution).
 
 Select the mode with `--access-mode=restricted` (the default) or `--access-mode=unrestricted`.
 

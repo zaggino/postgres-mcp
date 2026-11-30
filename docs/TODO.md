@@ -175,7 +175,7 @@ The `privileges` arrays in `src/tools/objects.ts` come from `has_table_privilege
 
 ## 2026-11-28 · Minor · Refactor · `src/sql/index-definition.ts` holds the CREATE INDEX parser and the value class
 
-`parseIndexStmt`, its field allowlists and `withoutLocations` (parse-tree shape validation used by `src/sql/safe-sql.ts` and `src/explain/hypothetical-index.ts`) sit above the unrelated `IndexDefinition` value class, so the restricted validator imports the value-class module to reach the parser. Move the parser to `src/sql/index-stmt.ts` and leave `IndexDefinition` and `namePart` where they are.
+`parseIndexStmt`, its field allowlists and `withoutLocations` (parse-tree shape validation used by `src/sql/query-validator.ts` and `src/explain/hypothetical-index.ts`) sit above the unrelated `IndexDefinition` value class, so the restricted validator imports the value-class module to reach the parser. Move the parser to `src/sql/index-stmt.ts` and leave `IndexDefinition` and `namePart` where they are.
 
 ## 2026-11-29 · Minor · Tests · PostgreSQL 18 is not in the integration matrix
 
@@ -249,10 +249,14 @@ A cast to a user-defined type runs its input function, a domain cast runs its CH
 
 The precheck (`shadowPrecheck` in `src/sql/shadow-check.ts`, run by `ClientExecutor` in `src/sql/sql-driver.ts`) reads the catalogs before the query in the same transaction, but catalog lookups for name resolution use the latest committed state, not the transaction snapshot, so a function or operator committed in between is resolved without being checked. The window is narrow and needs concurrent DDL rights.
 
-## 2026-11-30 · Minor · Security · Attribute notation can call a pg_catalog function outside the allowlist
+## 2026-11-30 · Critical · Security · Attribute notation calls any one-argument function past the allowlist
 
-Postgres runs `t.f` as `f(t)` when `f` is not a column of `t`. `QueryValidator` in `src/sql/query-validator.ts` passes such names (from a `ColumnRef` of two or more fields and from `A_Indirection`) only to the shadow precheck, which refuses a same-named function outside `pg_catalog`; a `pg_catalog` function that is not on the function allowlist and accepts a row argument (`row_to_json`, `to_jsonb`, `pg_column_size` and the like) still runs. None found so far reads anything the role could not read anyway, but the allowlist does not hold for this path. Closing it needs a catalog lookup in the precheck, since the parser cannot tell a column from a function.
+Postgres runs `x.f` and `(x).f` as `f(x)` when `x` has no column `f`, and `x` can be any expression, not only a row: on PG 17 `SELECT (42).abs` returns 42 and `SELECT (pg_backend_pid()).pg_cancel_backend` cancels the session. `QueryValidator` in `src/sql/query-validator.ts` passes such names (from a `ColumnRef` of two or more fields and from `A_Indirection`) only to the shadow precheck, which refuses a same-named non-extension function outside `pg_catalog`, and rejects `hypopg_create_index` as an attribute statically. Every other one-argument function still runs in restricted mode: `pg_catalog` functions off the allowlist (`pg_terminate_backend`, `pg_cancel_backend`, `pg_advisory_lock`, the file readers for a role with their privileges) and extension functions (dblink's, for one). Closing it needs a catalog lookup in the precheck, since the parser cannot tell a column from a function: refuse an attribute name that is not an allowlisted function when a visible one-argument function has that name. Excluding names that are a column or composite attribute somewhere (`pg_attribute`) avoids refusing common column names such as `name`, `text` or `date`, at the cost of a gap a DDL user can open by creating such a column.
 
 ## 2026-11-30 · Minor · Performance · The shadow precheck adds a round trip to every restricted statement
 
 `SafeSqlDriver` in `src/sql/safe-sql.ts` sends `shadowPrecheck` (`src/sql/shadow-check.ts`) before every restricted statement, including each internal query of the health checks and every `EXPLAIN` the index advisor sends, and again for each query an `executeTable` transform sends through its nested `SafeSqlDriver`. The operator list always holds the implicit comparison set, so it never skips. Remembering the names already cleared on the call's `ClientExecutor` (`src/sql/sql-driver.ts`) for the rest of its transaction would remove the repeats.
+
+## 2026-11-30 · Minor · Security · Restricted mode allows NOTIFY
+
+`NotifyStmt` is on the statement and node allowlists in `src/sql/allowlists.ts`, and Postgres allows `NOTIFY` in a read-only transaction, so an agent in restricted mode can send a notification on any channel to sessions that `LISTEN` on it. It is harmless unless an application acts on notifications. Remove it from the allowlists unless a tool needs it.

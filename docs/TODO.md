@@ -268,3 +268,15 @@ The attribute arm of `shadowPrecheck` (`src/sql/shadow-check.ts`) lets an attrib
 ## 2026-11-30 · Minor · Feature · Advisor candidates are generated in one column order per set
 
 `generateCandidates` in `src/index/dta-calc.ts` generates each column set in one order (`orderIndexColumns`): columns compared for equality, then other filter columns, then ORDER BY-only columns, by name within each group. The groups are workload-wide: a column leads as an equality when any query compares it for one, even if the heaviest query uses it as a range. Two columns of the same group are ordered by name, not by selectivity. Ordering by per-query weight or `pg_stats` selectivity, or evaluating more than one order per set, would let the advisor find better leading columns.
+
+## 2026-11-30 · Minor · Refactor · The column collector models one column role as four parallel sinks
+
+`ColumnWalk` in `src/sql/column-collector.ts` records columns into four `Found` sinks (`used`, `conditions`, `filters`, `equalities`), although equalities are a subset of filters, which are a subset of conditions. The walk asks which clause it is in by sink identity (`sinks.includes(this.filters)`), alias expansion drops sinks by a deny-list that a new sink must be added to, `collectColumns` resolves the same names through the catalog four times, and `generateCandidates` in `src/index/dta-calc.ts` merges the sets back and rebuilds the order in `orderIndexColumns`. Record one role per column instead (equality, filter, sort, used; strongest wins), clamp equality to filter in alias expansion, resolve once, and rank by lookup. An alias expanded with `used: false` can yield a condition column that is not in `used`; keep `used` as a separate flag if that must survive.
+
+## 2026-11-30 · Minor · Refactor · Advisor candidates are generated from columns no condition uses
+
+`generateCandidates` in `src/index/dta-calc.ts` builds every combination of a table's used columns and only then drops, in `filterCandidatesByQueryConditions`, each candidate with a column outside the conditions. Keeping only condition columns before `combinations` gives the same candidates without the wasted ones, and reduces `filterCandidatesByQueryConditions` (called directly by a test in `tests/unit/index/dta-calc.test.ts`) to that predicate.
+
+## 2026-11-30 · Minor · Refactor · The column walk keeps a breadth-first queue only for alias precedence
+
+`ColumnWalk.walk` in `src/sql/column-collector.ts` walks a FIFO queue, and `select()` returns the steps of the fields beside a level so they are reached in breadth-first order. The order no longer reaches the index candidates; it only decides which target-list alias wins when two share a name, and keying aliases by level ("Target-list aliases are shared across query levels") would remove that too. Then the walk can be plain recursion, with `select()` recursing directly.

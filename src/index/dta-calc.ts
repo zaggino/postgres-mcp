@@ -147,12 +147,10 @@ function distinctCandidates(
 ): Map<string, IndexRecommendation> {
   const chosenKeys = new Set([...chosen].map((idx) => idx.indexDefinition.key));
   const byKey = new Map<string, IndexRecommendation>();
-  const ordered = [...candidates].toSorted((a, b) => {
-    const [keyA, keyB] = [a.indexDefinition.key, b.indexDefinition.key];
-    return keyA < keyB ? -1 : Number(keyA > keyB);
-  });
-  for (const candidate of ordered) {
-    const { key } = candidate.indexDefinition;
+  const ordered = [...candidates]
+    .map((candidate) => [candidate.indexDefinition.key, candidate] as const)
+    .toSorted(([a], [b]) => (a < b ? -1 : Number(a > b)));
+  for (const [key, candidate] of ordered) {
     if (!chosenKeys.has(key) && !byKey.has(key)) {
       byKey.set(key, candidate);
     }

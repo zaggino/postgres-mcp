@@ -854,7 +854,7 @@ test('greedy enumeration called directly stops once maxRuntimeSeconds have elaps
       return Promise.resolve(1000 / 2 ** config.length);
     });
     vi.spyOn(dta, 'estimateIndexSize').mockResolvedValue(1024);
-    vi.spyOn(dta, 'estimateTableSize').mockResolvedValue(1024 * 1024);
+    vi.spyOn(dta, 'estimateTableSize').mockResolvedValue(MB);
     const [chosen] = await dta.enumerateGreedy(queries, new Set(), 1000, candidates());
     return chosen.size;
   }
@@ -875,7 +875,7 @@ test('greedy enumeration treats equal candidates as one and never re-adds a chos
     Promise.resolve(config.length === 0 ? 100 : 10)
   );
   vi.spyOn(dta, 'estimateIndexSize').mockResolvedValue(1024);
-  vi.spyOn(dta, 'estimateTableSize').mockResolvedValue(1024 * 1024);
+  vi.spyOn(dta, 'estimateTableSize').mockResolvedValue(MB);
 
   const queries = [await queryWeight('SELECT * FROM test_table WHERE col1 = 1')];
   const twin = new IndexRecommendation('test_table', ['col1']);
@@ -930,6 +930,8 @@ test('greedy enumeration picks the smallest of the candidates that tie on cost',
 
   const queries = [await queryWeight('SELECT * FROM test_table WHERE a = 1')];
   const narrow = new IndexRecommendation('test_table', ['a']);
+  // The search visits candidates in key order, where every wide key sorts before the narrow one, so first-visited
+  // would pick a wide index.
   const wide = Array.from({ length: 8 }, (_, i) => new IndexRecommendation('test_table', ['a', `pad${i}`]));
 
   await expect(dta.enumerateGreedy(queries, new Set(), 1000, new Set([...wide, narrow]))).resolves.toEqual([
@@ -961,7 +963,7 @@ test('greedy enumeration picks the same of two equal candidates whatever their o
 test('greedy enumeration of a workload the planner costs at zero recommends no index', async () => {
   const dta = createAdvisor();
   vi.spyOn(dta, 'evaluateConfigurationCost').mockResolvedValue(0);
-  vi.spyOn(dta, 'estimateTableSize').mockResolvedValue(1024 * 1024);
+  vi.spyOn(dta, 'estimateTableSize').mockResolvedValue(MB);
 
   const queries = [await queryWeight('SELECT * FROM test_table WHERE col1 = 1')];
   const candidates = new Set([new IndexRecommendation('test_table', ['col1'])]);
@@ -980,7 +982,7 @@ test('greedy enumeration recommends an index that brings the workload cost to ze
     return Promise.resolve(config.includes(toHalf.indexDefinition) ? 50 : 100);
   });
   vi.spyOn(dta, 'estimateIndexSize').mockResolvedValue(1024);
-  vi.spyOn(dta, 'estimateTableSize').mockResolvedValue(1024 * 1024);
+  vi.spyOn(dta, 'estimateTableSize').mockResolvedValue(MB);
 
   const queries = [await queryWeight('SELECT * FROM test_table WHERE col1 = 1')];
 

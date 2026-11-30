@@ -227,7 +227,7 @@ An unqualified column inside a subquery gets only the subquery's tables as candi
 
 ## 2026-11-29 · Minor · Bug · A scope's tables include those of its FROM subqueries
 
-`scopeOf` walks FROM items with the unbounded `TableAliasVisitor`, so `FROM (SELECT … FROM inner_t) d JOIN t` lists `inner_t` as a candidate for outer unqualified columns, and a nested WITH's names apply to every RangeVar visited later in that walk.
+`scopeOf` walks FROM items with the unbounded `TableAliasVisitor`, so `FROM (SELECT … FROM inner_t) d JOIN t` lists `inner_t` as a candidate for outer unqualified columns, and a nested WITH's names apply to every RangeVar visited later in that walk. Remedy: replace `TableAliasVisitor` with a function over the FROM items that stops at `RangeSubselect` and `SelectStmt`; it is the last `Visitor` subclass, so `Visitor` could go too.
 
 ## 2026-11-29 · Minor · Bug · The catalog column lookup keys tables by bare name
 
@@ -256,3 +256,7 @@ The precheck (`shadowPrecheck` in `src/sql/shadow-check.ts`, run by `ClientExecu
 ## 2026-11-30 · Minor · Bug · A non-LATERAL FROM subquery resolves qualifiers against its sibling FROM items
 
 `ColumnWalk.select` (`src/sql/column-collector.ts`) walks a FROM subquery with the enclosing level's scope on the chain, so a qualifier inside it can resolve to a sibling FROM item: in `SELECT (SELECT 1 FROM (SELECT t.f FROM v) z, u t) FROM t`, `t.f` is credited to `u`. Postgres lets only a LATERAL subquery see its siblings; a non-LATERAL one should see the levels around the FROM but not the FROM itself.
+
+## 2026-11-30 · Minor · Bug · A WITH on a data-modifying statement is invisible to its SELECT
+
+The `WithClause` branch of `ColumnWalk.walk` (`src/sql/column-collector.ts`) adds the CTE names only to the levels of the CTE bodies, so in `WITH c AS (...) INSERT INTO t SELECT x FROM c` the SELECT is walked with no CTE names visible and `c` counts as a table. A WITH on an INSERT, UPDATE, DELETE or MERGE should make its names visible to the whole statement.

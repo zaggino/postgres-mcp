@@ -19,7 +19,7 @@ export class TableAliasVisitor extends Visitor {
 
   /** Record the CTE names a SelectStmt defines, which are visible in everything below it. */
   visitSelectStmt(_ancestors: readonly AstNode[], node: AstNode): void {
-    for (const name of cteNamesOf(node)) {
+    for (const name of cteNamesOf(node.node('withClause'))) {
       this.ctes.add(name);
     }
   }
@@ -66,14 +66,9 @@ interface Scope {
   readonly tables: ReadonlySet<string>;
 }
 
-/** The CTE names a SelectStmt's WITH clause defines. */
-function cteNamesOf(select: AstNode): string[] {
-  return (
-    select
-      .node('withClause')
-      ?.nodes('ctes')
-      .flatMap((cte) => cte.string('ctename') ?? []) ?? []
-  );
+/** The CTE names a WITH clause defines. */
+function cteNamesOf(withClause: AstNode | undefined): string[] {
+  return withClause?.nodes('ctes').flatMap((cte) => cte.string('ctename') ?? []) ?? [];
 }
 
 /**
@@ -124,7 +119,7 @@ export async function collectColumns(stmt: AstNode, catalog: CatalogColumns): Pr
   return { used: await catalog.resolve(walk.used), conditions: await catalog.resolve(walk.conditions) };
 }
 
-/** Columns a walk found, before the catalog places the unqualified ones. */
+/** Columns a walk found, before the catalog places the unqualified ones: the mutable form of `FoundColumns`. */
 interface Found {
   readonly columns: Map<string, Set<string>>;
   readonly unresolved: UnresolvedColumn[];
@@ -207,7 +202,10 @@ class ColumnWalk {
     for (const step of queue) {
       const { node, sinks } = step;
       if (node.is('SelectStmt')) {
-        queue.push(...this.select(node, step.level, step.used));
+        // One push per step: a VALUES list can have more rows than a spread call takes arguments.
+        for (const next of this.select(node, step.level, step.used)) {
+          queue.push(next);
+        }
       } else if (node.is('ColumnRef')) {
         this.columnRef(node, step.level, sinks);
       } else if (node.is('JoinExpr')) {
@@ -219,7 +217,7 @@ class ColumnWalk {
       } else if (node.is('WithClause')) {
         // A CTE body sees the levels around the WITH; in a non-recursive WITH, only the CTEs defined before it.
         const ctes = node.nodes('ctes');
-        const names = ctes.map((cte) => cte.string('ctename') ?? '');
+        const names = cteNamesOf(node);
         const recursive = node.fields.recursive === true;
         for (const [index, cte] of ctes.entries()) {
           const visible = new Set([...step.level.ctes, ...(recursive ? names : names.slice(0, index))]);
@@ -235,7 +233,7 @@ class ColumnWalk {
 
   /** Walks the clauses of a SelectStmt and returns the steps of its other fields, which only subqueries can be in. */
   private select(select: AstNode, outer: Level, used: boolean): Step[] {
-    const own = cteNamesOf(select);
+    const own = cteNamesOf(select.node('withClause'));
     const ctes = own.length === 0 ? outer.ctes : new Set([...outer.ctes, ...own]);
     const level: Level = { scopes: [...outer.scopes, scopeOf(select.nodes('fromClause'), ctes)], ctes };
     const depth = level.scopes.length;
@@ -275,6 +273,7 @@ class ColumnWalk {
     // The other fields sit beside this level: set-operation arms, VALUES and LIMIT see its CTEs, and the WITH clause
     // sees the CTEs around it (the walk adds its own per CTE body).
     const beside: Level = { scopes: outer.scopes, ctes };
+    // `operand` gives one node, a list of nodes or nothing; the steps want a list.
     return Object.keys(select.fields)
       .filter((field) => NESTED_ONLY_FIELDS.has(field))
       .flatMap((field) =>

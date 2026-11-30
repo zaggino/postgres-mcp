@@ -55,10 +55,6 @@ Replacing a truthiness check on a nullable string or boolean changes which value
 
 Go through the findings, keep the current behaviour unless a change is intended, and switch the rules back on.
 
-## 2026-11-26 · Major · Infra · The first npm publish has to be done by hand
-
-`.github/workflows/release-please.yml` publishes through npm trusted publishing, which is configured on an existing package, and `@zaggino/postgres-mcp` has never been published. The workflow's publish of the first release, 1.0.0, will fail; publish 1.0.0 by hand from the `v1.0.0` tag, then configure the trusted publisher (repository `zaggino/postgres-mcp`, workflow `release-please.yml`, environment `main`) so later releases publish themselves.
-
 ## 2026-11-26 · Minor · Feature · Server discovery needs a URL-form server URI
 
 Discovery of the databases on a config `servers` entry builds each database URI by replacing the path of the server URL (`#discoverSource` in `src/database-registry.ts`), so the server `uri` must be a `postgres://` or `postgresql://` URL. Key/value DSNs and `dbname=` query parameters are not supported and are reported as an error for that server. Support them by rewriting the `dbname` of a DSN or query string.

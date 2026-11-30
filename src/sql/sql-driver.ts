@@ -120,6 +120,9 @@ export function isStatementError(error: unknown): error is pg.DatabaseError {
  * it is unclear whether the connection survived it is not reused.
  */
 function failureKind(error: unknown): 'answered' | 'cancelled' | 'connection' {
+  if (error instanceof PrecheckError) {
+    return 'answered';
+  }
   if (error instanceof TransformError) {
     // Our own code failed, not the connection, unless the client threw the cause.
     return error.fromClient ? failureKind(error.cause) : 'answered';
@@ -146,6 +149,14 @@ export class TransformError extends Error {
     super(`The statement was rolled back because processing its result failed: ${errorMessage(cause)}`, { cause });
     this.name = 'TransformError';
     this.fromClient = fromClient;
+  }
+}
+
+/** Raised when a call's precheck refused it; the precheck's own failure is the cause. The connection is fine. */
+export class PrecheckError extends Error {
+  constructor(cause: unknown) {
+    super(errorMessage(cause), { cause });
+    this.name = 'PrecheckError';
   }
 }
 
@@ -362,6 +373,11 @@ export interface QueryOptions {
    * validator assumes; restricted mode sets it.
    */
   restrictedSession?: boolean;
+  /**
+   * A query run on the call's connection inside its transaction before the call's query. `check` gets its rows and
+   * throws to refuse the call; the refusal is reported as `PrecheckError` and the connection stays usable.
+   */
+  precheck?: { query: string; check: (rows: Row[]) => void };
 }
 
 /** Options of `executeTable`. */
@@ -713,7 +729,8 @@ export interface SqlDriverOptions {
 /**
  * An executor bound to one checked-out client, so its queries run inside the call's transaction, and the one place a
  * query's last result is shaped. The transaction already decides read-only and the call already set the session, so
- * `forceReadonly` and `restrictedSession` are ignored; `cleanup` and `transform` have no meaning inside it and throw.
+ * `forceReadonly` and `restrictedSession` are ignored; `cleanup` and `transform` have no meaning inside it and throw, and
+ * `precheck` runs before the query.
  */
 class ClientExecutor implements SqlExecutor {
   readonly pool: DbConnPool;
@@ -734,8 +751,21 @@ class ClientExecutor implements SqlExecutor {
   async #send<T>(options: TableOptions, send: () => Promise<T[]>): Promise<T | undefined> {
     // Outside the try: a rejected option is our own error, not the client's.
     rejectCallOptions(options);
+    const { precheck } = options;
+    if (precheck) {
+      const rows = (await this.#remember(() => this.#client.query(precheck.query))).at(-1)?.rows ?? [];
+      try {
+        precheck.check(rows);
+      } catch (error) {
+        throw new PrecheckError(error);
+      }
+    }
+    return (await this.#remember(send)).at(-1);
+  }
+
+  async #remember<T>(send: () => Promise<T>): Promise<T> {
     try {
-      return (await send()).at(-1);
+      return await send();
     } catch (error) {
       if (typeof error === 'object' && error !== null) {
         this.#thrown.add(error);
@@ -817,7 +847,11 @@ export class SqlDriver implements SqlExecutor {
     forceReadonly = false,
     options: QueryOptions = {}
   ): Promise<ResultSet> {
-    return await this.#execute((tx) => tx.executeResultSet(query, params), forceReadonly, options);
+    return await this.#execute(
+      (tx) => tx.executeResultSet(query, params, false, options.precheck ? { precheck: options.precheck } : {}),
+      forceReadonly,
+      options
+    );
   }
 
   /** Like executeResultSet without parameters, with rows as arrays so duplicate column names keep every value. */
@@ -828,7 +862,7 @@ export class SqlDriver implements SqlExecutor {
   ): Promise<Table> {
     return await this.#execute(
       async (tx) => {
-        const table = await tx.executeTable(query);
+        const table = await tx.executeTable(query, false, options.precheck ? { precheck: options.precheck } : {});
         if (!transform) {
           return table;
         }

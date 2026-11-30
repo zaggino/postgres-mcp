@@ -9,6 +9,7 @@ import {
   createPoolFactory,
   DbConnPool,
   poolConfig,
+  PrecheckError,
   QueryCancelledError,
   SqlDriver,
 } from '../../../src/sql/sql-driver.ts';
@@ -112,6 +113,33 @@ test('a failed cleanup statement destroys the connection and keeps the call resu
 
   expect(result.rows).toEqual(TWO_ROWS);
   expect(fake.releases).toEqual([undefined, true]);
+});
+
+test('a refused precheck rolls the call back before its query is sent and keeps the connection', async () => {
+  const { fake, conn, driver } = driverFor(({ text }) =>
+    text === 'SELECT shadows' ? [rowsResult(TWO_ROWS)] : [noRowsResult]
+  );
+  const precheck = {
+    query: 'SELECT shadows',
+    check: (rows: unknown[]) => {
+      throw new Error(`${rows.length} shadows`);
+    },
+  };
+
+  await expect(driver.executeResultSet('SELECT 1', null, true, { precheck })).rejects.toBeInstanceOf(PrecheckError);
+  await driver.executeResultSet('SELECT 1', null, true, { precheck: { ...precheck, check: () => {} } });
+
+  expect(issued(fake)).toEqual([
+    'BEGIN TRANSACTION READ ONLY',
+    'SELECT shadows',
+    'ROLLBACK',
+    'BEGIN TRANSACTION READ ONLY',
+    'SELECT shadows',
+    'SELECT 1',
+    'ROLLBACK',
+  ]);
+  expect(conn.isValid).toBe(true);
+  expect(fake.releases).toEqual([undefined, false, false]);
 });
 
 test('a lost connection destroys the client and makes the next call reconnect', async () => {

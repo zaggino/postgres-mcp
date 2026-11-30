@@ -2,10 +2,12 @@ import { expect, test } from 'vitest';
 
 import { AccessMode, getSqlDriver } from '../../../src/sql/driver-factory.ts';
 import { DbConnPool } from '../../../src/sql/sql-driver.ts';
-import { createFakePool, rowsResult } from '../../support/fake-pool.ts';
+import { createFakePool, noRowsResult, rowsResult } from '../../support/fake-pool.ts';
 
 async function beginStatementFor(accessMode: AccessMode, forceReadonly?: boolean): Promise<string | undefined> {
-  const fake = createFakePool(() => [rowsResult([{ test: 'value' }])]);
+  const fake = createFakePool(({ text }) => [
+    text.includes('pg_catalog.pg_proc') ? noRowsResult : rowsResult([{ test: 'value' }]),
+  ]);
   const conn = new DbConnPool('postgresql://user:pass@localhost/db', () => fake.pool);
   const driver = getSqlDriver(accessMode, conn, { statementTimeoutSeconds: 0 });
 

@@ -216,20 +216,12 @@ const objectKinds: Record<ObjectType, ObjectKind> = {
   extension: extensionKind,
 };
 
-/** Runs `run` for the object type's kind. */
-async function withObjectKind(
-  objectType: ObjectType,
-  run: (kind: ObjectKind) => Promise<unknown>
-): Promise<CallToolResult> {
-  return formatTextResponse(toJson(await run(objectKinds[objectType])));
-}
-
 export async function listObjects(
   sqlDriver: SqlExecutor,
   schemaName: string,
   objectType: ObjectType
 ): Promise<CallToolResult> {
-  return await withObjectKind(objectType, (kind) => kind.list(sqlDriver, schemaName));
+  return formatTextResponse(toJson(await objectKinds[objectType].list(sqlDriver, schemaName)));
 }
 
 /** The columns, constraints and indexes of the table or view with this oid. */
@@ -314,5 +306,5 @@ export async function getObjectDetails(
   objectName: string,
   objectType: ObjectType
 ): Promise<CallToolResult> {
-  return await withObjectKind(objectType, (kind) => kind.details(sqlDriver, schemaName, objectName));
+  return formatTextResponse(toJson(await objectKinds[objectType].details(sqlDriver, schemaName, objectName)));
 }

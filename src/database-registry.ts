@@ -324,7 +324,7 @@ export class DatabaseRegistry {
   async use<T>(
     name: string,
     fn: (sqlDriver: SqlExecutor) => Promise<T>,
-    { signal }: { signal?: AbortSignal } = {}
+    { signal, readOnly }: { signal?: AbortSignal; readOnly?: boolean } = {}
   ): Promise<T> {
     let entry = this.#catalog.get(name);
     if (!entry && this.#sources.length > 0) {
@@ -346,7 +346,7 @@ export class DatabaseRegistry {
       pool = new IdlePool(uri, this.#poolFactory, this.#idleMinutes);
       this.#pools.set(name, pool);
     }
-    return await pool.use((conn) => fn(this.#createDriver(conn, uri, signal)));
+    return await pool.use((conn) => fn(this.#createDriver(conn, uri, signal, readOnly)));
   }
 
   /** Why discovery may have missed a name: the servers whose last run failed. */
@@ -357,11 +357,12 @@ export class DatabaseRegistry {
     return failures.length > 0 ? ` Discovery failed on ${failures.join('; ')}.` : '';
   }
 
-  #createDriver(conn: DbConnPool, uri: string, signal?: AbortSignal): SqlExecutor {
+  #createDriver(conn: DbConnPool, uri: string, signal?: AbortSignal, readOnly?: boolean): SqlExecutor {
     try {
       return this.#getSqlDriver(this.accessMode, conn, {
         signal,
         statementTimeoutSeconds: this.statementTimeoutSeconds,
+        readOnly,
       });
     } catch (error) {
       throw new DatabaseAccessError(maskError(error, uri), { cause: error });

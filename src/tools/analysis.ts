@@ -16,6 +16,9 @@ import type { SqlExecutor } from '../sql/safe-sql.ts';
 import { TopQueriesCalc } from '../top-queries/top-queries-calc.ts';
 import { formatError, formatTextResponse } from './result.ts';
 
+export const TOP_QUERIES_SORTS = ['resources', 'total_time', 'mean_time'] as const;
+export type TopQueriesSort = (typeof TOP_QUERIES_SORTS)[number];
+
 export async function explainQuery(
   sqlDriver: SqlExecutor,
   sql: string,
@@ -107,9 +110,6 @@ export async function analyzeDbHealth(sqlDriver: SqlExecutor, healthType: string
   const healthTool = new DatabaseHealthTool(sqlDriver);
   return formatTextResponse(await healthTool.health(healthType));
 }
-
-export const TOP_QUERIES_SORTS = ['resources', 'total_time', 'mean_time'] as const;
-export type TopQueriesSort = (typeof TOP_QUERIES_SORTS)[number];
 
 export async function getTopQueries(
   sqlDriver: SqlExecutor,

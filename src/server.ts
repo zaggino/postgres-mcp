@@ -13,7 +13,7 @@ import { toJson } from './json.ts';
 import { log } from './log.ts';
 import { RunningCalls } from './running-calls.ts';
 import { offersCancelQuery, serverInstructions } from './server-instructions.ts';
-import { AccessMode, readOnlyExecutor } from './sql/driver-factory.ts';
+import { AccessMode } from './sql/driver-factory.ts';
 import { PG_STAT_STATEMENTS } from './sql/extension-utils.ts';
 import type { SqlExecutor } from './sql/safe-sql.ts';
 import {
@@ -65,7 +65,7 @@ const databaseSchema = z.string().describe('Name of the database to run against 
 const objectTypeSchema = z
   .enum(OBJECT_TYPES)
   .default('table')
-  .describe("Object type: 'table', 'view', 'sequence', or 'extension'");
+  .describe(`Object type: ${OBJECT_TYPES.map((type) => `'${type}'`).join(', ')}`);
 
 const maxIndexSizeSchema = z.number().int().positive().default(10_000).describe('Max index size in MB');
 
@@ -84,7 +84,7 @@ export function createServer(registry: DatabaseRegistry): McpServer {
    * cancel_query, and turns a failure into an `Error:` result (logged under `errorLog`, except a UsageError). The body
    * of a tool with an `outputSchema` reports failures by throwing: the SDK refuses a result with neither `isError` nor
    * valid `structuredContent`, so every failure of such a tool is flagged here, statement rejections included. A tool
-   * annotated `readOnlyHint` gets an executor that runs every statement in a READ ONLY transaction in both access modes.
+   * annotated `readOnlyHint` gets a driver that runs every statement in a READ ONLY transaction in both access modes.
    */
   const registerDatabaseTool = <Shape extends z.ZodRawShape>(
     name: string,
@@ -101,6 +101,7 @@ export function createServer(registry: DatabaseRegistry): McpServer {
     },
     body: (sqlDriver: SqlExecutor, args: z.output<z.ZodObject<Shape>>) => Promise<CallToolResult>
   ): void => {
+    const readOnly = config.annotations.readOnlyHint === true;
     server.registerTool<z.ZodRawShape, z.ZodRawShape>(
       name,
       { ...config, inputSchema: { database: databaseSchema, ...inputSchema } },
@@ -109,12 +110,7 @@ export function createServer(registry: DatabaseRegistry): McpServer {
         const args = validated as { database: string } & z.output<z.ZodObject<Shape>>;
         try {
           return await calls.track(name, args.database, signal, (callSignal) =>
-            registry.use(
-              args.database,
-              (sqlDriver) =>
-                body(config.annotations.readOnlyHint === true ? readOnlyExecutor(sqlDriver) : sqlDriver, args),
-              { signal: callSignal }
-            )
+            registry.use(args.database, (sqlDriver) => body(sqlDriver, args), { signal: callSignal, readOnly })
           );
         } catch (error) {
           if (!(error instanceof UsageError)) {
@@ -212,7 +208,7 @@ export function createServer(registry: DatabaseRegistry): McpServer {
   registerDatabaseTool(
     'analyze_query_indexes',
     {
-      description: 'Analyze a list of (up to 10) SQL queries and recommend optimal indexes',
+      description: `Analyze a list of (up to ${MAX_NUM_INDEX_TUNING_QUERIES}) SQL queries and recommend optimal indexes`,
       inputSchema: {
         queries: z
           .array(z.string())
@@ -253,8 +249,9 @@ export function createServer(registry: DatabaseRegistry): McpServer {
           .enum(TOP_QUERIES_SORTS)
           .default('resources')
           .describe(
-            "Ranking criteria: 'total_time' for total execution time or 'mean_time' for mean execution time per call, or 'resources' " +
-              'for resource-intensive queries'
+            `Ranking criteria, one of ${TOP_QUERIES_SORTS.map((sort) => `'${sort}'`).join(', ')}: ` +
+              "'total_time' ranks by total execution time, 'mean_time' by mean execution time per call, " +
+              "'resources' by resource use"
           ),
         limit: z
           .number()

@@ -719,6 +719,8 @@ export interface SqlDriverOptions {
   signal?: AbortSignal;
   /** Server-side statement_timeout per query; 0 or undefined means none. */
   statementTimeoutSeconds?: number;
+  /** Runs every statement in a READ ONLY transaction, whatever the caller passes for forceReadonly. */
+  readOnly?: boolean;
 }
 
 /**
@@ -813,9 +815,11 @@ export class SqlDriver implements SqlExecutor {
   readonly engineUrl: string | undefined;
   readonly signal: AbortSignal | undefined;
   readonly statementTimeoutSeconds: number;
+  readonly readOnly: boolean;
 
-  constructor({ conn, engineUrl, signal, statementTimeoutSeconds }: SqlDriverOptions) {
+  constructor({ conn, engineUrl, signal, statementTimeoutSeconds, readOnly }: SqlDriverOptions) {
     this.signal = signal;
+    this.readOnly = readOnly ?? false;
     this.statementTimeoutSeconds = statementTimeoutSeconds ?? 0;
     if (conn) {
       this.conn = conn;
@@ -849,7 +853,7 @@ export class SqlDriver implements SqlExecutor {
   ): Promise<ResultSet> {
     return await this.#execute(
       (tx) => tx.executeResultSet(query, params, false, forwardedOptions(options)),
-      forceReadonly,
+      forceReadonly || this.readOnly,
       options
     );
   }
@@ -872,7 +876,7 @@ export class SqlDriver implements SqlExecutor {
           throw new TransformError(error, tx.threw(error));
         }
       },
-      forceReadonly,
+      forceReadonly || this.readOnly,
       options
     );
   }

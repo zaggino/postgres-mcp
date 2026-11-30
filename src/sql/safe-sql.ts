@@ -20,8 +20,8 @@ export type { SqlExecutor } from './sql-driver.ts';
 export { poolCacheKey } from './sql-driver.ts';
 
 /** The rows of the last statement's result; empty when it returned no rows or no result set. */
-export async function queryRows(executor: SqlExecutor, query: string, options?: QueryOptions): Promise<Row[]> {
-  return (await executor.executeResultSet(query, null, false, options)).rows;
+export async function queryRows(executor: SqlExecutor, query: string): Promise<Row[]> {
+  return (await executor.executeResultSet(query)).rows;
 }
 
 /** The statement as restricted mode sends it. */
@@ -42,25 +42,20 @@ export class SafeSqlDriver implements SqlExecutor {
   }
 
   // The read-only argument of both execute methods is accepted for interface compatibility but ignored:
-  // restricted mode always runs read-only. A cleanup statement passes the same checks as the query.
+  // restricted mode always runs read-only.
   async executeResultSet(
     query: string,
     params: readonly unknown[] | null = null,
-    _forceReadonly = true,
-    options: QueryOptions = {}
+    _forceReadonly = true
   ): Promise<ResultSet> {
-    return await this.#restricted(query, options, (prefixed, checkedOptions) =>
+    return await this.#restricted(query, (prefixed, checkedOptions) =>
       this.sqlDriver.executeResultSet(prefixed, params, true, checkedOptions)
     );
   }
 
   // The transform's own queries run through a SafeSqlDriver too, so they are validated and prefixed.
-  async executeTable(
-    query: string,
-    _forceReadonly = true,
-    { transform, ...options }: TableOptions = {}
-  ): Promise<Table> {
-    return await this.#restricted(query, options, (prefixed, checkedOptions) =>
+  async executeTable(query: string, _forceReadonly = true, { transform }: TableOptions = {}): Promise<Table> {
+    return await this.#restricted(query, (prefixed, checkedOptions) =>
       this.sqlDriver.executeTable(
         prefixed,
         true,
@@ -72,21 +67,13 @@ export class SafeSqlDriver implements SqlExecutor {
     );
   }
 
-  /** Checks the cleanup and the query, then runs the query with both prefixed. */
-  async #restricted<T>(
-    query: string,
-    { cleanup }: QueryOptions,
-    run: (prefixed: string, options: QueryOptions) => Promise<T>
-  ): Promise<T> {
+  /** Checks the query, then runs it prefixed. */
+  async #restricted<T>(query: string, run: (prefixed: string, options: QueryOptions) => Promise<T>): Promise<T> {
     const validator = new QueryValidator();
-    if (cleanup !== undefined) {
-      await validator.validate(cleanup);
-    }
     await validator.validate(query);
     const options: QueryOptions = {
       restrictedSession: true,
       precheck: shadowPrecheck(validator.names),
-      ...(cleanup === undefined ? {} : { cleanup: prefix(cleanup) }),
     };
     const prefixed = prefix(query);
     try {

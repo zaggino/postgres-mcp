@@ -4,6 +4,7 @@ import { createServer as createNetServer } from 'node:net';
 import { expect, test, vi } from 'vitest';
 
 import { queryRows } from '../../../src/sql/safe-sql.ts';
+import { DISCARD_ALL, HYPOPG_RESET_FUNCTIONS } from '../../../src/sql/session.ts';
 import type { PoolLike } from '../../../src/sql/sql-driver.ts';
 import {
   createPoolFactory,
@@ -73,43 +74,56 @@ test('a statement Postgres rejects is rolled back and keeps the pool and its con
   expect(fake.releases).toEqual([undefined, false, false]);
 });
 
-test('a cleanup statement runs on the same connection after the call commits and after it fails', async () => {
+const HYPO_FUNCTIONS = [
+  { nspname: 'Hypo Schema', proname: 'hypopg_reset' },
+  { nspname: 'Hypo Schema', proname: 'hypopg_unhide_all_indexes' },
+];
+const HYPO_CALL = 'SELECT "Hypo Schema"."hypopg_reset"(); SELECT "Hypo Schema"."hypopg_unhide_all_indexes"()';
+
+test('the session is reset on the same connection after a committed call and after a rejected one', async () => {
   const { fake, driver } = driverFor(({ text }) => {
     if (text === 'SELEC 1') {
       throw databaseError('syntax error at or near "SELEC"', '42601');
     }
     return [noRowsResult];
   });
-  const cleanup = { cleanup: 'SELECT reset()' };
 
-  await driver.executeResultSet('SELECT 2', null, false, cleanup);
-  await expect(driver.executeResultSet('SELEC 1', null, true, cleanup)).rejects.toThrow('syntax error');
+  await driver.executeResultSet('SELECT 2', null, false);
+  await expect(driver.executeResultSet('SELEC 1', null, true)).rejects.toThrow('syntax error');
 
-  expect(issued(fake)).toEqual([
+  expect(fake.log.slice(1)).toEqual([
     'BEGIN',
     'SELECT 2',
     'COMMIT',
-    'BEGIN;\nSELECT reset()\n;COMMIT',
+    DISCARD_ALL,
+    HYPOPG_RESET_FUNCTIONS,
     'BEGIN TRANSACTION READ ONLY',
     'SELEC 1',
     'ROLLBACK',
-    'BEGIN TRANSACTION READ ONLY;\nSELECT reset()\n;ROLLBACK',
+    DISCARD_ALL,
+    HYPOPG_RESET_FUNCTIONS,
   ]);
   expect(fake.releases).toEqual([undefined, false, false]);
 });
 
-test('a failed cleanup statement destroys the connection and keeps the call result', async () => {
-  const { fake, driver } = driverFor(({ text }) => {
-    if (text === 'SELECT 2') {
-      return [rowsResult(TWO_ROWS)];
-    }
-    if (text.includes('SELECT reset()')) {
-      throw databaseError('function reset() does not exist', '42883');
-    }
-    return [noRowsResult];
-  });
+test('the reset calls the hypopg functions it finds, schema-qualified and quoted, in one statement', async () => {
+  const fake = createFakePool(undefined, { hypopgFunctions: HYPO_FUNCTIONS });
+  const driver = new SqlDriver({ conn: new DbConnPool('postgresql://user:pass@localhost/db', () => fake.pool) });
 
-  const result = await driver.executeResultSet('SELECT 2', null, true, { cleanup: 'SELECT reset()' });
+  await driver.executeResultSet('SELECT 2');
+
+  expect(fake.resets.map((q) => q.text)).toEqual([DISCARD_ALL, HYPOPG_RESET_FUNCTIONS, HYPO_CALL]);
+  expect(fake.releases).toEqual([undefined, false]);
+});
+
+test('a failed session reset destroys the connection and keeps the call result', async () => {
+  const fake = createFakePool(({ text }) => [text === 'SELECT 2' ? rowsResult(TWO_ROWS) : noRowsResult], {
+    hypopgFunctions: HYPO_FUNCTIONS,
+    failReset: true,
+  });
+  const driver = new SqlDriver({ conn: new DbConnPool('postgresql://user:pass@localhost/db', () => fake.pool) });
+
+  const result = await driver.executeResultSet('SELECT 2', null, true);
 
   expect(result.rows).toEqual(TWO_ROWS);
   expect(fake.releases).toEqual([undefined, true]);

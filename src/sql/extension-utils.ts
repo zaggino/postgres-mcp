@@ -4,7 +4,7 @@ import { UsageError } from '../errors.ts';
 import * as cell from './cells.ts';
 import type { SqlExecutor } from './safe-sql.ts';
 import { SafeSqlDriver, poolCacheKey, queryRows } from './safe-sql.ts';
-import type { DbConnPool, QueryOptions } from './sql-driver.ts';
+import type { DbConnPool } from './sql-driver.ts';
 
 export type MessageType = 'plain' | 'markdown';
 
@@ -188,25 +188,6 @@ export async function readPgStatStatements<T>(
     }
     throw error;
   }
-}
-
-/** Drops every hypothetical index of the backend; run as a driver `cleanup` so none outlives its call. */
-export const HYPOPG_RESET = 'SELECT hypopg_reset()';
-
-// In restricted mode a hypopg function is called by name, written out or as a Unicode-escaped identifier (U&"..."),
-// so matching both finds those calls. A view that calls one escapes it (see docs/TODO.md).
-const HYPOPG_CALL = /hypopg|u&"/iu;
-
-/**
- * The driver options for running `sql`: the hypopg reset as cleanup when the SQL can call hypopg and the extension is
- * installed, otherwise none. The text check saves the catalog query on every other call.
- */
-export async function hypopgResetOptions(sqlDriver: SqlExecutor, sql: string): Promise<QueryOptions> {
-  if (!HYPOPG_CALL.test(sql)) {
-    return {};
-  }
-  const installed = await queryRows(sqlDriver, "SELECT 1 FROM pg_extension WHERE extname = 'hypopg'");
-  return installed.length > 0 ? { cleanup: HYPOPG_RESET } : {};
 }
 
 /** Throws a UsageError with install instructions when HypoPG is not installed in the database. */

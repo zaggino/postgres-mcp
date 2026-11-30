@@ -1,6 +1,7 @@
 import pg from 'pg';
 import { vi } from 'vitest';
 
+import { DISCARD_ALL, HYPOPG_RESET_FUNCTIONS } from '../../src/sql/session.ts';
 import type { ArrayResultLike, PoolLike, QueryResultLike } from '../../src/sql/sql-driver.ts';
 
 export interface RecordedQuery {
@@ -50,12 +51,26 @@ export function databaseError(message: string, code: string): pg.DatabaseError {
   return error;
 }
 
+export interface FakePoolOptions {
+  /** The hypopg functions the session reset's lookup finds; none by default. */
+  hypopgFunctions?: { nspname: string; proname: string }[];
+  /** Makes the hypopg call of the session reset fail. */
+  failReset?: boolean;
+}
+
+/** The reset's hypopg call as `resetSession` (`src/sql/session.ts`) renders it; change the two together. */
+const HYPOPG_CALL = /^SELECT "[^"]*"\."hypopg_/u;
+
 /**
- * A pool that records every statement sent through its clients. `cancel` is a spy; while a statement from `hang`
- * is pending, calling `cancel` rejects it with Postgres's "canceling statement due to user request" (57014).
+ * A pool that records every statement sent through its clients. The session reset that follows every call is answered
+ * by the pool itself and recorded in `resets`, not `queries`; `log` holds both in send order. `cancel` is a spy; while
+ * a statement from `hang` is pending, calling `cancel` rejects it with Postgres's "canceling statement due to user
+ * request" (57014).
  */
-export function createFakePool(handler: QueryHandler = () => [noRowsResult]) {
+export function createFakePool(handler: QueryHandler = () => [noRowsResult], options: FakePoolOptions = {}) {
   const queries: RecordedQuery[] = [];
+  const resets: RecordedQuery[] = [];
+  const log: string[] = [];
   const releases: (boolean | undefined)[] = [];
   const end = vi.fn(() => Promise.resolve());
   const pendingRejects: ((error: Error) => void)[] = [];
@@ -70,9 +85,29 @@ export function createFakePool(handler: QueryHandler = () => [noRowsResult]) {
     new Promise((_resolve, reject) => {
       pendingRejects.push(reject);
     });
+  /** The pool's own answer to a session-reset statement; undefined for any other statement. */
+  const resetAnswer = (text: string): HandlerResult[] | undefined => {
+    if (text === DISCARD_ALL) {
+      return [noRowsResult];
+    }
+    if (text === HYPOPG_RESET_FUNCTIONS) {
+      const found = options.hypopgFunctions ?? [];
+      return [found.length > 0 ? rowsResult(found) : noRowsResult];
+    }
+    if (HYPOPG_CALL.test(text)) {
+      if (options.failReset) {
+        throw databaseError('permission denied for function hypopg_reset', '42501');
+      }
+      return [noRowsResult];
+    }
+    return undefined;
+  };
   const run = async (recorded: RecordedQuery): Promise<HandlerResult[]> => {
-    queries.push(recorded);
-    return await handler(recorded);
+    log.push(recorded.text);
+    const isReset =
+      recorded.text === DISCARD_ALL || recorded.text === HYPOPG_RESET_FUNCTIONS || HYPOPG_CALL.test(recorded.text);
+    (isReset ? resets : queries).push(recorded);
+    return resetAnswer(recorded.text) ?? (await handler(recorded));
   };
   const pool: PoolLike = {
     connect: () =>
@@ -96,5 +131,5 @@ export function createFakePool(handler: QueryHandler = () => [noRowsResult]) {
       }),
     end,
   };
-  return { pool, queries, releases, end, cancel, hang };
+  return { pool, queries, resets, log, releases, end, cancel, hang };
 }

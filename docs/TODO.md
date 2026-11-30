@@ -179,7 +179,7 @@ The `privileges` arrays in `src/tools/objects.ts` come from `has_table_privilege
 
 ## 2026-11-29 · Minor · Tests · PostgreSQL 18 is not in the integration matrix
 
-AWS RDS, Aurora and the community support PostgreSQL 18, but `ALL_VERSIONS` in `tests/support/postgres.ts` stops at 17. Add `'18'` once the HypoPG build in `tests/Dockerfile.postgres-hypopg` works on the 18 image, then update the README FAQ ("What Postgres versions are supported?") and `AGENTS.md`.
+AWS RDS, Aurora and the community support PostgreSQL 18, but `ALL_VERSIONS` in `tests/support/postgres.ts` stops at 17. Add `'18'` once the HypoPG build in `tests/Dockerfile.postgres-hypopg` works on the 18 image, then update `AGENTS.md`.
 
 ## 2026-11-29 · Minor · Bug · The execute_sql hypopg reset depends on the SQL text
 

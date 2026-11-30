@@ -5,48 +5,7 @@
 
 A Postgres MCP server with index tuning, explain plans, health checks, and safe SQL execution.
 
-> This is a fork of [crystaldba/postgres-mcp](https://github.com/crystaldba/postgres-mcp) (Postgres MCP Pro), rewritten in TypeScript and published on npm as [`@zaggino/postgres-mcp`](https://www.npmjs.com/package/@zaggino/postgres-mcp). Credit for the design, the index tuning approach and the original implementation goes to Crystal DBA.
-
-The fork no longer tracks upstream and fixes inherited defects as it finds them. Differences from upstream (the notable ones; the list is not exhaustive and does not include individual bug fixes):
-
-- TypeScript on Node.js 26+ instead of Python.
-- Installed from npm. There is no Docker image and no PyPI package.
-- Structured tool results are JSON instead of Python repr text.
-- Tool output (`execute_sql` and `get_top_queries`) returns each value as Postgres sends it. `date`, `timestamp`, `timestamptz`, `time`, `interval`, `bytea` (hex, `\x...`), geometric types, ranges and `numeric` (also in arrays) are their Postgres text. `int8` and numbers inside `json`/`jsonb` are JSON numbers with exactly the digits Postgres sent, also beyond 2^53. A float `NaN`, `Infinity` or `-Infinity` is the string `"NaN"`, `"Infinity"` or `"-Infinity"`.
-- `execute_sql` returns an array of any type as a JSON array: arrays of enums, composites, domains and `box`, `lseg`, `line`, `path` or `polygon` too, whose elements are their Postgres text. Upstream returned those as one array-literal string such as `"{a,b}"`. A domain over an array type, or an array of a domain, is decoded one domain level deep. The `pg_type` lookup runs in the statement's transaction, so if it fails the statement is rolled back and the call fails.
-- `execute_sql` keeps every column when names repeat: the first keeps its name and each later one gets the lowest free suffix `_2`, `_3`, ..., so `SELECT 1 AS a, 2 AS a` returns `{"a":1,"a_2":2}`. Upstream kept only the last value. JSON objects put integer-like keys such as `"1"` first, so the column order is not kept for those.
-- `execute_sql` requires `sql`; upstream defaulted it to `"all"`.
-- `list_schemas`, `list_objects` and `get_object_details` read `pg_catalog` instead of `information_schema`, so they list every object, also those the role has no privilege on, and give each schema, table, view and sequence a `privileges` array of the privileges the role holds on the object itself (`[]` for none; column-level grants are not listed). `data_type` is the full type (`character varying(12)`, `integer[]`, an enum's or domain's name, schema-qualified unless its schema is on the `search_path`). Constraints include CHECK and EXCLUDE with their columns, leave out NOT NULL, which `is_nullable` reports, and list their columns in key order. `get_object_details` returns `{}` for an object that does not exist as the given `object_type`, as it already did for sequences and extensions. `list_schemas` leaves out the TOAST and temporary schemas. Upstream showed only objects the role could access, so a role without grants saw empty schemas.
-- `explain_query` checks each hypothetical index against a schema (`table`, a non-empty `columns` list of strings, optional `using`, no other keys) and accepts `null` for none; upstream accepted any object and split a string `columns` value into characters. It also rejects an index whose `using` is not a method hypopg supports (`btree`, `hash`, `brin`, `bloom`), whose `table` is not a (schema-qualified) table name, or whose `columns` entries are not one column or expression each (collation, operator class and ordering allowed, operator class options not), checking that the generated `CREATE INDEX` is exactly those parts. Upstream built the definition from the values unchecked.
-- In restricted mode, every `hypopg_create_index` call (from `execute_sql`, `explain_query` or the index advisor) must pass one constant `CREATE [UNIQUE] INDEX` on a table, with at most an INCLUDE list and a predicate and no storage options, whose expressions and predicate may only call functions restricted mode allows. Upstream passed the string through unchecked.
-- `execute_sql` resets hypothetical indexes (`hypopg_reset()`) on its connection after a call whose SQL names a hypopg function, so they last for that call only; upstream left them on the pooled connection, where later plans could use them.
-- Index recommendation results have no advisor debug trace; upstream adds `_langfuse_trace` unless `POSTGRES_MCP_INCLUDE_LANGFUSE_TRACE=false`.
-- The experimental LLM index tuning method (`method="llm"`) is not included, and the `method` parameter is gone from `analyze_workload_indexes` and `analyze_query_indexes`.
-- Restricted mode runs statements in an enforced read-only transaction. It also sets `standard_conforming_strings = on` for every call, so a role or database that turns it off cannot make Postgres read a string literal differently from the validator, and puts `pg_catalog` first on `search_path`, which settles a same-named function with an identical signature elsewhere on the path. Postgres can still pick another overload or operator from a different schema, so each call also refuses, before the query and inside its transaction, when a schema on the path other than `pg_catalog` holds a non-extension function or operator with the name of an unqualified function or operator the query uses (or of `=`, `<>`, `<`, `>`, `<=`, `>=`); the refusal names the `schema.name`. A qualified column reference such as `t.f` counts as a use of `f`, since Postgres runs it as `f(t)` when `t` has no column `f`. The same attribute notation, `x.f` or `(x).f`, can call any one-argument function `f` on the path, so restricted mode also refuses, in the same check, an attribute name that is not on the allowlist when a function of that name taking one argument is on the path (in `pg_catalog` or an extension too), unless some relation or composite type in the database, the system catalogs included, has a column of that name (a temporary table's column does not count); `hypopg_create_index` is rejected as an attribute outright. An operator qualified with a schema other than `pg_catalog` is rejected statically. Function and operator names are compared exactly as parsed, so a quoted `"LOWER"(...)` or `"pg_catalog.lower"(...)` is not folded onto an allowlisted name and is rejected. It rejects a query with no statement.
-- `object_type` (`get_object_details`, `list_objects`) and `sort_by` (`get_top_queries`) are enums, and `limit` (at least 1), `max_index_size_mb` (above 0) and `queries` (1 to 10 items) are bounded in the tool schema.
-- Tools annotated read-only (`explain_query`, the index advisors, `analyze_db_health`, the listing tools, `get_top_queries`, and `execute_sql` in restricted mode) run in a read-only transaction in unrestricted mode too, so `explain_query` with `analyze: true` cannot write. Upstream commits them.
-- Restricted mode rejects `ts_stat` and `ts_rewrite`, which run query text the validator never checks; upstream allows them.
-- The default access mode is `restricted`. Upstream defaults to `unrestricted`.
-- SQL is parsed with the PostgreSQL 18 grammar (`libpg-query`) instead of the PostgreSQL 17 grammar (pglast).
-- Sample values taken from table statistics are quoted as literals when the index advisor fills query parameters. Upstream inserted them into the SQL unescaped.
-- The index advisor quotes table and column names as literals in its catalog lookup. Upstream inserted them into the SQL unescaped.
-- An `Error: ...` tool result sets `isError` when the failure is anything other than Postgres rejecting the statement (unknown database, configuration or connection failure including a FATAL report from Postgres, restricted-mode refusal, statement timeout or cancellation, a rejected argument value, or a missing prerequisite: the `hypopg` or `pg_stat_statements` extension a tool needs, a `pg_stat_statements` the server has not preloaded, or a database the index advisor finds never analyzed); the text is unchanged, except that a `pg_stat_statements` the server has not preloaded is reported with how to load it instead of the Postgres error. Upstream returns every failure as a plain text result.
-- `analyze_db_health`, `get_top_queries` and the two index tools return their failures the same way; upstream writes them into their output. This includes the install instructions for a missing extension, which upstream returns as ordinary output.
-- `analyze_db_health` reports a check whose query Postgres rejects, times out, is refused in restricted mode, or returns an unreadable result as `<check>: Error: <message>` on its own line and still runs the other checks; upstream replaces the whole report with the error.
-- Error messages and stderr logs do not include the SQL text, plans or parse trees of a query. Upstream included the full query. A database or parser error can still quote the token it failed at.
-- Index advisor results are deterministic. Upstream's depended on Python set ordering.
-- `analyze_workload_indexes` and `analyze_query_indexes` declare an `outputSchema` and return `structuredContent` next to the JSON text. Costs and improvement multiples are numbers (`null` when not finite; a multiple is also `null` when either cost is zero), sizes are byte counts (`total_size_bytes`, `index_size_bytes`), no recommendations is an empty `recommendations` array, explain plans are plain text without code fences (`null` when a plan cannot be read), and a recommendation that may exceed the index row size carries a `warning`. Every failure of these two tools sets `isError`. Upstream returns text numbers such as `"12.5"` and `"1.0 kB"`, `"∞"` for an unbounded improvement, and the sentence `No index recommendations found.`.
-- Plan diffs are computed with jsdiff instead of Python's `difflib`, so hunks can be aligned differently.
-- Numbers are rounded with JavaScript's `toFixed`, which rounds exact ties up where Python rounds them to even, so a last digit can differ.
-- The SSE transport is removed: the server offers stdio and streamable HTTP only (`--transport=sse`, `--sse-host` and `--sse-port` are gone). Use `--transport=streamable-http` and the `/mcp` endpoint instead.
-- The streamable HTTP transport checks the `Host` and `Origin` headers of every request against an allow-list (`--allowed-hosts`, `--allowed-origins`), and the server refuses to start on a non-loopback bind without `--allowed-hosts`. Request bodies are limited to 4 MB. HTTP sessions are capped (`--max-sessions`) and expire when idle (`--session-idle-minutes`); upstream has neither.
-- Statement timeouts are enforced by Postgres (`statement_timeout`), so a statement that runs too long is stopped; `--statement-timeout` sets the limit in either mode (default 30 seconds in restricted mode, none in unrestricted mode). Upstream stops waiting after 30 seconds in restricted mode and leaves the statement running.
-- Cancelling a tool call (`notifications/cancelled`) cancels its running statement in Postgres. In unrestricted mode a new `cancel_query` tool lists the session's running calls and cancels one by id. Upstream ignores cancellation.
-- Only a connection-level failure (a lost connection, any error that is not from Postgres, a FATAL error, or SQLSTATE class 08 or 28, 53300, 57P01 to 57P03) invalidates a database's pool and discards its connection. A statement Postgres rejects leaves both in use. Upstream reconnects the whole pool after any error, a syntax error included.
-- Opening a connection times out after 10 seconds; waiting for a free connection in a busy pool still times out after 30. Upstream waits 30 seconds for either. A cancelled call stops waiting for a connection at once and gives up its place in the queue.
-- Connections set `application_name` to `postgres-mcp` unless the connection URI or `PGAPPNAME` sets one.
-- The SQL comment marker is `/* postgres-mcp */` and hypothetical index names start with `postgres_mcp_idx_`.
-- One server serves many databases. Every database tool takes a required `database` argument and there is a new `list_databases` tool, so the tool schemas differ from upstream. Databases are named with `--database` flags or a `--config` file, which can also discover the databases of a server; pools open lazily and close when idle (`--idle-minutes`). `DATABASE_URI` and the positional `database_url` are removed. See [Multiple databases](#multiple-databases).
+> This is a fork of [crystaldba/postgres-mcp](https://github.com/crystaldba/postgres-mcp) (Postgres MCP Pro), rewritten in TypeScript and published on npm as [`@zaggino/postgres-mcp`](https://www.npmjs.com/package/@zaggino/postgres-mcp). Credit for the design, the index tuning approach and the original implementation goes to Crystal DBA. The fork no longer tracks upstream and fixes inherited defects as it finds them. See [Differences from upstream](docs/upstream.md) for what changed.
 
 ## Overview
 
@@ -60,7 +19,7 @@ Features:
 - **Schema information**: list schemas, objects, and object details so the agent can write correct SQL.
 - **Safe SQL execution**: configurable access control, including a read-only mode with SQL parsing, for both development and production.
 
-The server supports the [stdio](https://modelcontextprotocol.io/docs/concepts/transports#standard-input%2Foutput-stdio) and streamable HTTP transports.
+The server supports the stdio and streamable HTTP [transports](https://modelcontextprotocol.io/specification/latest/basic/transports).
 
 ## Quick Start
 
@@ -68,7 +27,8 @@ The server supports the [stdio](https://modelcontextprotocol.io/docs/concepts/tr
 
 1. Access credentials for your database. You can check them with `psql` or a GUI tool such as [pgAdmin](https://www.pgadmin.org/).
 2. Node.js 26 or higher.
-3. A direct or session-mode connection to Postgres, not a transaction-mode pooler such as PgBouncer: session settings and hypothetical indexes need the same backend for the whole call.
+3. PostgreSQL 15, 16 or 17.
+4. A direct or session-mode connection to Postgres, not a transaction-mode pooler such as PgBouncer: session settings and hypothetical indexes need the same backend for the whole call.
 
 ### Run the server
 
@@ -76,7 +36,7 @@ Name each database with a `--database` flag. Its [Postgres connection URI](https
 
 ```bash
 MCP_APP_DATABASE_URI="postgresql://user:pass@host:5432/db" \
-  npx -y @zaggino/postgres-mcp --database=app --access-mode=restricted
+  npx -y @zaggino/postgres-mcp --database=app
 ```
 
 To run from source instead:
@@ -86,7 +46,7 @@ git clone https://github.com/zaggino/postgres-mcp.git
 cd postgres-mcp
 pnpm install && pnpm build
 MCP_APP_DATABASE_URI="postgresql://user:pass@host:5432/db" \
-  node dist/index.js --database=app --access-mode=restricted
+  node dist/index.js --database=app
 ```
 
 Or pass `--config=/path/to/postgres-mcp.config.jsonc` to use a [config file](#multiple-databases) instead. `--database` and `--config` are mutually exclusive, and one of them is required.
@@ -95,25 +55,32 @@ Or pass `--config=/path/to/postgres-mcp.config.jsonc` to use a [config file](#mu
 
 A single `mcpServers` entry serves every database, so the client carries one tool list in its context however many databases you use; the agent picks the database with the `database` argument of each tool.
 
-**Claude Code.** Copy [.mcp.example.json](.mcp.example.json) to `.mcp.json` in your project root and replace `/path/to/postgres-mcp` with the path of your clone, built as shown in [Run the server](#run-the-server). It runs the server from source in restricted mode for the databases `app` and `analytics` and reads their URIs from the `MCP_APP_DATABASE_URI` and `MCP_ANALYTICS_DATABASE_URI` environment variables of the shell that starts Claude Code, so no credentials are stored in the file. To use a config file instead, copy [.mcp.config-example.json](.mcp.config-example.json) and point `--config` at your file (see [Multiple databases](#multiple-databases)).
+**Claude Code.** Add the server from the command line:
+
+```bash
+claude mcp add postgres -e MCP_APP_DATABASE_URI="postgresql://user:pass@host:5432/db" \
+  -- npx -y @zaggino/postgres-mcp --database=app
+```
+
+Or copy [.mcp.example.json](.mcp.example.json) to `.mcp.json` in your project root. It serves the databases `app` and `analytics` and reads their URIs from the `MCP_APP_DATABASE_URI` and `MCP_ANALYTICS_DATABASE_URI` environment variables of the shell that starts Claude Code, so no credentials are stored in the file. To use a config file instead, copy [.mcp.config-example.json](.mcp.config-example.json) and point `--config` at your file (see [Multiple databases](#multiple-databases)).
 
 **Codex.** Add the server to `~/.codex/config.toml`:
 
 ```toml
 [mcp_servers.postgres]
-command = "node"
-args = ["/path/to/postgres-mcp/dist/index.js", "--access-mode=restricted", "--database=app"]
+command = "npx"
+args = ["-y", "@zaggino/postgres-mcp", "--database=app"]
 
 [mcp_servers.postgres.env]
 MCP_APP_DATABASE_URI = "postgresql://username:password@localhost:5432/dbname"
 ```
 
-To run the published package instead of a clone, use `npx` as the command and `"-y", "@zaggino/postgres-mcp"` in place of the path.
+To run a clone instead (see [Run the server](#run-the-server)), use `node` as the command and the path of its `dist/index.js` in place of `"-y", "@zaggino/postgres-mcp"`.
 
 ### Access modes
 
+- **Restricted**: the default mode. SQL is parsed and checked against allowlists, runs in a read-only transaction, and each statement is limited to 30 seconds by default. Objects defined in the database (views, domains, casts, policies, extension functions) are trusted, so restricted mode is only as safe as the roles that can create objects in it. See [Protected SQL execution](#protected-sql-execution).
 - **Unrestricted**: full read/write access to data and schema. Suitable for development.
-- **Restricted**: SQL is parsed and checked against allowlists of statements, node types and functions, executed in a read-only transaction, and each statement is limited to 30 seconds by default. The checks apply to the SQL the agent sends; objects defined in the database (views, domains, casts, row-level security policies and the functions they call) run as defined and are trusted, so restricted mode is only as safe as the roles that can create objects in the database. Functions and operators that belong to an installed extension are trusted too. A function or operator outside `pg_catalog` with the same name as one a tool uses makes restricted mode refuse that tool's calls, naming the object, until it is dropped, renamed or moved off the search path. Attribute notation (`(x).f`, which Postgres runs as `f(x)`) is refused for a name off the allowlist that a one-argument function on the path has, such as `pg_terminate_backend`, unless a column of that name exists somewhere in the database (stock catalogs exempt only harmless names; temporary tables do not count), so a role that can create a table can reopen that call.
 
 Select the mode with `--access-mode=restricted` (the default) or `--access-mode=unrestricted`.
 
@@ -281,7 +248,7 @@ Optimize a specific query:
 
 ## MCP server API
 
-The server provides its functionality through [MCP tools](https://modelcontextprotocol.io/docs/concepts/tools) only, because tool support is widespread across the [MCP client ecosystem](https://modelcontextprotocol.io/clients). Some other Postgres MCP servers, such as the [reference Postgres MCP server](https://github.com/modelcontextprotocol/servers-archived/tree/main/src/postgres), expose schema information as [MCP resources](https://modelcontextprotocol.io/docs/concepts/resources).
+The server provides its functionality through [MCP tools](https://modelcontextprotocol.io/specification/latest/server/tools) only, because tool support is widespread across MCP clients. Some other Postgres MCP servers, such as the [reference Postgres MCP server](https://github.com/modelcontextprotocol/servers-archived/tree/main/src/postgres), expose schema information as [MCP resources](https://modelcontextprotocol.io/specification/latest/server/resources).
 
 Every tool except `list_databases` and `cancel_query` takes a required `database` argument, the name of the database to run against.
 
@@ -305,19 +272,9 @@ Every tool except `list_databases` and `cancel_query` takes a required `database
 - [PgHero](https://github.com/ankane/pghero). A performance dashboard for Postgres. The health checks here are adapted from it.
 - [Dexter](https://github.com/ankane/dexter). An automatic indexer for Postgres that also tests hypothetical indexes.
 
-## Frequently asked questions
-
-_What Postgres versions are supported?_
-PostgreSQL 15, 16 and 17 are supported, and the integration tests run against them. SQL is parsed with the PostgreSQL 18 grammar, so restricted mode accepts syntax up to that version.
-
-_Who created this project?_
-This is a TypeScript fork maintained by Martin Zagora. The original project was created by [Crystal DBA](https://www.crystaldba.ai).
-
 ## Issues and contributions
 
 Open an [issue](https://github.com/zaggino/postgres-mcp/issues) or a [pull request](https://github.com/zaggino/postgres-mcp/pulls). Known follow-ups are listed in [docs/TODO.md](docs/TODO.md). Report vulnerabilities privately as described in [SECURITY.md](SECURITY.md).
-
-`pnpm install` installs git hooks (`lefthook.yml`) that check formatting and lint on commit and run the typecheck and build on push.
 
 ## Technical notes
 
@@ -369,7 +326,7 @@ Health checks identify tuning opportunities and maintenance needs before they be
 
 ### Postgres client library
 
-The server connects with [node-postgres](https://node-postgres.com/) (`pg`). SQL is parsed with [`libpg-query`](https://github.com/launchql/libpg-query-node), which wraps the actual PostgreSQL parser.
+The server connects with [node-postgres](https://node-postgres.com/) (`pg`). SQL is parsed with [`libpg-query`](https://github.com/constructive-io/libpg-query-node), which wraps the actual PostgreSQL parser.
 
 ### Protected SQL execution
 
@@ -381,7 +338,7 @@ The simplest way to guarantee read-only SQL is a database user with read-only pe
 ROLLBACK; DROP TABLE users;
 ```
 
-To prevent this the SQL is parsed before execution with `libpg-query`, and anything that is not on an allowlist of statement types, parse tree nodes, functions and extensions is rejected. That includes `COMMIT` and `ROLLBACK`. Function and operator names are checked too, and a call is refused when a function or operator of the same name in another schema on the search path could be picked instead. Objects the database defines itself (views, domains, casts, policies) are not checked and are trusted. The common stored procedure languages, including PL/pgSQL and PL/Python, do not allow `COMMIT` or `ROLLBACK` inside functions, but if you have unsafe procedural languages enabled, the read-only protection could be circumvented.
+To prevent this the SQL is parsed before execution with `libpg-query`, and anything that is not on an allowlist of statement types, parse tree nodes, functions and extensions is rejected. That includes `COMMIT` and `ROLLBACK`. Function and operator names are checked too, and a call is refused, naming the object, when a function or operator of the same name in another schema on the search path could be picked instead; it stays refused until that object is dropped, renamed or moved off the search path. Attribute notation (`(x).f`, which Postgres runs as `f(x)`) is refused for a name off the allowlist that a one-argument function on the path has, such as `pg_terminate_backend`, unless a column of that name exists somewhere in the database (stock catalogs exempt only harmless names; temporary tables do not count), so a role that can create a table can reopen that call. Objects the database defines itself (views, domains, casts, row-level security policies and the functions they call) and functions and operators of installed extensions are not checked and are trusted. The common stored procedure languages, including PL/pgSQL and PL/Python, do not allow `COMMIT` or `ROLLBACK` inside functions, but if you have unsafe procedural languages enabled, the read-only protection could be circumvented.
 
 Restricted mode also limits each statement to 30 seconds by default (`--statement-timeout`). Postgres enforces the limit and cancels the statement.
 
@@ -404,6 +361,8 @@ Requirements: Node.js 26+ and pnpm 12. Clone and build as shown in [Run the serv
 | `pnpm test:integration` | Integration tests against real databases (needs Docker). |
 
 The integration tests start Postgres 15, 16 and 17 in containers. Set `PG_VERSIONS=16` to run a single version, and `REQUIRE_DOCKER=1` to fail instead of skip when Docker is missing.
+
+`pnpm install` installs git hooks (`lefthook.yml`) that check formatting and lint on commit and run the typecheck and build on push.
 
 ## License
 

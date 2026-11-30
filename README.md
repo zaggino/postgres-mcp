@@ -19,7 +19,7 @@ Features:
 - **Schema information**: list schemas, objects, and object details so the agent can write correct SQL.
 - **Safe SQL execution**: configurable access control, including a read-only mode with SQL parsing, for both development and production.
 
-The server supports the [stdio](https://modelcontextprotocol.io/docs/concepts/transports#standard-input%2Foutput-stdio) and streamable HTTP transports.
+The server supports the stdio and streamable HTTP [transports](https://modelcontextprotocol.io/specification/latest/basic/transports).
 
 ## Quick Start
 
@@ -27,7 +27,8 @@ The server supports the [stdio](https://modelcontextprotocol.io/docs/concepts/tr
 
 1. Access credentials for your database. You can check them with `psql` or a GUI tool such as [pgAdmin](https://www.pgadmin.org/).
 2. Node.js 26 or higher.
-3. A direct or session-mode connection to Postgres, not a transaction-mode pooler such as PgBouncer: session settings and hypothetical indexes need the same backend for the whole call.
+3. PostgreSQL 15, 16 or 17.
+4. A direct or session-mode connection to Postgres, not a transaction-mode pooler such as PgBouncer: session settings and hypothetical indexes need the same backend for the whole call.
 
 ### Run the server
 
@@ -35,7 +36,7 @@ Name each database with a `--database` flag. Its [Postgres connection URI](https
 
 ```bash
 MCP_APP_DATABASE_URI="postgresql://user:pass@host:5432/db" \
-  npx -y @zaggino/postgres-mcp --database=app --access-mode=restricted
+  npx -y @zaggino/postgres-mcp --database=app
 ```
 
 To run from source instead:
@@ -45,7 +46,7 @@ git clone https://github.com/zaggino/postgres-mcp.git
 cd postgres-mcp
 pnpm install && pnpm build
 MCP_APP_DATABASE_URI="postgresql://user:pass@host:5432/db" \
-  node dist/index.js --database=app --access-mode=restricted
+  node dist/index.js --database=app
 ```
 
 Or pass `--config=/path/to/postgres-mcp.config.jsonc` to use a [config file](#multiple-databases) instead. `--database` and `--config` are mutually exclusive, and one of them is required.
@@ -54,25 +55,32 @@ Or pass `--config=/path/to/postgres-mcp.config.jsonc` to use a [config file](#mu
 
 A single `mcpServers` entry serves every database, so the client carries one tool list in its context however many databases you use; the agent picks the database with the `database` argument of each tool.
 
-**Claude Code.** Copy [.mcp.example.json](.mcp.example.json) to `.mcp.json` in your project root and replace `/path/to/postgres-mcp` with the path of your clone, built as shown in [Run the server](#run-the-server). It runs the server from source in restricted mode for the databases `app` and `analytics` and reads their URIs from the `MCP_APP_DATABASE_URI` and `MCP_ANALYTICS_DATABASE_URI` environment variables of the shell that starts Claude Code, so no credentials are stored in the file. To use a config file instead, copy [.mcp.config-example.json](.mcp.config-example.json) and point `--config` at your file (see [Multiple databases](#multiple-databases)).
+**Claude Code.** Add the server from the command line:
+
+```bash
+claude mcp add postgres -e MCP_APP_DATABASE_URI="postgresql://user:pass@host:5432/db" \
+  -- npx -y @zaggino/postgres-mcp --database=app
+```
+
+Or copy [.mcp.example.json](.mcp.example.json) to `.mcp.json` in your project root. It serves the databases `app` and `analytics` and reads their URIs from the `MCP_APP_DATABASE_URI` and `MCP_ANALYTICS_DATABASE_URI` environment variables of the shell that starts Claude Code, so no credentials are stored in the file. To use a config file instead, copy [.mcp.config-example.json](.mcp.config-example.json) and point `--config` at your file (see [Multiple databases](#multiple-databases)).
 
 **Codex.** Add the server to `~/.codex/config.toml`:
 
 ```toml
 [mcp_servers.postgres]
-command = "node"
-args = ["/path/to/postgres-mcp/dist/index.js", "--access-mode=restricted", "--database=app"]
+command = "npx"
+args = ["-y", "@zaggino/postgres-mcp", "--database=app"]
 
 [mcp_servers.postgres.env]
 MCP_APP_DATABASE_URI = "postgresql://username:password@localhost:5432/dbname"
 ```
 
-To run the published package instead of a clone, use `npx` as the command and `"-y", "@zaggino/postgres-mcp"` in place of the path.
+To run a clone instead (see [Run the server](#run-the-server)), use `node` as the command and the path of its `dist/index.js` in place of `"-y", "@zaggino/postgres-mcp"`.
 
 ### Access modes
 
 - **Unrestricted**: full read/write access to data and schema. Suitable for development.
-- **Restricted**: SQL is parsed and checked against allowlists of statements, node types and functions, executed in a read-only transaction, and each statement is limited to 30 seconds by default. The checks apply to the SQL the agent sends; objects defined in the database (views, domains, casts, row-level security policies and the functions they call) run as defined and are trusted, so restricted mode is only as safe as the roles that can create objects in the database. Functions and operators that belong to an installed extension are trusted too. A function or operator outside `pg_catalog` with the same name as one a tool uses makes restricted mode refuse that tool's calls, naming the object, until it is dropped, renamed or moved off the search path. Attribute notation (`(x).f`, which Postgres runs as `f(x)`) is refused for a name off the allowlist that a one-argument function on the path has, such as `pg_terminate_backend`, unless a column of that name exists somewhere in the database (stock catalogs exempt only harmless names; temporary tables do not count), so a role that can create a table can reopen that call.
+- **Restricted**: SQL is parsed and checked against allowlists, runs in a read-only transaction, and each statement is limited to 30 seconds by default. Objects defined in the database (views, domains, casts, policies, extension functions) are trusted, so restricted mode is only as safe as the roles that can create objects in it. See [Protected SQL execution](#protected-sql-execution).
 
 Select the mode with `--access-mode=restricted` (the default) or `--access-mode=unrestricted`.
 
@@ -240,7 +248,7 @@ Optimize a specific query:
 
 ## MCP server API
 
-The server provides its functionality through [MCP tools](https://modelcontextprotocol.io/docs/concepts/tools) only, because tool support is widespread across the [MCP client ecosystem](https://modelcontextprotocol.io/clients). Some other Postgres MCP servers, such as the [reference Postgres MCP server](https://github.com/modelcontextprotocol/servers-archived/tree/main/src/postgres), expose schema information as [MCP resources](https://modelcontextprotocol.io/docs/concepts/resources).
+The server provides its functionality through [MCP tools](https://modelcontextprotocol.io/specification/latest/server/tools) only, because tool support is widespread across MCP clients. Some other Postgres MCP servers, such as the [reference Postgres MCP server](https://github.com/modelcontextprotocol/servers-archived/tree/main/src/postgres), expose schema information as [MCP resources](https://modelcontextprotocol.io/specification/latest/server/resources).
 
 Every tool except `list_databases` and `cancel_query` takes a required `database` argument, the name of the database to run against.
 
@@ -267,8 +275,6 @@ Every tool except `list_databases` and `cancel_query` takes a required `database
 ## Issues and contributions
 
 Open an [issue](https://github.com/zaggino/postgres-mcp/issues) or a [pull request](https://github.com/zaggino/postgres-mcp/pulls). Known follow-ups are listed in [docs/TODO.md](docs/TODO.md). Report vulnerabilities privately as described in [SECURITY.md](SECURITY.md).
-
-`pnpm install` installs git hooks (`lefthook.yml`) that check formatting and lint on commit and run the typecheck and build on push.
 
 ## Technical notes
 
@@ -320,7 +326,7 @@ Health checks identify tuning opportunities and maintenance needs before they be
 
 ### Postgres client library
 
-The server connects with [node-postgres](https://node-postgres.com/) (`pg`). SQL is parsed with [`libpg-query`](https://github.com/launchql/libpg-query-node), which wraps the actual PostgreSQL parser.
+The server connects with [node-postgres](https://node-postgres.com/) (`pg`). SQL is parsed with [`libpg-query`](https://github.com/constructive-io/libpg-query-node), which wraps the actual PostgreSQL parser.
 
 ### Protected SQL execution
 
@@ -332,7 +338,7 @@ The simplest way to guarantee read-only SQL is a database user with read-only pe
 ROLLBACK; DROP TABLE users;
 ```
 
-To prevent this the SQL is parsed before execution with `libpg-query`, and anything that is not on an allowlist of statement types, parse tree nodes, functions and extensions is rejected. That includes `COMMIT` and `ROLLBACK`. Function and operator names are checked too, and a call is refused when a function or operator of the same name in another schema on the search path could be picked instead. Objects the database defines itself (views, domains, casts, policies) are not checked and are trusted. The common stored procedure languages, including PL/pgSQL and PL/Python, do not allow `COMMIT` or `ROLLBACK` inside functions, but if you have unsafe procedural languages enabled, the read-only protection could be circumvented.
+To prevent this the SQL is parsed before execution with `libpg-query`, and anything that is not on an allowlist of statement types, parse tree nodes, functions and extensions is rejected. That includes `COMMIT` and `ROLLBACK`. Function and operator names are checked too, and a call is refused, naming the object, when a function or operator of the same name in another schema on the search path could be picked instead; it stays refused until that object is dropped, renamed or moved off the search path. Attribute notation (`(x).f`, which Postgres runs as `f(x)`) is refused for a name off the allowlist that a one-argument function on the path has, such as `pg_terminate_backend`, unless a column of that name exists somewhere in the database (stock catalogs exempt only harmless names; temporary tables do not count), so a role that can create a table can reopen that call. Objects the database defines itself (views, domains, casts, row-level security policies and the functions they call) and functions and operators of installed extensions are not checked and are trusted. The common stored procedure languages, including PL/pgSQL and PL/Python, do not allow `COMMIT` or `ROLLBACK` inside functions, but if you have unsafe procedural languages enabled, the read-only protection could be circumvented.
 
 Restricted mode also limits each statement to 30 seconds by default (`--statement-timeout`). Postgres enforces the limit and cancels the statement.
 
@@ -355,6 +361,8 @@ Requirements: Node.js 26+ and pnpm 12. Clone and build as shown in [Run the serv
 | `pnpm test:integration` | Integration tests against real databases (needs Docker). |
 
 The integration tests start Postgres 15, 16 and 17 in containers. Set `PG_VERSIONS=16` to run a single version, and `REQUIRE_DOCKER=1` to fail instead of skip when Docker is missing.
+
+`pnpm install` installs git hooks (`lefthook.yml`) that check formatting and lint on commit and run the typecheck and build on push.
 
 ## License
 

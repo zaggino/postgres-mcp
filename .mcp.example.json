@@ -2,13 +2,8 @@
   "mcpServers": {
     "postgres": {
       "type": "stdio",
-      "command": "node",
-      "args": [
-        "/path/to/postgres-mcp/dist/index.js",
-        "--access-mode=restricted",
-        "--database=app",
-        "--database=analytics"
-      ],
+      "command": "npx",
+      "args": ["-y", "@zaggino/postgres-mcp", "--database=app", "--database=analytics"],
       "env": {
         "MCP_APP_DATABASE_URI": "${MCP_APP_DATABASE_URI}",
         "MCP_ANALYTICS_DATABASE_URI": "${MCP_ANALYTICS_DATABASE_URI}"

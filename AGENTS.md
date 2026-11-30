@@ -23,7 +23,7 @@ Node >= 26, pnpm 12 (`packageManager` in `package.json`).
 - On Windows, start Vitest from a path with an uppercase drive letter (`/D/dev/...`). From a lowercase one it fails with "failed to find the current suite".
 - `pnpm install` installs lefthook git hooks (`lefthook.yml`): pre-commit runs `ultracite check` on the staged files, pre-push runs typecheck and build.
 - CI (`.github/workflows/build.yml`) runs check, typecheck, build, unit, integration, in that order.
-- Run from source: `pnpm build && MCP_APP_DATABASE_URI=postgresql://... node dist/index.js --database=app --access-mode=restricted`.
+- Run from source: `pnpm build && MCP_APP_DATABASE_URI=postgresql://... node dist/index.js --database=app`.
 
 ## Architecture
 

@@ -1,14 +1,13 @@
 import { errorMessage } from '../errors.ts';
 import type { JsonObject } from '../json.ts';
 import { isJsonObject } from '../json.ts';
-import { ALLOWED_EXTENSIONS, ALLOWED_FUNCTIONS, ALLOWED_NODE_TYPES, ALLOWED_STMT_TYPES } from './allowlists.ts';
+import { ALLOWED_FUNCTIONS, ALLOWED_NODE_TYPES, ALLOWED_STMT_TYPES } from './allowlists.ts';
 import { parseIndexStmt } from './index-definition.ts';
 import type { AstValue, RawStmtJson } from './pg-ast.ts';
 import { asWrappedNode, classifyField, classifyValue, parseSql, SqlParseError } from './pg-ast.ts';
 import { CallRefusedError } from './sql-driver.ts';
 
-const STMT_NOT_ALLOWED =
-  'Only SELECT, ANALYZE, VACUUM, EXPLAIN, SHOW and other read-only statements are allowed. Received';
+const STMT_NOT_ALLOWED = 'Only SELECT, ANALYZE, EXPLAIN, SHOW and other read-only statements are allowed. Received';
 const HYPOPG_CREATE_INDEX = 'hypopg_create_index';
 /** Functions whose arguments the walk checks at the call, so they may only be called with call syntax. */
 const FUNCTIONS_WITH_ARGUMENT_CHECKS: ReadonlySet<string> = new Set([HYPOPG_CREATE_INDEX]);
@@ -30,7 +29,7 @@ export function validationError(detail: string, options?: { cause?: unknown }): 
 export interface UsedNames {
   readonly functions: ReadonlySet<string>;
   readonly operators: ReadonlySet<string>;
-  /** Attribute names off the function allowlist, which Postgres may run as a call to any function of that name. */
+  /** Attribute names off the function allowlist, which Postgres may run as a call to a function of that name. */
   readonly unlistedAttributes: ReadonlySet<string>;
 }
 
@@ -256,9 +255,10 @@ export class QueryValidator {
         checkExplain(fields);
         break;
       }
-      case 'CreateExtensionStmt': {
-        if (typeof fields.extname !== 'string' || !ALLOWED_EXTENSIONS.has(fields.extname)) {
-          throw new Error(`CREATE EXTENSION ${String(fields.extname)} is not supported`);
+      case 'VacuumStmt': {
+        // ANALYZE runs in a read-only transaction; VACUUM cannot run inside any transaction block.
+        if (fields.is_vacuumcmd === true) {
+          throw new Error('VACUUM cannot run in restricted mode; ANALYZE can');
         }
         break;
       }

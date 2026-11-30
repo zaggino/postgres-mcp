@@ -154,7 +154,7 @@ describe('shadow precheck', () => {
       ]);
     }).toThrow(
       new QueryValidationError(
-        'Error validating query: function public.lower outside pg_catalog shadows a name Postgres looks up for this query; operator app.= outside pg_catalog shadows a name Postgres looks up for this query; attribute pg_cancel_backend could call function pg_catalog.pg_cancel_backend, which is not allowed (no column has that name)'
+        'Error validating query: function public.lower outside pg_catalog shadows a name Postgres looks up for this query; operator app.= outside pg_catalog shadows a name Postgres looks up for this query; attribute pg_cancel_backend could call function pg_catalog.pg_cancel_backend, which is not allowed; to read a column of that name, write it without a qualifier'
       )
     );
     expect(() => {
@@ -391,12 +391,22 @@ describe(SafeSqlDriver, () => {
     ).resolves.toBe(true);
   });
 
-  it('blocks CREATE EXTENSION for extensions outside the allowlist', async () => {
+  it('blocks CREATE EXTENSION, which cannot run in the read-only transaction', async () => {
+    await expect(isBlocked('CREATE EXTENSION IF NOT EXISTS hypopg')).resolves.toBe(true);
+  });
+
+  it('allows ANALYZE of the database, a table or some of its columns', async () => {
+    await expect(runsReadOnly('ANALYZE', 'ANALYZE users', 'ANALYZE VERBOSE users (id, name)')).resolves.toBe(true);
+  });
+
+  it('blocks VACUUM, which cannot run in the call transaction', async () => {
     await expect(
-      isBlocked(`
-    CREATE EXTENSION pg_hack;
-    `)
+      blockedWith('VACUUM cannot run in restricted mode', 'VACUUM users', 'VACUUM ANALYZE users')
     ).resolves.toBe(true);
+  });
+
+  it('blocks NOTIFY', async () => {
+    await expect(isBlocked('NOTIFY channel')).resolves.toBe(true);
   });
 
   it('blocks DROP EXTENSION statements', async () => {
@@ -599,6 +609,12 @@ describe(SafeSqlDriver, () => {
     ).resolves.toBe(true);
   });
 
+  it('allows AT TIME ZONE, AT LOCAL and timezone()', async () => {
+    await expect(
+      runsReadOnly("SELECT now() AT TIME ZONE 'UTC'", 'SELECT now() AT LOCAL', "SELECT timezone('UTC', now())")
+    ).resolves.toBe(true);
+  });
+
   it('allows type conversion functions', async () => {
     await expect(
       runsReadOnly(
@@ -668,10 +684,6 @@ describe(SafeSqlDriver, () => {
     await expect(runsReadOnly("SELECT extname, extversion FROM pg_extension WHERE extname = 'hypopg'")).resolves.toBe(
       true
     );
-  });
-
-  it('allows CREATE EXTENSION for allowlisted extensions', async () => {
-    await expect(runsReadOnly('CREATE EXTENSION IF NOT EXISTS hypopg')).resolves.toBe(true);
   });
 
   it('allows hypopg create index queries', async () => {

@@ -14,14 +14,6 @@ Its agent instructions require the file itself to be updated in the same change 
 
 `executeResultSet` and `executeTable` in `src/sql/sql-driver.ts` both report a result with no columns and a statement without a result set as `columns: []`, so `execute_sql` answers "No results" for `SELECT FROM t`. Telling them apart needs the statement's command tag, which `QueryResultLike` does not carry yet.
 
-## 2026-11-26 · Minor · Bug · Restricted mode rejects `VACUUM <table>` and `ANALYZE <table>`
-
-`VacuumRelation` is not in the node allowlist in `src/sql/allowlists.ts`, so `SafeSqlDriver` in `src/sql/safe-sql.ts` accepts only the bare forms.
-
-## 2026-11-26 · Minor · Refactor · Node allowlist contains planner-only node types
-
-The node allowlist in `src/sql/allowlists.ts` includes types that appear only in planned or analysed trees, never in a raw parse tree from `libpg-query`. They are dead entries and obscure what is actually allowed.
-
 ## 2026-11-26 · Minor · Bug · Statements that cannot run in a transaction fail in unrestricted mode
 
 `executeWithClient` in `src/sql/sql-driver.ts` wraps every query in `BEGIN`/`COMMIT`, so `CREATE INDEX CONCURRENTLY`, `VACUUM` and similar fail.
@@ -37,10 +29,6 @@ The fallback plan built in `src/explain/explain-plan.ts` has no `Node Type`, so 
 ## 2026-11-26 · Minor · Security · Publishing has no approval gate
 
 The `main` environment that `.github/workflows/release-please.yml` publishes from only restricts deployments to the `main` branch, so merging a release PR (or dispatching the workflow with `publish`) publishes to npm without a second person's approval. Required reviewers cannot simply be added to `main`: the `release-please` job uses it too and would then wait for approval on every push. Move the `publish` job to its own environment (and the npm trusted publisher with it) with required reviewers, "Prevent self-review" on and admin bypass off, or the person who triggers a run can approve it alone. (Creating `v*` tags, which the publish guard trusts, is already limited to admins by the "release tags: creation" ruleset.)
-
-## 2026-11-26 · Minor · Refactor · `ALLOWED_EXTENSIONS` is unreachable in restricted mode
-
-`CREATE EXTENSION` cannot run in a read-only transaction, so the allowlist in `src/sql/allowlists.ts` never takes effect. Trim it or document why it stays.
 
 ## 2026-11-26 · Minor · Tooling · `promise-function-async` and `strict-boolean-expressions` are switched off
 
@@ -173,10 +161,6 @@ The `privileges` arrays in `src/tools/objects.ts` come from `has_table_privilege
 
 `parseIndexStmt`, its field allowlists and `withoutLocations` (parse-tree shape validation used by `src/sql/query-validator.ts` and `src/explain/hypothetical-index.ts`) sit above the unrelated `IndexDefinition` value class, so the restricted validator imports the value-class module to reach the parser. Move the parser to `src/sql/index-stmt.ts` and leave `IndexDefinition` and `namePart` where they are.
 
-## 2026-11-29 · Minor · Tests · PostgreSQL 18 and 19 are not in the integration matrix
-
-AWS RDS, Aurora and the community support PostgreSQL 18, and 19 is released, but `ALL_VERSIONS` in `tests/support/postgres.ts` stops at 17. Add `'18'` and `'19'` once the HypoPG build in `tests/Dockerfile.postgres-hypopg` works on their images, then update the supported versions in `AGENTS.md`, the README and `docs/upstream.md`. Upstream added both in [crystaldba/postgres-mcp#262](https://github.com/crystaldba/postgres-mcp/pull/262).
-
 ## 2026-11-29 · Minor · Bug · A failed array-type lookup can still follow a COMMIT the SQL issued itself
 
 In unrestricted mode, SQL that ends its own transaction (`COMMIT; SELECT ...`) has its later statements and the array-type lookup (`decodeArrayColumns`, run as `executeTable`'s transform in `src/sql/sql-driver.ts`) run outside the call's transaction, so a cancelled or timed-out lookup returns `isError` after a committed write. Remedy idea: report such a failure as the undecoded result with a warning when the transaction is no longer open. `pg` exposes no flag for that; a `SELECT txid_current_if_assigned()` or tracking the `ReadyForQuery` status would be needed.
@@ -233,10 +217,6 @@ The precheck (`shadowPrecheck` in `src/sql/shadow-check.ts`, run by `ClientExecu
 
 `SafeSqlDriver` in `src/sql/safe-sql.ts` sends `shadowPrecheck` (`src/sql/shadow-check.ts`) before every restricted statement, including each internal query of the health checks and every `EXPLAIN` the index advisor sends, and again for each query an `executeTable` transform sends through its nested `SafeSqlDriver`. The operator list always holds the implicit comparison set, so it never skips. Remembering the names already cleared on the call's `ClientExecutor` (`src/sql/sql-driver.ts`) for the rest of its transaction would remove the repeats.
 
-## 2026-11-30 · Minor · Security · Restricted mode allows NOTIFY
-
-`NotifyStmt` is on the statement and node allowlists in `src/sql/allowlists.ts`, and Postgres allows `NOTIFY` in a read-only transaction, so an agent in restricted mode can send a notification on any channel to sessions that `LISTEN` on it. It is harmless unless an application acts on notifications. Remove it from the allowlists unless a tool needs it.
-
 ## 2026-11-30 · Minor · Bug · A target-list alias named after a column hides that column
 
 `ColumnWalk.columnRef` (`src/sql/column-collector.ts`) skips every single-name reference that matches a target-list alias, in any clause, so `SELECT lower(name) AS name FROM users` and `SELECT id AS id FROM t WHERE id = 1` never record `name` or `id` as used or as a condition, and the advisor cannot propose an index on them. Postgres resolves such a name as the input column everywhere except ORDER BY (and GROUP BY when no column matches); only those clauses should treat it as an alias.
@@ -248,18 +228,6 @@ The precheck (`shadowPrecheck` in `src/sql/shadow-check.ts`, run by `ClientExecu
 ## 2026-11-30 · Minor · Bug · A WITH on a data-modifying statement is invisible to its SELECT
 
 The `WithClause` branch of `ColumnWalk.walk` (`src/sql/column-collector.ts`) adds the CTE names only to the levels of the CTE bodies, so in `WITH c AS (...) INSERT INTO t SELECT x FROM c` the SELECT is walked with no CTE names visible and `c` counts as a table. A WITH on an INSERT, UPDATE, DELETE or MERGE should make its names visible to the whole statement.
-
-## 2026-11-30 · Minor · Tests · The test image builds HypoPG from its default branch
-
-`tests/Dockerfile.postgres-hypopg` clones HypoPG's default branch, so a HypoPG change can break or change the integration tests with no change here. Pin it to a release tag, as upstream did in [crystaldba/postgres-mcp#262](https://github.com/crystaldba/postgres-mcp/pull/262).
-
-## 2026-11-30 · Minor · Feature · Restricted mode rejects AT TIME ZONE and timezone()
-
-`timezone` is not on the function allowlist (`src/sql/allowlists.ts`), and the parser turns `x AT TIME ZONE z` and `x AT LOCAL` into calls to `pg_catalog.timezone`, so restricted mode refuses all three, a common way to read timestamps. Upstream added `timezone` in [crystaldba/postgres-mcp#209](https://github.com/crystaldba/postgres-mcp/pull/209). Adding it is an allowlist decision with its reason in a comment.
-
-## 2026-11-30 · Minor · Security · The column exemption lets a function-alias scalar call a function off the allowlist
-
-The attribute arm of `shadowPrecheck` (`src/sql/shadow-check.ts`) lets an attribute name through when any permanent relation in the database has a column of that name, because the parser cannot tell which relation a reference means. For a function in FROM that returns a scalar, no relation is involved: if some table has a column named `pg_terminate_backend`, `SELECT x.pg_terminate_backend FROM CAST(12345 AS int) AS x` passes the precheck and Postgres runs `pg_terminate_backend(12345)`. It needs a column of a permanent relation, the catalogs included, named after a one-argument function off the allowlist; in the stock catalogs only `name` and `oid` qualify and are harmless, so the exposure comes from application tables. Upstream's [crystaldba/postgres-mcp#268](https://github.com/crystaldba/postgres-mcp/pull/268) checks qualified column names against the function catalog alone whenever a function appears in FROM; dropping the exemption for a query with a `RangeFunction` would do the same here.
 
 ## 2026-11-30 · Minor · Performance · The session reset adds two round trips to every call
 
@@ -280,3 +248,11 @@ The attribute arm of `shadowPrecheck` (`src/sql/shadow-check.ts`) lets an attrib
 ## 2026-11-30 · Minor · Refactor · The column walk keeps a breadth-first queue only for alias precedence
 
 `ColumnWalk.walk` in `src/sql/column-collector.ts` walks a FIFO queue, and `select()` returns the steps of the fields beside a level so they are reached in breadth-first order. The order no longer reaches the index candidates; it only decides which target-list alias wins when two share a name, and keying aliases by level ("Target-list aliases are shared across query levels") would remove that too. Then the walk can be plain recursion, with `select()` recursing directly.
+
+## 2026-11-30 · Minor · Refactor · Restricted mode allows PREPARE and DEALLOCATE, which it can never use
+
+`PrepareStmt` and `DeallocateStmt` are on the statement allowlist in `src/sql/allowlists.ts`, but `EXECUTE` is not, and the session reset (`DISCARD ALL`) drops a prepared statement after the call, so a statement prepared in restricted mode can never run. Remove both entries, so a refusal says so up front, unless a tool comes to need them.
+
+## 2026-11-30 · Minor · Security · Allowlisted function names reach extension overloads
+
+The function allowlist in `src/sql/allowlists.ts` is checked by name, and the shadow arm of `shadowPrecheck` (`src/sql/shadow-check.ts`) exempts extension members, so an installed extension's function that shares a name with an allowlisted one (`name`, `oid`, `path` and `timezone` are generic examples) is callable, by call syntax or attribute notation, whatever it does. No stock contrib extension is known to ship such a function. Options: exempt only the extensions the server knows, or refuse a non-`pg_catalog` overload of an allowlisted name unless the extension is on a list.

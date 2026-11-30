@@ -1,12 +1,22 @@
+import { createHash } from 'node:crypto';
+import { readFileSync } from 'node:fs';
+import path from 'node:path';
+
 import { GenericContainer, getContainerRuntimeClient, ImageName, Wait } from 'testcontainers';
 import { afterAll, beforeAll, beforeEach, describe } from 'vitest';
 
 import { resetPostgresVersionCache } from '../../src/sql/extension-utils.ts';
 
-const ALL_VERSIONS = ['15', '16', '17'];
+const ALL_VERSIONS = ['15', '16', '17', '18', '19'];
 const POSTGRES_PASSWORD = 'test_password';
 const POSTGRES_DB = 'test_db';
-const CONTEXT_DIR = import.meta.dirname.replace(/[\\/]support$/u, '');
+const CONTEXT_DIR = path.dirname(import.meta.dirname);
+const DOCKERFILE = 'Dockerfile.postgres-hypopg';
+/** Part of the image tag, so a changed Dockerfile builds a new image instead of reusing a cached one. */
+const DOCKERFILE_HASH = createHash('sha256')
+  .update(readFileSync(path.join(CONTEXT_DIR, DOCKERFILE)))
+  .digest('hex')
+  .slice(0, 12);
 
 /** PostgreSQL major versions under test; `PG_VERSIONS=16` narrows the matrix. */
 const versions = (process.env.PG_VERSIONS ?? ALL_VERSIONS.join(','))
@@ -30,9 +40,9 @@ const READY_MESSAGE = /database system is ready to accept connections/u;
 
 const imageBuilds = new Map<string, Promise<string>>();
 
-/** Builds `postgres-hypopg:<major>` unless the tag already exists. */
+/** Builds `postgres-hypopg:<major>-<Dockerfile hash>` unless the tag already exists. */
 function ensureImage(major: string): Promise<string> {
-  const tag = `postgres-hypopg:${major}`;
+  const tag = `postgres-hypopg:${major}-${DOCKERFILE_HASH}`;
   const existing = imageBuilds.get(tag);
   if (existing) {
     return existing;
@@ -42,7 +52,7 @@ function ensureImage(major: string): Promise<string> {
     if (await client.image.exists(ImageName.fromString(tag))) {
       return tag;
     }
-    await GenericContainer.fromDockerfile(CONTEXT_DIR, 'Dockerfile.postgres-hypopg')
+    await GenericContainer.fromDockerfile(CONTEXT_DIR, DOCKERFILE)
       .withBuildArgs({ PG_VERSION: major, PG_MAJOR: major })
       .build(tag, { deleteOnExit: false });
     return tag;
@@ -54,6 +64,8 @@ function ensureImage(major: string): Promise<string> {
 export interface PostgresContext {
   /** Connection string of the container for the current PostgreSQL version. */
   connectionString: () => string;
+  /** The PostgreSQL major version under test. */
+  major: number;
 }
 
 /**
@@ -63,11 +75,16 @@ export interface PostgresContext {
  */
 export function describeWithPostgres(name: string, define: (context: PostgresContext) => void): void {
   for (const version of versions) {
+    const major = Number(version);
+    if (!Number.isInteger(major)) {
+      throw new Error(`PG_VERSIONS holds a version that is not a major number: ${version}`);
+    }
     const suiteName = `${name} [postgres:${version}]`;
     if (!(dockerAvailable || requireDocker)) {
       describe.skip(suiteName, () => {
         define({
           connectionString: () => '',
+          major,
         });
       });
       continue;
@@ -110,7 +127,7 @@ export function describeWithPostgres(name: string, define: (context: PostgresCon
         await container?.stop({ timeout: 1 });
       });
 
-      define({ connectionString: () => connectionString });
+      define({ connectionString: () => connectionString, major });
     });
   }
 }

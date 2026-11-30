@@ -3,13 +3,11 @@ import type { CallToolResult } from '@modelcontextprotocol/sdk/types.js';
 import type { ErrorResult } from '../artifacts.ts';
 import { ExplainPlanArtifact } from '../artifacts.ts';
 import { DatabaseHealthTool } from '../database-health/database-health.ts';
-import { UsageError } from '../errors.ts';
 import { ExplainPlanTool } from '../explain/explain-plan.ts';
 import type { HypotheticalIndex } from '../explain/hypothetical-index.ts';
 import { checkHypotheticalIndexes } from '../explain/hypothetical-index.ts';
 import type { AdvisorResult } from '../index/advisor-result.ts';
 import { DatabaseTuningAdvisor } from '../index/dta-calc.ts';
-import { MAX_NUM_INDEX_TUNING_QUERIES } from '../index/index-opt-base.ts';
 import { TextPresentation } from '../index/presentation.ts';
 import { toJson } from '../json.ts';
 import { decodeArrayColumns } from '../sql/array-types.ts';
@@ -99,12 +97,6 @@ export async function analyzeQueryIndexes(
   queries: string[],
   maxIndexSizeMb: number
 ): Promise<CallToolResult> {
-  // Thrown, not returned: every failure of a tool with an outputSchema reaches the handler, which sets isError.
-  // TextPresentation.analyzeQueries rejects an empty list.
-  if (queries.length > MAX_NUM_INDEX_TUNING_QUERIES) {
-    throw new UsageError(`Please provide a list of up to ${MAX_NUM_INDEX_TUNING_QUERIES} queries to analyze.`);
-  }
-
   const indexTuning = new DatabaseTuningAdvisor(sqlDriver);
   const dtaTool = new TextPresentation(indexTuning);
   const result = await dtaTool.analyzeQueries(queries, maxIndexSizeMb);
@@ -116,16 +108,18 @@ export async function analyzeDbHealth(sqlDriver: SqlExecutor, healthType: string
   return formatTextResponse(await healthTool.health(healthType));
 }
 
-export async function getTopQueries(sqlDriver: SqlExecutor, sortBy: string, limit: number): Promise<CallToolResult> {
+export const TOP_QUERIES_SORTS = ['resources', 'total_time', 'mean_time'] as const;
+export type TopQueriesSort = (typeof TOP_QUERIES_SORTS)[number];
+
+export async function getTopQueries(
+  sqlDriver: SqlExecutor,
+  sortBy: TopQueriesSort,
+  limit: number
+): Promise<CallToolResult> {
   const topQueriesTool = new TopQueriesCalc(sqlDriver);
 
   if (sortBy === 'resources') {
     return formatTextResponse(await topQueriesTool.getTopResourceQueries());
   }
-  if (sortBy === 'mean_time' || sortBy === 'total_time') {
-    return formatTextResponse(
-      await topQueriesTool.getTopQueriesByTime(limit, sortBy === 'mean_time' ? 'mean' : 'total')
-    );
-  }
-  return formatError("Invalid sort criteria. Please use 'resources' or 'mean_time' or 'total_time'.");
+  return formatTextResponse(await topQueriesTool.getTopQueriesByTime(limit, sortBy === 'mean_time' ? 'mean' : 'total'));
 }

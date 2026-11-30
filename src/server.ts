@@ -8,11 +8,12 @@ import type { DatabaseRegistry } from './database-registry.ts';
 import { errorMessage, UsageError } from './errors.ts';
 import { INDEX_METHODS } from './explain/hypothetical-index.ts';
 import { advisorResultSchema } from './index/advisor-result.ts';
+import { MAX_NUM_INDEX_TUNING_QUERIES } from './index/index-opt-base.ts';
 import { toJson } from './json.ts';
 import { log } from './log.ts';
 import { RunningCalls } from './running-calls.ts';
 import { offersCancelQuery, serverInstructions } from './server-instructions.ts';
-import { AccessMode } from './sql/driver-factory.ts';
+import { AccessMode, readOnlyExecutor } from './sql/driver-factory.ts';
 import { PG_STAT_STATEMENTS } from './sql/extension-utils.ts';
 import type { SqlExecutor } from './sql/safe-sql.ts';
 import {
@@ -22,8 +23,9 @@ import {
   executeSql,
   explainQuery,
   getTopQueries,
+  TOP_QUERIES_SORTS,
 } from './tools/analysis.ts';
-import { getObjectDetails, listObjects, listSchemas } from './tools/objects.ts';
+import { getObjectDetails, listObjects, listSchemas, OBJECT_TYPES } from './tools/objects.ts';
 import { formatError, formatTextResponse } from './tools/result.ts';
 
 const SERVER_NAME = 'postgres-mcp';
@@ -61,13 +63,11 @@ const HEALTH_DESCRIPTION =
 const databaseSchema = z.string().describe('Name of the database to run against (see list_databases)');
 
 const objectTypeSchema = z
-  .string()
+  .enum(OBJECT_TYPES)
   .default('table')
   .describe("Object type: 'table', 'view', 'sequence', or 'extension'");
 
-const methodSchema = z.enum(['dta']).default('dta').describe('Method to use for analysis');
-
-const maxIndexSizeSchema = z.number().int().default(10_000).describe('Max index size in MB');
+const maxIndexSizeSchema = z.number().int().positive().default(10_000).describe('Max index size in MB');
 
 /** Build an MCP server with every tool registered against the registry's databases and access mode. */
 export function createServer(registry: DatabaseRegistry): McpServer {
@@ -83,7 +83,8 @@ export function createServer(registry: DatabaseRegistry): McpServer {
    * Register a tool that runs against a named database: adds the required `database` argument, tracks the call for
    * cancel_query, and turns a failure into an `Error:` result (logged under `errorLog`, except a UsageError). The body
    * of a tool with an `outputSchema` reports failures by throwing: the SDK refuses a result with neither `isError` nor
-   * valid `structuredContent`, so every failure of such a tool is flagged here, statement rejections included.
+   * valid `structuredContent`, so every failure of such a tool is flagged here, statement rejections included. A tool
+   * annotated `readOnlyHint` gets an executor that runs every statement in a READ ONLY transaction in both access modes.
    */
   const registerDatabaseTool = <Shape extends z.ZodRawShape>(
     name: string,
@@ -108,7 +109,12 @@ export function createServer(registry: DatabaseRegistry): McpServer {
         const args = validated as { database: string } & z.output<z.ZodObject<Shape>>;
         try {
           return await calls.track(name, args.database, signal, (callSignal) =>
-            registry.use(args.database, (sqlDriver) => body(sqlDriver, args), { signal: callSignal })
+            registry.use(
+              args.database,
+              (sqlDriver) =>
+                body(config.annotations.readOnlyHint === true ? readOnlyExecutor(sqlDriver) : sqlDriver, args),
+              { signal: callSignal }
+            )
           );
         } catch (error) {
           if (!(error instanceof UsageError)) {
@@ -195,7 +201,6 @@ export function createServer(registry: DatabaseRegistry): McpServer {
       description: 'Analyze frequently executed queries in the database and recommend optimal indexes',
       inputSchema: {
         max_index_size_mb: maxIndexSizeSchema,
-        method: methodSchema,
       },
       annotations: { title: 'Analyze Workload Indexes', readOnlyHint: true },
       outputSchema: advisorResultSchema.shape,
@@ -209,9 +214,12 @@ export function createServer(registry: DatabaseRegistry): McpServer {
     {
       description: 'Analyze a list of (up to 10) SQL queries and recommend optimal indexes',
       inputSchema: {
-        queries: z.array(z.string()).describe('List of Query strings to analyze'),
+        queries: z
+          .array(z.string())
+          .min(1)
+          .max(MAX_NUM_INDEX_TUNING_QUERIES)
+          .describe('List of Query strings to analyze'),
         max_index_size_mb: maxIndexSizeSchema,
-        method: methodSchema,
       },
       annotations: { title: 'Analyze Query Indexes', readOnlyHint: true },
       outputSchema: advisorResultSchema.shape,
@@ -242,7 +250,7 @@ export function createServer(registry: DatabaseRegistry): McpServer {
       description: `Reports the slowest or most resource-intensive queries using data from the '${PG_STAT_STATEMENTS}' extension.`,
       inputSchema: {
         sort_by: z
-          .string()
+          .enum(TOP_QUERIES_SORTS)
           .default('resources')
           .describe(
             "Ranking criteria: 'total_time' for total execution time or 'mean_time' for mean execution time per call, or 'resources' " +
@@ -251,6 +259,7 @@ export function createServer(registry: DatabaseRegistry): McpServer {
         limit: z
           .number()
           .int()
+          .min(1)
           .default(10)
           .describe('Number of queries to return when ranking based on mean_time or total_time'),
       },

@@ -1,8 +1,11 @@
 import { expect, test } from 'vitest';
 
+import { createServer } from '../../../src/server.ts';
 import { AccessMode, getSqlDriver } from '../../../src/sql/driver-factory.ts';
 import { DbConnPool } from '../../../src/sql/sql-driver.ts';
 import { createFakePool, noRowsResult, rowsResult } from '../../support/fake-pool.ts';
+import { connectClient } from '../../support/mcp-client.ts';
+import { createTestRegistry } from '../../support/registry.ts';
 
 async function beginStatementFor(accessMode: AccessMode, forceReadonly?: boolean): Promise<string | undefined> {
   const fake = createFakePool(({ text }) => [
@@ -38,4 +41,30 @@ test('restricted mode stays read-only when forceReadonly=false is passed', async
 
 test('restricted mode stays read-only when forceReadonly=true is passed', async () => {
   await expect(beginStatementFor(AccessMode.RESTRICTED, true)).resolves.toBe('BEGIN TRANSACTION READ ONLY');
+});
+
+async function statementsSentBy(name: string, args: Record<string, unknown>): Promise<string[]> {
+  const { registry, fakes } = createTestRegistry(['app'], {
+    accessMode: AccessMode.UNRESTRICTED,
+    handler: () => [noRowsResult],
+  });
+  const client = await connectClient(createServer(registry));
+
+  await client.callTool({ name, arguments: { database: 'app', ...args } });
+
+  return (fakes.get('app')?.queries ?? []).map((query) => query.text);
+}
+
+test('a readOnlyHint tool runs in a READ ONLY transaction even in unrestricted mode', async () => {
+  const statements = await statementsSentBy('explain_query', { sql: 'SELECT 1' });
+
+  expect(statements).toContain('BEGIN TRANSACTION READ ONLY');
+  expect(statements).not.toContain('COMMIT');
+});
+
+test('unrestricted execute_sql still opens a writable transaction', async () => {
+  const statements = await statementsSentBy('execute_sql', { sql: 'SELECT 1' });
+
+  expect(statements).toContain('BEGIN');
+  expect(statements).not.toContain('BEGIN TRANSACTION READ ONLY');
 });

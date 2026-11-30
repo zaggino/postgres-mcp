@@ -24,6 +24,18 @@ export function defaultStatementTimeoutSeconds(accessMode: AccessMode): number {
 export type SqlDriverFactoryOptions = Pick<SqlDriverOptions, 'signal'> &
   Required<Pick<SqlDriverOptions, 'statementTimeoutSeconds'>>;
 
+/** An executor that runs every statement in a READ ONLY transaction, whatever the caller passes for forceReadonly. */
+export function readOnlyExecutor(executor: SqlExecutor): SqlExecutor {
+  return {
+    get pool() {
+      return executor.pool;
+    },
+    executeResultSet: (query, params, _forceReadonly, options) =>
+      executor.executeResultSet(query, params, true, options),
+    executeTable: (query, _forceReadonly, options) => executor.executeTable(query, true, options),
+  };
+}
+
 /** Get the appropriate SQL driver for the access mode. */
 export function getSqlDriver(
   accessMode: AccessMode,

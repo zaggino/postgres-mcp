@@ -35,12 +35,6 @@ async function columnsOf(sql: string, catalog: Record<string, string[]> = {}): P
   return { used: toRecord(usage.used), conditions: toRecord(usage.conditions) };
 }
 
-/** The used columns of a statement in the order they were found, which is the column order of index candidates. */
-async function usedInOrder(sql: string): Promise<[string, string[]][]> {
-  const { used } = await usageOf(sql);
-  return [...used].map(([table, cols]) => [table, [...cols]]);
-}
-
 test('only the columns of WHERE count as conditions', async () => {
   await expect(
     columnsOf("SELECT hobby FROM users WHERE name = 'Alice' AND age > 25", { users: ['hobby', 'name', 'age'] })
@@ -134,8 +128,8 @@ test('condition columns of a comma join are attributed to their tables', async (
   expect(conditions).toEqual({ users: ['active'], orders: ['status'] });
 });
 
-test('ORDER BY columns count as conditions', async () => {
-  const { conditions } = await columnsOf(`
+test('ORDER BY columns count as conditions but not as filters', async () => {
+  const { conditions, filters } = await usageOf(`
     SELECT u.name, o.order_date, o.amount
     FROM orders o
     JOIN users u ON o.user_id = u.id
@@ -143,7 +137,20 @@ test('ORDER BY columns count as conditions', async () => {
     ORDER BY o.order_date DESC
   `);
 
-  expect(conditions).toEqual({ users: ['id'], orders: ['order_date', 'status', 'user_id'] });
+  expect(toRecord(conditions)).toEqual({ users: ['id'], orders: ['order_date', 'status', 'user_id'] });
+  expect(toRecord(filters)).toEqual({ users: ['id'], orders: ['status', 'user_id'] });
+});
+
+test('a column alias in HAVING counts as a filter and one in ORDER BY does not', async () => {
+  const { filters } = await usageOf(`
+    SELECT o.user_id, COUNT(o.id) AS order_count, MAX(o.total) AS top
+    FROM orders o
+    GROUP BY o.user_id
+    HAVING order_count > 5
+    ORDER BY top DESC
+  `);
+
+  expect(toRecord(filters)).toEqual({ orders: ['id'] });
 });
 
 test('an ORDER BY on a column alias counts as the column it names', async () => {
@@ -181,32 +188,4 @@ test('a subquery select list is no condition of the outer table', async () => {
 
 test('an alias whose expression names the alias is not expanded forever', async () => {
   await expect(columnsOf('SELECT x + 1 AS x FROM t WHERE x > 0', { t: ['x'] })).resolves.toBeDefined();
-});
-
-test('columns are found in breadth-first order, which is the column order of index candidates', async () => {
-  await expect(
-    usedInOrder('SELECT t.a FROM t WHERE (t.b + (t.c * t.d)) > t.e AND t.f IN (t.g, t.h, t.i)')
-  ).resolves.toEqual([['t', ['a', 'e', 'f', 'b', 'g', 'h', 'i', 'c', 'd']]]);
-});
-
-test('the arms of nested set operations are reached in breadth-first order', async () => {
-  await expect(usedInOrder('(SELECT a.x FROM a) UNION (SELECT b.y FROM b) UNION (SELECT c.z FROM c)')).resolves.toEqual(
-    [
-      ['c', ['z']],
-      ['a', ['x']],
-      ['b', ['y']],
-    ]
-  );
-});
-
-test('a CTE body is reached after the set-operation arms beside it', async () => {
-  await expect(
-    usedInOrder('WITH c AS (SELECT t.a FROM t) SELECT t.b FROM t UNION SELECT t.c FROM t UNION SELECT t.d FROM t')
-  ).resolves.toEqual([['t', ['d', 'b', 'c', 'a']]]);
-});
-
-test('an OFFSET subquery is reached before a LIMIT subquery', async () => {
-  await expect(usedInOrder('SELECT 1 LIMIT (SELECT t.a FROM t) OFFSET (SELECT t.b FROM t)')).resolves.toEqual([
-    ['t', ['b', 'a']],
-  ]);
 });

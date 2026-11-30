@@ -249,10 +249,6 @@ The precheck (`shadowPrecheck` in `src/sql/shadow-check.ts`, run by `ClientExecu
 
 The `WithClause` branch of `ColumnWalk.walk` (`src/sql/column-collector.ts`) adds the CTE names only to the levels of the CTE bodies, so in `WITH c AS (...) INSERT INTO t SELECT x FROM c` the SELECT is walked with no CTE names visible and `c` counts as a table. A WITH on an INSERT, UPDATE, DELETE or MERGE should make its names visible to the whole statement.
 
-## 2026-11-30 · Minor · Bug · Advisor candidates can lead with an ORDER BY-only column
-
-`generateCandidates` in `src/index/dta-calc.ts` generates each column set once, in the order `countColumnUsage` first met the columns in the query walk (`src/sql/column-collector.ts`), ORDER BY columns included. When a sort column is met before a filter column, `(sort_col, filter_col)` is the only candidate for that set, so the order that serves the filter is never evaluated. Upstream's [crystaldba/postgres-mcp#261](https://github.com/crystaldba/postgres-mcp/pull/261) puts WHERE, JOIN and HAVING columns first, ORDER BY-only columns last, then orders by name.
-
 ## 2026-11-30 · Minor · Tests · The test image builds HypoPG from its default branch
 
 `tests/Dockerfile.postgres-hypopg` clones HypoPG's default branch, so a HypoPG change can break or change the integration tests with no change here. Pin it to a release tag, as upstream did in [crystaldba/postgres-mcp#262](https://github.com/crystaldba/postgres-mcp/pull/262).

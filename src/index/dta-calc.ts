@@ -212,11 +212,25 @@ export class DatabaseTuningAdvisor extends IndexTuningBase {
       usages.push(await collectColumns(stmt, this.catalogColumns));
     }
     const tableColumnsUsage = countColumnUsage(usages);
+    const filterColumns = new Map<string, Set<string>>();
+    for (const { filters } of usages) {
+      for (const [table, cols] of filters) {
+        for (const col of cols) {
+          addColumn(filterColumns, table, col);
+        }
+      }
+    }
 
-    // Filter out columns that appear in fewer than minColumnUsage queries
+    // Filter out columns that appear in fewer than minColumnUsage queries. Each combination below is generated in one
+    // column order only, so the order is fixed here: columns of a WHERE, JOIN or HAVING condition before those used
+    // only by ORDER BY, which an index serves only after the filter columns, then by name.
     const tableColumns = new Map<string, string[]>();
     for (const [tbl, usageMap] of tableColumnsUsage) {
-      const keptCols = [...usageMap].filter(([, usage]) => usage >= this.minColumnUsage).map(([column]) => column);
+      const filtered = filterColumns.get(tbl) ?? new Set<string>();
+      const keptCols = [...usageMap]
+        .filter(([, usage]) => usage >= this.minColumnUsage)
+        .map(([column]) => column)
+        .toSorted((a, b) => Number(filtered.has(b)) - Number(filtered.has(a)) || (a < b ? -1 : Number(a > b)));
       if (keptCols.length > 0) {
         tableColumns.set(tbl, keptCols);
       }

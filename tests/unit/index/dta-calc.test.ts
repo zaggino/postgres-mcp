@@ -160,6 +160,28 @@ test('generate candidates creates single-column candidates', async () => {
   expect(tableColumns(candidates)).toContainEqual(['users', ['name']]);
 });
 
+test('generate candidates puts filter columns before ORDER BY-only columns', async () => {
+  const column = (name: string): Row => ({
+    table_name: 'users',
+    column_name: name,
+    data_type: 'integer',
+    character_maximum_length: null,
+    avg_width: 4,
+    potential_long_text: false,
+  });
+  const dta = createAdvisor(createDriver(sequential([rows(column('age'), column('status'))])));
+
+  // The select list names age first, so the query walk meets it before status.
+  const queries = [await queryWeight("SELECT age FROM users WHERE status = 'active' ORDER BY age")];
+  const candidates = await dta.generateCandidates(queries, new Set());
+
+  expect(tableColumns(candidates)).toEqual([
+    ['users', ['status']],
+    ['users', ['age']],
+    ['users', ['status', 'age']],
+  ]);
+});
+
 test('analyze workload recommends indexes for the workload tables', async () => {
   const driver = createDriver((query) => {
     if (query.includes('pg_extension')) {

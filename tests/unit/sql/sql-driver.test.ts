@@ -4,6 +4,7 @@ import { createServer as createNetServer } from 'node:net';
 import { expect, test, vi } from 'vitest';
 
 import { queryRows } from '../../../src/sql/safe-sql.ts';
+import { DISCARD_ALL, HYPOPG_RESET_FUNCTIONS } from '../../../src/sql/session.ts';
 import type { PoolLike } from '../../../src/sql/sql-driver.ts';
 import {
   createPoolFactory,
@@ -11,11 +12,16 @@ import {
   CallRefusedError,
   poolConfig,
   QueryCancelledError,
-  SESSION_RESET,
   SqlDriver,
 } from '../../../src/sql/sql-driver.ts';
 import type { QueryHandler } from '../../support/fake-pool.ts';
-import { createFakePool, databaseError, noRowsResult, rowsResult } from '../../support/fake-pool.ts';
+import {
+  createFakePool,
+  databaseError,
+  noRowsResult,
+  rowsResult,
+  withoutSessionReset,
+} from '../../support/fake-pool.ts';
 
 const TWO_ROWS = [
   { id: 1, name: 'test1' },
@@ -30,7 +36,7 @@ function driverFor(handler?: QueryHandler) {
 
 // Statements issued after the connection probe.
 function issued(fake: ReturnType<typeof createFakePool>): string[] {
-  return fake.queries.map((q) => q.text).slice(1);
+  return withoutSessionReset(fake.queries.map((q) => q.text)).slice(1);
 }
 
 test('executeResultSet with forceReadonly wraps the query in a read-only transaction rolled back afterwards', async () => {
@@ -40,7 +46,7 @@ test('executeResultSet with forceReadonly wraps the query in a read-only transac
 
   const result = (await driver.executeResultSet('SELECT * FROM test', null, true)).rows;
 
-  expect(issued(fake)).toEqual(['BEGIN TRANSACTION READ ONLY', 'SELECT * FROM test', 'ROLLBACK', ...SESSION_RESET]);
+  expect(issued(fake)).toEqual(['BEGIN TRANSACTION READ ONLY', 'SELECT * FROM test', 'ROLLBACK']);
   expect(result).toHaveLength(2);
   expect(result[0]?.id).toBe(1);
   expect(result[1]?.name).toBe('test2');
@@ -53,7 +59,7 @@ test('executeResultSet without forceReadonly commits the transaction', async () 
 
   const result = await queryRows(driver, "UPDATE test SET name = 'updated'");
 
-  expect(issued(fake)).toEqual(['BEGIN', "UPDATE test SET name = 'updated'", 'COMMIT', ...SESSION_RESET]);
+  expect(issued(fake)).toEqual(['BEGIN', "UPDATE test SET name = 'updated'", 'COMMIT']);
   expect(result).toEqual(TWO_ROWS);
 });
 
@@ -68,20 +74,17 @@ test('a statement Postgres rejects is rolled back and keeps the pool and its con
   await expect(driver.executeResultSet('SELEC 1', null, true)).rejects.toThrow('syntax error');
   await queryRows(driver, 'SELECT 2');
 
-  expect(issued(fake)).toEqual([
-    'BEGIN TRANSACTION READ ONLY',
-    'SELEC 1',
-    'ROLLBACK',
-    ...SESSION_RESET,
-    'BEGIN',
-    'SELECT 2',
-    'COMMIT',
-    ...SESSION_RESET,
-  ]);
+  expect(issued(fake)).toEqual(['BEGIN TRANSACTION READ ONLY', 'SELEC 1', 'ROLLBACK', 'BEGIN', 'SELECT 2', 'COMMIT']);
   expect(conn.isValid).toBe(true);
   expect(conn.lastError).toBeNull();
   expect(fake.releases).toEqual([undefined, false, false]);
 });
+
+const HYPO_FUNCTIONS = rowsResult([
+  { nspname: 'Hypo Schema', proname: 'hypopg_reset' },
+  { nspname: 'Hypo Schema', proname: 'hypopg_unhide_all_indexes' },
+]);
+const HYPO_CALL = 'SELECT "Hypo Schema"."hypopg_reset"(); SELECT "Hypo Schema"."hypopg_unhide_all_indexes"()';
 
 test('the session is reset on the same connection after a committed call and after a rejected one', async () => {
   const { fake, driver } = driverFor(({ text }) => {
@@ -94,17 +97,28 @@ test('the session is reset on the same connection after a committed call and aft
   await driver.executeResultSet('SELECT 2', null, false);
   await expect(driver.executeResultSet('SELEC 1', null, true)).rejects.toThrow('syntax error');
 
-  expect(issued(fake)).toEqual([
+  expect(fake.queries.map((q) => q.text).slice(1)).toEqual([
     'BEGIN',
     'SELECT 2',
     'COMMIT',
-    ...SESSION_RESET,
+    DISCARD_ALL,
+    HYPOPG_RESET_FUNCTIONS,
     'BEGIN TRANSACTION READ ONLY',
     'SELEC 1',
     'ROLLBACK',
-    ...SESSION_RESET,
+    DISCARD_ALL,
+    HYPOPG_RESET_FUNCTIONS,
   ]);
   expect(fake.releases).toEqual([undefined, false, false]);
+});
+
+test('the reset calls the hypopg functions it finds, schema-qualified and quoted, in one statement', async () => {
+  const { fake, driver } = driverFor(({ text }) => [text === HYPOPG_RESET_FUNCTIONS ? HYPO_FUNCTIONS : noRowsResult]);
+
+  await driver.executeResultSet('SELECT 2');
+
+  expect(fake.queries.map((q) => q.text).slice(-3)).toEqual([DISCARD_ALL, HYPOPG_RESET_FUNCTIONS, HYPO_CALL]);
+  expect(fake.releases).toEqual([undefined, false]);
 });
 
 test('a failed session reset destroys the connection and keeps the call result', async () => {
@@ -112,8 +126,11 @@ test('a failed session reset destroys the connection and keeps the call result',
     if (text === 'SELECT 2') {
       return [rowsResult(TWO_ROWS)];
     }
-    if (text === 'DISCARD ALL') {
-      throw databaseError('DISCARD ALL cannot run inside a transaction block', '25001');
+    if (text === HYPOPG_RESET_FUNCTIONS) {
+      return [HYPO_FUNCTIONS];
+    }
+    if (text === HYPO_CALL) {
+      throw databaseError('permission denied for function hypopg_reset', '42501');
     }
     return [noRowsResult];
   });
@@ -142,12 +159,10 @@ test('a refused precheck rolls the call back before its query is sent and keeps 
     'BEGIN TRANSACTION READ ONLY',
     'SELECT shadows',
     'ROLLBACK',
-    ...SESSION_RESET,
     'BEGIN TRANSACTION READ ONLY',
     'SELECT shadows',
     'SELECT 1',
     'ROLLBACK',
-    ...SESSION_RESET,
   ]);
   expect(conn.isValid).toBe(true);
   expect(fake.releases).toEqual([undefined, false, false]);
@@ -161,7 +176,7 @@ test('a precheck that returns no result refuses the call, never sends the query 
     new CallRefusedError('The precheck query returned no result')
   );
 
-  expect(issued(fake)).toEqual(['BEGIN TRANSACTION READ ONLY', 'SELECT shadows', 'ROLLBACK', ...SESSION_RESET]);
+  expect(issued(fake)).toEqual(['BEGIN TRANSACTION READ ONLY', 'SELECT shadows', 'ROLLBACK']);
   expect(fake.releases).toEqual([undefined, false]);
 });
 
@@ -343,7 +358,7 @@ test('executeResultSet reports no columns for statements that produce no result 
   const result = await driver.executeResultSet('DELETE FROM test');
 
   expect(result).toEqual({ columns: [], rows: [] });
-  expect(issued(fake)).toEqual(['BEGIN', 'DELETE FROM test', 'COMMIT', ...SESSION_RESET]);
+  expect(issued(fake)).toEqual(['BEGIN', 'DELETE FROM test', 'COMMIT']);
 });
 
 test('executeResultSet returns the rows of the last statement of a multi-statement query', async () => {

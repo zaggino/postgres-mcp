@@ -20,8 +20,8 @@ export type { SqlExecutor } from './sql-driver.ts';
 export { poolCacheKey } from './sql-driver.ts';
 
 /** The rows of the last statement's result; empty when it returned no rows or no result set. */
-export async function queryRows(executor: SqlExecutor, query: string, options?: QueryOptions): Promise<Row[]> {
-  return (await executor.executeResultSet(query, null, false, options)).rows;
+export async function queryRows(executor: SqlExecutor, query: string): Promise<Row[]> {
+  return (await executor.executeResultSet(query)).rows;
 }
 
 /** The statement as restricted mode sends it. */

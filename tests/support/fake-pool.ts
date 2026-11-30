@@ -1,6 +1,7 @@
 import pg from 'pg';
 import { vi } from 'vitest';
 
+import { DISCARD_ALL, HYPOPG_RESET_FUNCTIONS } from '../../src/sql/session.ts';
 import type { ArrayResultLike, PoolLike, QueryResultLike } from '../../src/sql/sql-driver.ts';
 
 export interface RecordedQuery {
@@ -39,6 +40,11 @@ function toArrayResult(result: QueryResultLike | ArrayResultLike): ArrayResultLi
     fields: result.fields.map((field) => ({ name: field.name, dataTypeID: pg.types.builtins.TEXT })),
     rows: result.rows.map((row) => names.map((name) => row[name])),
   };
+}
+
+/** The statements a transcript holds apart from the session reset that follows every call. */
+export function withoutSessionReset(texts: string[]): string[] {
+  return texts.filter((text) => text !== DISCARD_ALL && text !== HYPOPG_RESET_FUNCTIONS);
 }
 
 export const noRowsResult: QueryResultLike = { rows: [], fields: [] };

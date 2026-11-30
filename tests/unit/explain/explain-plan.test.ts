@@ -288,7 +288,6 @@ describe(ExplainPlanTool, () => {
     const explainCalls = sentQueries(executeResultSet).filter((q) => q.includes('EXPLAIN'));
     expect(explainCalls).toHaveLength(1);
     const [explainCall] = explainCalls;
-    expect(explainCall).not.toContain('hypopg_reset');
     expect(explainCall).toContain('hypopg_create_index');
     expect(explainCall).toContain('LOWER(primary_title)');
     expect(explainCall).toContain('LOWER(original_title)');

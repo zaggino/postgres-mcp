@@ -181,13 +181,12 @@ export class ExplainPlanTool {
   ): Promise<unknown> {
     try {
       const hypothetical = indexes.length > 0;
-      let createIndexesQuery = '';
-      if (hypothetical) {
-        createIndexesQuery += SafeSqlDriver.paramSqlToQuery(
-          'SELECT hypopg_create_index({});'.repeat(indexes.length),
-          indexes.map((idx) => idx.definition)
-        );
-      }
+      const createIndexesQuery = hypothetical
+        ? SafeSqlDriver.paramSqlToQuery(
+            'SELECT hypopg_create_index({});'.repeat(indexes.length),
+            indexes.map((idx) => idx.definition)
+          )
+        : '';
 
       // Execute explain with the indexes
       const explainOptions = ['FORMAT JSON'];

@@ -3,9 +3,10 @@ import net from 'node:net';
 import pg from 'pg';
 
 import { errorMessage } from '../errors.ts';
-import { log, logLine } from '../log.ts';
+import { logLine } from '../log.ts';
 import type { QueuedPool } from './connection-queue.ts';
 import { PoolClosedError, queuedPool } from './connection-queue.ts';
+import { resetSession, sessionSettings } from './session.ts';
 import { customTypes } from './type-parsers.ts';
 
 const URL_PREFIX = /^(?<scheme>[a-zA-Z][a-zA-Z0-9+.-]*):\/\/(?<netloc>[^/?#]*)/u;
@@ -414,7 +415,8 @@ export function poolCacheKey(executor: SqlExecutor): DbConnPool | SqlExecutor {
 }
 
 /** What executeWithClient needs; the precheck goes to the call's ClientExecutor instead. */
-interface ExecutionOptions extends Pick<QueryOptions, 'restrictedSession'> {
+interface ExecutionOptions {
+  restrictedSession: boolean | undefined;
   forceReadonly: boolean;
   statementTimeoutSeconds: number;
   signal: AbortSignal | undefined;
@@ -479,74 +481,11 @@ function transactionStatements(forceReadonly: boolean): { begin: string; end: st
 }
 
 /**
- * Puts `pg_catalog` first on the current `search_path` unless it already is, keeping the rest; handles an empty path.
- * Every function and operator in it is qualified with `pg_catalog`, because it runs while the unsafe path is still in
- * effect: an unqualified `set_config` could resolve to a same-signature function earlier on that path.
- */
-const PG_CATALOG_FIRST =
-  "SELECT pg_catalog.set_config('search_path', CASE WHEN pg_catalog.current_setting('search_path') OPERATOR(pg_catalog.=) '' THEN 'pg_catalog' ELSE 'pg_catalog, ' OPERATOR(pg_catalog.||) pg_catalog.current_setting('search_path') END, false) WHERE pg_catalog.btrim(pg_catalog.split_part(pg_catalog.current_setting('search_path'), ',', 1)) OPERATOR(pg_catalog.<>) 'pg_catalog'";
-
-/**
- * The session settings a call applies, in order, sent before BEGIN in their own message.
- *
- * Before BEGIN so they are session-level: SET LOCAL ends with the transaction, so unrestricted SQL such as
- * `COMMIT; SELECT pg_sleep(100)` escaped the limit, and a SET inside the transaction reverts with its ROLLBACK. In
- * their own message because Postgres lexes a whole message before running any of it.
- *
- * The search_path statement has no backslashes because the whole message is lexed before any SET in it runs; it is
- * idempotent, so a pooled connection's path never grows.
- *
- * The session reset discards them after each call, and they are applied again before every call.
- */
-function sessionSettings({
-  statementTimeoutSeconds,
-  restrictedSession,
-}: Pick<ExecutionOptions, 'statementTimeoutSeconds' | 'restrictedSession'>): string[] {
-  return [
-    ...(statementTimeoutSeconds > 0 ? [`SET statement_timeout = ${statementTimeoutSeconds * 1000}`] : []),
-    ...(restrictedSession ? ['SET standard_conforming_strings = on', PG_CATALOG_FIRST] : []),
-  ];
-}
-
-/**
- * Undoes everything a call can leave in its session; DISCARD ALL cannot share a message, so it is sent alone.
- * DISCARD ALL undoes settings (role and search_path included), temporary tables, prepared statements, LISTEN, advisory
- * locks and cursors. The DO block drops hypopg's hypothetical indexes and unhides hidden indexes, schema-qualified via
- * the extension's schema so the search_path does not matter, and does nothing when hypopg is not installed.
- */
-export const SESSION_RESET = [
-  'DISCARD ALL',
-  `DO $$
-DECLARE s pg_catalog.text;
-BEGIN
-  SELECT n.nspname INTO s FROM pg_catalog.pg_extension e JOIN pg_catalog.pg_namespace n ON n.oid OPERATOR(pg_catalog.=) e.extnamespace WHERE e.extname OPERATOR(pg_catalog.=) 'hypopg';
-  IF s IS NOT NULL THEN
-    EXECUTE pg_catalog.format('SELECT %I.hypopg_reset()', s);
-    IF pg_catalog.to_regprocedure(pg_catalog.format('%I.hypopg_unhide_all_indexes()', s)) IS NOT NULL THEN
-      EXECUTE pg_catalog.format('SELECT %I.hypopg_unhide_all_indexes()', s);
-    END IF;
-  END IF;
-END $$`,
-] as const;
-
-/** Sends the `SESSION_RESET` statements in order; false if one failed, so the connection must be closed. */
-async function resetSession(client: ClientLike): Promise<boolean> {
-  try {
-    for (const statement of SESSION_RESET) {
-      await client.query(statement);
-    }
-    return true;
-  } catch (error) {
-    log('ERROR', `Error resetting the session, closing the connection: ${errorMessage(error)}`);
-    return false;
-  }
-}
-
-/**
  * Runs `run` (the query and, for executeTable, its transform) in its own transaction on a checked-out client, then
- * resets the session and releases the client. The client goes back to the pool unless the connection may be unusable
- * or still holds the call's session state: a connection-level failure, a failed ROLLBACK, a failed session reset, or a
- * cancel after the statement was sent (a late cancel request could hit the backend's next statement).
+ * resets the session and releases the client: every connection going back to the pool is reset. The client is
+ * destroyed instead if the connection may be unusable or still holds the call's session state: a connection-level
+ * failure, a failed ROLLBACK, a failed session reset, or a cancel after the statement was sent (a late cancel request
+ * could hit the backend's next statement).
  */
 async function executeWithClient<R>(
   client: ClientLike,
@@ -598,9 +537,8 @@ async function executeWithClient<R>(
     }
     throw mapped;
   } finally {
-    // A destroyed connection takes its session state with it, and a call whose query was never sent left none beyond
-    // the server's own settings, so the reset runs only after a sent query on a connection going back to the pool.
-    if (reusable && queryStartedAt !== null) {
+    // A destroyed connection takes its session state with it, so only a connection going back to the pool is reset.
+    if (reusable) {
       reusable = await resetSession(client);
     }
     client.release(!reusable);
@@ -765,7 +703,9 @@ class ClientExecutor implements SqlExecutor {
   /** Sends a query through the client, remembering what it throws, and returns the last result. */
   async #send<T>(options: TableOptions, send: () => Promise<T[]>): Promise<T | undefined> {
     // Outside the try: a rejected option is our own error, not the client's.
-    rejectCallOptions(options);
+    if (options.transform !== undefined) {
+      throw new Error('transform is not supported inside a transaction');
+    }
     const { precheck } = options;
     if (precheck) {
       const result = (await this.#remember(() => this.#client.query(precheck.query))).at(-1);
@@ -810,12 +750,6 @@ class ClientExecutor implements SqlExecutor {
       columns: last ? last.fields.map((field) => ({ name: field.name, typeOid: field.dataTypeID })) : [],
       rows: last ? last.rows : [],
     };
-  }
-}
-
-function rejectCallOptions(options: TableOptions): void {
-  if (options.transform !== undefined) {
-    throw new Error('transform is not supported inside a transaction');
   }
 }
 

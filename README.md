@@ -27,7 +27,7 @@ The server supports the stdio and streamable HTTP [transports](https://modelcont
 
 1. Access credentials for your database. You can check them with `psql` or a GUI tool such as [pgAdmin](https://www.pgadmin.org/).
 2. Node.js 26 or higher.
-3. PostgreSQL 15, 16, 17, 18 or 19.
+3. PostgreSQL 15 to 19.
 4. A direct or session-mode connection to Postgres, not a transaction-mode pooler such as PgBouncer: session settings and hypothetical indexes need the same backend for the whole call.
 
 ### Run the server
@@ -360,7 +360,7 @@ Requirements: Node.js 26+ and pnpm 12. Clone and build as shown in [Run the serv
 | `pnpm test:unit`        | Unit tests.                                              |
 | `pnpm test:integration` | Integration tests against real databases (needs Docker). |
 
-The integration tests start Postgres 15, 16, 17, 18 and 19 in containers. Set `PG_VERSIONS=16` to run a single version, and `REQUIRE_DOCKER=1` to fail instead of skip when Docker is missing.
+The integration tests start Postgres 15 to 19 in containers. Set `PG_VERSIONS=16` to run a single version, and `REQUIRE_DOCKER=1` to fail instead of skip when Docker is missing.
 
 `pnpm install` installs git hooks (`lefthook.yml`) that check formatting and lint on commit and run the typecheck and build on push.
 

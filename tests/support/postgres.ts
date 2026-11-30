@@ -75,12 +75,16 @@ export interface PostgresContext {
  */
 export function describeWithPostgres(name: string, define: (context: PostgresContext) => void): void {
   for (const version of versions) {
+    const major = Number(version);
+    if (!Number.isInteger(major)) {
+      throw new Error(`PG_VERSIONS holds a version that is not a major number: ${version}`);
+    }
     const suiteName = `${name} [postgres:${version}]`;
     if (!(dockerAvailable || requireDocker)) {
       describe.skip(suiteName, () => {
         define({
           connectionString: () => '',
-          major: Number(version),
+          major,
         });
       });
       continue;
@@ -123,7 +127,7 @@ export function describeWithPostgres(name: string, define: (context: PostgresCon
         await container?.stop({ timeout: 1 });
       });
 
-      define({ connectionString: () => connectionString, major: Number(version) });
+      define({ connectionString: () => connectionString, major });
     });
   }
 }

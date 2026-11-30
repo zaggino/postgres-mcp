@@ -177,8 +177,8 @@ describeWithPostgres('restricted mode session defaults', ({ connectionString, ma
         WHERE ${ONE_ARGUMENT_FUNCTION}
           AND n.nspname = ANY (current_schemas(true))
           AND EXISTS (
-            SELECT FROM pg_attribute a JOIN pg_class c ON c.oid = a.attrelid
-            WHERE a.attname = o.proname AND NOT a.attisdropped AND c.relpersistence <> 't'
+            SELECT FROM pg_attribute a
+            WHERE a.attname = o.proname AND NOT a.attisdropped
               AND a.attrelid NOT IN ('public.shadow_row'::regclass, 'public.attr_cols'::regclass)
           )`);
       expect(rows.map((row) => row.name).filter((name) => !ALLOWED_FUNCTIONS.has(name))).toEqual([]);

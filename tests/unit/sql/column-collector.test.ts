@@ -1,6 +1,7 @@
 import { beforeAll, expect, test } from 'vitest';
 
 import { CatalogColumns } from '../../../src/sql/catalog-columns.ts';
+import type { ColumnUsage } from '../../../src/sql/column-collector.ts';
 import { collectColumns } from '../../../src/sql/column-collector.ts';
 import { AstNode, loadParser, parseSql } from '../../../src/sql/pg-ast.ts';
 import { catalogExecutor } from '../../support/catalog.ts';
@@ -18,15 +19,26 @@ function toRecord(columns: ReadonlyMap<string, ReadonlySet<string>>): Record<str
   return Object.fromEntries([...columns].map(([table, cols]) => [table, [...cols].sort()]));
 }
 
-/** The used and condition columns of a statement, with unqualified ones placed through `catalog`. */
-async function columnsOf(sql: string, catalog: Record<string, string[]> = {}): Promise<Columns> {
+/** The column usage of a statement, with unqualified columns placed through `catalog`. */
+async function usageOf(sql: string, catalog: Record<string, string[]> = {}): Promise<ColumnUsage> {
   const { stmts } = await parseSql(sql);
   const stmt = AstNode.from(stmts[0]?.stmt);
   if (!stmt) {
     throw new Error(`no statement in ${sql}`);
   }
-  const usage = await collectColumns(stmt, new CatalogColumns(catalogExecutor(catalog)));
+  return await collectColumns(stmt, new CatalogColumns(catalogExecutor(catalog)));
+}
+
+/** The used and condition columns of a statement, sorted by column name. */
+async function columnsOf(sql: string, catalog: Record<string, string[]> = {}): Promise<Columns> {
+  const usage = await usageOf(sql, catalog);
   return { used: toRecord(usage.used), conditions: toRecord(usage.conditions) };
+}
+
+/** The used columns of a statement in the order they were found, which is the column order of index candidates. */
+async function usedInOrder(sql: string): Promise<[string, string[]][]> {
+  const { used } = await usageOf(sql);
+  return [...used].map(([table, cols]) => [table, [...cols]]);
 }
 
 test('only the columns of WHERE count as conditions', async () => {
@@ -172,25 +184,29 @@ test('an alias whose expression names the alias is not expanded forever', async 
 });
 
 test('columns are found in breadth-first order, which is the column order of index candidates', async () => {
-  const { stmts } = await parseSql(`
-    SELECT t.a FROM t WHERE (t.b + (t.c * t.d)) > t.e AND t.f IN (t.g, t.h, t.i)
-  `);
-  const stmt = AstNode.from(stmts[0]?.stmt);
-  if (!stmt) {
-    throw new Error('no statement');
-  }
-  const { used } = await collectColumns(stmt, new CatalogColumns(catalogExecutor({})));
-
-  expect([...(used.get('t') ?? [])]).toEqual(['a', 'e', 'f', 'b', 'g', 'h', 'i', 'c', 'd']);
+  await expect(
+    usedInOrder('SELECT t.a FROM t WHERE (t.b + (t.c * t.d)) > t.e AND t.f IN (t.g, t.h, t.i)')
+  ).resolves.toEqual([['t', ['a', 'e', 'f', 'b', 'g', 'h', 'i', 'c', 'd']]]);
 });
 
 test('the arms of nested set operations are reached in breadth-first order', async () => {
-  const { stmts } = await parseSql('(SELECT a.x FROM a) UNION (SELECT b.y FROM b) UNION (SELECT c.z FROM c)');
-  const stmt = AstNode.from(stmts[0]?.stmt);
-  if (!stmt) {
-    throw new Error('no statement');
-  }
-  const { used } = await collectColumns(stmt, new CatalogColumns(catalogExecutor({})));
+  await expect(usedInOrder('(SELECT a.x FROM a) UNION (SELECT b.y FROM b) UNION (SELECT c.z FROM c)')).resolves.toEqual(
+    [
+      ['c', ['z']],
+      ['a', ['x']],
+      ['b', ['y']],
+    ]
+  );
+});
 
-  expect([...used.keys()]).toEqual(['c', 'a', 'b']);
+test('a CTE body is reached after the set-operation arms beside it', async () => {
+  await expect(
+    usedInOrder('WITH c AS (SELECT t.a FROM t) SELECT t.b FROM t UNION SELECT t.c FROM t UNION SELECT t.d FROM t')
+  ).resolves.toEqual([['t', ['d', 'b', 'c', 'a']]]);
+});
+
+test('an OFFSET subquery is reached before a LIMIT subquery', async () => {
+  await expect(usedInOrder('SELECT 1 LIMIT (SELECT t.a FROM t) OFFSET (SELECT t.b FROM t)')).resolves.toEqual([
+    ['t', ['b', 'a']],
+  ]);
 });

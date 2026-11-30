@@ -156,6 +156,29 @@ interface Step {
 const OUTSIDE: Level = { scopes: [], ctes: new Set() };
 
 /**
+ * The fields of a SelectStmt besides its clauses: only the subqueries in them are walked. They are queued in field
+ * order at their own depth, as a visitor descending the tree reaches them.
+ */
+const NESTED_ONLY_FIELDS: ReadonlySet<string> = new Set([
+  'valuesLists',
+  'limitOffset',
+  'limitCount',
+  'withClause',
+  'larg',
+  'rarg',
+]);
+
+/** One step per node of `nodes`, skipping absent ones. */
+function stepsAt(
+  level: Level,
+  nodes: readonly (AstNode | undefined)[],
+  sinks: readonly Found[],
+  used: boolean
+): Step[] {
+  return nodes.flatMap((node) => (node ? [{ node, level, sinks, used }] : []));
+}
+
+/**
  * One recursive walk over a statement. Each SelectStmt is walked once, with the scopes of the levels around it; its
  * WHERE, JOIN, HAVING and ORDER BY count as conditions, and its select list, other FROM content, GROUP BY, DISTINCT and
  * WINDOW as used only. Each clause is walked breadth-first, which decides the order columns are found in (and so the
@@ -175,9 +198,8 @@ class ColumnWalk {
   }
 
   /**
-   * Walks `steps` breadth-first, walking each SelectStmt reached as a query level inside the step's level. The parts of
-   * a SelectStmt that hold only further SelectStmts join the queue, so a set operation's arms are reached in
-   * breadth-first order.
+   * Walks `steps` breadth-first, walking each SelectStmt reached as a query level inside the step's level. The fields of
+   * a SelectStmt that hold only further SelectStmts join the queue, so they are reached in breadth-first order too.
    */
   private walk(steps: readonly Step[]): void {
     const queue = [...steps];
@@ -190,14 +212,18 @@ class ColumnWalk {
         this.columnRef(node, step.level, sinks);
       } else if (node.is('JoinExpr')) {
         // The ON condition of a join is a condition; the joined items are not.
-        for (const [child, childSinks] of [
-          [node.node('larg'), sinks],
-          [node.node('rarg'), sinks],
-          [node.node('quals'), [...sinks, this.conditions]],
-        ] as const) {
-          if (child) {
-            queue.push({ ...step, node: child, sinks: childSinks });
-          }
+        queue.push(
+          ...stepsAt(step.level, [node.node('larg'), node.node('rarg')], sinks, step.used),
+          ...stepsAt(step.level, [node.node('quals')], [...sinks, this.conditions], step.used)
+        );
+      } else if (node.is('WithClause')) {
+        // A CTE body sees the levels around the WITH; in a non-recursive WITH, only the CTEs defined before it.
+        const ctes = node.nodes('ctes');
+        const names = ctes.map((cte) => cte.string('ctename') ?? '');
+        const recursive = node.fields.recursive === true;
+        for (const [index, cte] of ctes.entries()) {
+          const visible = new Set([...step.level.ctes, ...(recursive ? names : names.slice(0, index))]);
+          queue.push({ ...step, node: cte, level: { ...step.level, ctes: visible } });
         }
       } else {
         for (const child of node.children()) {
@@ -207,7 +233,7 @@ class ColumnWalk {
     }
   }
 
-  /** Walks the clauses of a SelectStmt and returns the steps of the rest of it, which only subqueries can be in. */
+  /** Walks the clauses of a SelectStmt and returns the steps of its other fields, which only subqueries can be in. */
   private select(select: AstNode, outer: Level, used: boolean): Step[] {
     const own = cteNamesOf(select);
     const ctes = own.length === 0 ? outer.ctes : new Set([...outer.ctes, ...own]);
@@ -216,7 +242,7 @@ class ColumnWalk {
     const plain = used ? [this.used] : [];
     const condition = [...plain, this.conditions];
     const steps = (nodes: readonly (AstNode | undefined)[], sinks: readonly Found[]): Step[] =>
-      nodes.flatMap((node) => (node ? [{ node, level, sinks, used }] : []));
+      stepsAt(level, nodes, sinks, used);
 
     for (const target of select.nodes('targetList')) {
       const name = target.string('name');
@@ -246,23 +272,14 @@ class ColumnWalk {
       }
     }
 
-    // The rest of a SelectStmt that can hold a subquery: the arms of a set operation (levels beside it, seeing its CTEs),
-    // VALUES and LIMIT (whose own columns are not collected), and the CTE bodies, which see the levels around the WITH
-    // but not its FROM, and in a non-recursive WITH only the CTEs defined before them.
+    // The other fields sit beside this level: set-operation arms, VALUES and LIMIT see its CTEs, and the WITH clause
+    // sees the CTEs around it (the walk adds its own per CTE body).
     const beside: Level = { scopes: outer.scopes, ctes };
-    const withClause = select.node('withClause');
-    const recursive = withClause?.fields.recursive === true;
-    return [
-      ...[select.node('larg'), select.node('rarg')].flatMap((node) =>
-        node ? [{ node, level: beside, sinks: [], used }] : []
-      ),
-      ...steps([...select.nodes('valuesLists'), select.node('limitCount'), select.node('limitOffset')], []),
-      ...(withClause?.nodes('ctes') ?? []).flatMap((cte, index) => {
-        const node = cte.node('ctequery');
-        const visible = recursive ? ctes : new Set([...outer.ctes, ...own.slice(0, index)]);
-        return node ? [{ node, level: { scopes: outer.scopes, ctes: visible }, sinks: [], used }] : [];
-      }),
-    ];
+    return Object.keys(select.fields)
+      .filter((field) => NESTED_ONLY_FIELDS.has(field))
+      .flatMap((field) =>
+        stepsAt(field === 'withClause' ? outer : beside, [select.operand(field) ?? []].flat(), [], used)
+      );
   }
 
   /**
@@ -281,10 +298,7 @@ class ColumnWalk {
       const alias = this.aliases.get(first);
       if (alias) {
         if (sinks.includes(this.conditions) && alias.depth === level.scopes.length) {
-          this.expandAlias(
-            alias,
-            alias.node ? [{ node: alias.node, level, sinks: [this.conditions], used: false }] : []
-          );
+          this.expandAlias(alias, stepsAt(level, [alias.node], [this.conditions], false));
         }
         return;
       }

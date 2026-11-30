@@ -219,7 +219,7 @@ The `replace parameters` tests in `tests/unit/index/dta-calc.test.ts` spy on `ex
 
 ## 2026-11-29 · Minor · Bug · Target-list aliases are shared across query levels
 
-The target-list alias map of `ColumnWalk` (`src/sql/column-collector.ts`) is keyed by name only for the whole statement, so in `SELECT a AS x FROM t WHERE k IN (SELECT b AS x FROM u) ORDER BY x` the inner `x` overwrites the outer before ORDER BY, and the condition columns drop `a`. A FROM subquery's aliases are recorded before the outer HAVING and ORDER BY are walked, so in `SELECT * FROM (SELECT a AS x FROM t) s ORDER BY x` an outer unqualified `x` counts as that alias. Keying aliases by the level that defines them also removes the ORDER BY special case and `aliasNamed` in `ColumnWalk`, and the step that expands an alias without recording it as used.
+The target-list alias map of `ColumnWalk` (`src/sql/column-collector.ts`) is keyed by name only for the whole statement, so in `SELECT a AS x FROM t WHERE k IN (SELECT b AS x FROM u) ORDER BY x` the inner `x` overwrites the outer before ORDER BY, and the condition columns drop `a`. Any subquery walked before a clause has its aliases recorded first: a select-list subquery's before the outer WHERE (`SELECT a, (SELECT max(b) AS a FROM u) FROM t WHERE a = 1` loses `t.a` as a condition), a FROM subquery's before the outer HAVING and ORDER BY (`SELECT * FROM (SELECT a AS x FROM t) s ORDER BY x`). Keying aliases by the level that defines them also removes the ORDER BY special case and `aliasNamed` in `ColumnWalk`, and the step that expands an alias without recording it as used.
 
 ## 2026-11-29 · Minor · Bug · Unqualified outer columns in a correlated subquery are dropped
 
@@ -252,3 +252,7 @@ The precheck (`shadowPrecheck` in `src/sql/shadow-check.ts`, run by `ClientExecu
 ## 2026-11-30 · Minor · Bug · A target-list alias named after a column hides that column
 
 `ColumnWalk.columnRef` (`src/sql/column-collector.ts`) skips every single-name reference that matches a target-list alias, in any clause, so `SELECT lower(name) AS name FROM users` and `SELECT id AS id FROM t WHERE id = 1` never record `name` or `id` as used or as a condition, and the advisor cannot propose an index on them. Postgres resolves such a name as the input column everywhere except ORDER BY (and GROUP BY when no column matches); only those clauses should treat it as an alias.
+
+## 2026-11-30 · Minor · Bug · A non-LATERAL FROM subquery resolves qualifiers against its sibling FROM items
+
+`ColumnWalk.select` (`src/sql/column-collector.ts`) walks a FROM subquery with the enclosing level's scope on the chain, so a qualifier inside it can resolve to a sibling FROM item: in `SELECT (SELECT 1 FROM (SELECT t.f FROM v) z, u t) FROM t`, `t.f` is credited to `u`. Postgres lets only a LATERAL subquery see its siblings; a non-LATERAL one should see the levels around the FROM but not the FROM itself.

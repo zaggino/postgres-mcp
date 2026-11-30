@@ -127,6 +127,16 @@ describe('shadow precheck', () => {
     expect(precheckOf(executeResultSet.mock.calls[0]?.[3]).query).toContain(`ANY ('{"${name}"}'::pg_catalog.name[])`);
   });
 
+  it('asks the catalog about attribute names off the allowlist only', async () => {
+    const { safeDriver, executeResultSet } = setup();
+
+    await queryRows(safeDriver, 'SELECT (t).abs, (t).pg_cancel_backend FROM t');
+
+    const { query } = precheckOf(executeResultSet.mock.calls[0]?.[3]);
+    expect(query).toContain(`ANY ('{"abs","pg_cancel_backend"}'::pg_catalog.name[])`);
+    expect(query).toContain(`ANY ('{"pg_cancel_backend"}'::pg_catalog.name[])`);
+  });
+
   it('carries the precheck on the executeTable path too', async () => {
     const inner = fakeExecutor(() => []);
 
@@ -152,7 +162,7 @@ describe('shadow precheck', () => {
     expect(query).toContain(`ANY ('{"=","<>","<",">","<=",">=","||","~~","BETWEEN"}'::pg_catalog.name[])`);
   });
 
-  it('refuses the call naming each shadowing function and operator', async () => {
+  it('refuses the call naming each shadowing function and operator and each attribute off the allowlist', async () => {
     const { safeDriver, executeResultSet } = setup();
     await queryRows(safeDriver, 'SELECT 1');
     const { check } = precheckOf(executeResultSet.mock.calls[0]?.[3]);
@@ -161,10 +171,11 @@ describe('shadow precheck', () => {
       check([
         { kind: 'function', schema: 'public', name: 'lower' },
         { kind: 'operator', schema: 'app', name: '=' },
+        { kind: 'attribute', schema: 'pg_catalog', name: 'pg_cancel_backend' },
       ]);
     }).toThrow(
       new QueryValidationError(
-        'Error validating query: function public.lower outside pg_catalog shadows a name Postgres looks up for this query; operator app.= outside pg_catalog shadows a name Postgres looks up for this query'
+        'Error validating query: function public.lower outside pg_catalog shadows a name Postgres looks up for this query; operator app.= outside pg_catalog shadows a name Postgres looks up for this query; attribute pg_cancel_backend could call function pg_catalog.pg_cancel_backend, which is not allowed'
       )
     );
     expect(() => {

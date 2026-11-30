@@ -30,6 +30,8 @@ export function validationError(detail: string, options?: { cause?: unknown }): 
 export interface UsedNames {
   readonly functions: ReadonlySet<string>;
   readonly operators: ReadonlySet<string>;
+  /** Attribute names off the function allowlist, which Postgres may run as a call to any function of that name. */
+  readonly attributes: ReadonlySet<string>;
 }
 
 /**
@@ -113,10 +115,11 @@ function checkExplain(fields: JsonObject): void {
 export class QueryValidator {
   readonly #functions = new Set<string>();
   readonly #operators = new Set<string>();
+  readonly #attributes = new Set<string>();
 
   /** The names collected from every statement validated so far. */
   get names(): UsedNames {
-    return { functions: this.#functions, operators: this.#operators };
+    return { functions: this.#functions, operators: this.#operators, attributes: this.#attributes };
   }
 
   /** Parses the query and walks it; throws a QueryValidationError when restricted mode refuses it. */
@@ -194,8 +197,9 @@ export class QueryValidator {
 
   /**
    * Postgres runs `t.f` and `(t).f` as `f(t)` when `f` is not a column of `t`, so the trailing names of a column
-   * reference or indirection may be function calls. They are only recorded for the shadow check, never rejected
-   * here, because a column is the common case.
+   * reference or indirection may be function calls. They are recorded for the shadow check, and those off the
+   * allowlist also for the precheck that refuses a name a function off the allowlist could answer to; they are never
+   * rejected here, because the parser cannot tell a column from a function and a column is the common case.
    */
   #recordAttributeNames(list: unknown): void {
     const names = stringParts(list);
@@ -207,6 +211,9 @@ export class QueryValidator {
     }
     for (const name of names) {
       this.#functions.add(name);
+      if (!ALLOWED_FUNCTIONS.has(name)) {
+        this.#attributes.add(name);
+      }
     }
   }
 

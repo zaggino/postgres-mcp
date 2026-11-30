@@ -4,7 +4,7 @@ import { afterEach, expect, test, vi } from 'vitest';
 import { AccessMode, getSqlDriver } from '../../../src/sql/driver-factory.ts';
 import { queryRows } from '../../../src/sql/safe-sql.ts';
 import { DbConnPool } from '../../../src/sql/sql-driver.ts';
-import { createFakePool, databaseError, noRowsResult, withoutSessionReset } from '../../support/fake-pool.ts';
+import { createFakePool, databaseError, noRowsResult } from '../../support/fake-pool.ts';
 import type { QueryHandler } from '../../support/fake-pool.ts';
 
 const RESTRICTED_TIMEOUT_MESSAGE =
@@ -28,7 +28,7 @@ function setup(handler?: QueryHandler) {
 
 // Statements issued after the connection probe.
 function issued(fake: ReturnType<typeof createFakePool>): string[] {
-  return withoutSessionReset(fake.queries.map((q) => q.text)).slice(1);
+  return fake.queries.map((q) => q.text).slice(1);
 }
 
 const PG_CATALOG_FIRST =

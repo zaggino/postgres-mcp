@@ -6,6 +6,7 @@ import { errorMessage } from '../errors.ts';
 import { logLine } from '../log.ts';
 import type { QueuedPool } from './connection-queue.ts';
 import { PoolClosedError, queuedPool } from './connection-queue.ts';
+import type { SessionOptions } from './session.ts';
 import { resetSession, sessionSettings } from './session.ts';
 import { customTypes } from './type-parsers.ts';
 
@@ -364,7 +365,7 @@ export interface Precheck {
   check: (rows: Row[]) => void;
 }
 
-/** Per-call options of the `SqlExecutor` execute methods and `queryRows`. */
+/** Per-call options of the `SqlExecutor` execute methods. */
 export interface QueryOptions {
   /**
    * Sets `standard_conforming_strings = on` and puts `pg_catalog` first on `search_path` in the session before the
@@ -415,10 +416,8 @@ export function poolCacheKey(executor: SqlExecutor): DbConnPool | SqlExecutor {
 }
 
 /** What executeWithClient needs; the precheck goes to the call's ClientExecutor instead. */
-interface ExecutionOptions {
-  restrictedSession: boolean | undefined;
+interface ExecutionOptions extends SessionOptions {
   forceReadonly: boolean;
-  statementTimeoutSeconds: number;
   signal: AbortSignal | undefined;
 }
 
@@ -841,7 +840,7 @@ export class SqlDriver implements SqlExecutor {
     const client = await this.#checkout(conn);
     try {
       const result = await executeWithClient(client, (c) => run(new ClientExecutor(c, conn)), {
-        restrictedSession: options.restrictedSession,
+        restrictedSession: options.restrictedSession ?? false,
         forceReadonly: forceReadonly || this.readOnly,
         statementTimeoutSeconds: this.statementTimeoutSeconds,
         signal: this.signal,

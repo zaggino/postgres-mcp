@@ -7,7 +7,7 @@ import { AccessMode } from '../../src/sql/driver-factory.ts';
 import { SafeSqlDriver } from '../../src/sql/safe-sql.ts';
 import { QueryCancelledError } from '../../src/sql/sql-driver.ts';
 import { fakeExecutor } from '../support/fake-executor.ts';
-import { arrayRowsResult, databaseError, noRowsResult, rowsResult, withoutSessionReset } from '../support/fake-pool.ts';
+import { arrayRowsResult, databaseError, noRowsResult, rowsResult } from '../support/fake-pool.ts';
 import type { QueryHandler } from '../support/fake-pool.ts';
 import { callToolText, connectClient } from '../support/mcp-client.ts';
 import { createTestRegistry } from '../support/registry.ts';
@@ -62,7 +62,7 @@ test('a failed array-type lookup rolls back the execute_sql statement', async ()
   expect(JSON.stringify(result.content)).toContain('The statement was rolled back');
   expect(JSON.stringify(result.content)).toContain('permission denied for table pg_type');
 
-  const sent = withoutSessionReset(fakes.get('a')?.queries.map((query) => query.text) ?? []);
+  const sent = fakes.get('a')?.queries.map((query) => query.text) ?? [];
   const statement = sent.findIndex((text) => text.includes('vt_enum'));
   const lookup = sent.findIndex(isLookup);
   expect(statement).toBeGreaterThan(sent.indexOf('BEGIN'));
@@ -81,7 +81,7 @@ test('a malformed array-type lookup row rolls back the statement and keeps the c
 
   expect(result.isError).toBe(true);
   expect(JSON.stringify(result.content)).toContain('The statement was rolled back');
-  const sent = withoutSessionReset(fakes.get('a')?.queries.map((query) => query.text) ?? []);
+  const sent = fakes.get('a')?.queries.map((query) => query.text) ?? [];
   expect(sent.at(-1)).toBe('ROLLBACK');
   expect(sent).not.toContain('COMMIT');
   expect(fakes.get('a')?.releases.at(-1)).toBe(false);

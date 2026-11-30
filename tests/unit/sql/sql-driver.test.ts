@@ -15,13 +15,7 @@ import {
   SqlDriver,
 } from '../../../src/sql/sql-driver.ts';
 import type { QueryHandler } from '../../support/fake-pool.ts';
-import {
-  createFakePool,
-  databaseError,
-  noRowsResult,
-  rowsResult,
-  withoutSessionReset,
-} from '../../support/fake-pool.ts';
+import { createFakePool, databaseError, noRowsResult, rowsResult } from '../../support/fake-pool.ts';
 
 const TWO_ROWS = [
   { id: 1, name: 'test1' },
@@ -36,7 +30,7 @@ function driverFor(handler?: QueryHandler) {
 
 // Statements issued after the connection probe.
 function issued(fake: ReturnType<typeof createFakePool>): string[] {
-  return withoutSessionReset(fake.queries.map((q) => q.text)).slice(1);
+  return fake.queries.map((q) => q.text).slice(1);
 }
 
 test('executeResultSet with forceReadonly wraps the query in a read-only transaction rolled back afterwards', async () => {
@@ -80,10 +74,10 @@ test('a statement Postgres rejects is rolled back and keeps the pool and its con
   expect(fake.releases).toEqual([undefined, false, false]);
 });
 
-const HYPO_FUNCTIONS = rowsResult([
+const HYPO_FUNCTIONS = [
   { nspname: 'Hypo Schema', proname: 'hypopg_reset' },
   { nspname: 'Hypo Schema', proname: 'hypopg_unhide_all_indexes' },
-]);
+];
 const HYPO_CALL = 'SELECT "Hypo Schema"."hypopg_reset"(); SELECT "Hypo Schema"."hypopg_unhide_all_indexes"()';
 
 test('the session is reset on the same connection after a committed call and after a rejected one', async () => {
@@ -97,7 +91,7 @@ test('the session is reset on the same connection after a committed call and aft
   await driver.executeResultSet('SELECT 2', null, false);
   await expect(driver.executeResultSet('SELEC 1', null, true)).rejects.toThrow('syntax error');
 
-  expect(fake.queries.map((q) => q.text).slice(1)).toEqual([
+  expect(fake.log.slice(1)).toEqual([
     'BEGIN',
     'SELECT 2',
     'COMMIT',
@@ -109,31 +103,31 @@ test('the session is reset on the same connection after a committed call and aft
     DISCARD_ALL,
     HYPOPG_RESET_FUNCTIONS,
   ]);
+  expect(fake.resets.map((q) => q.text)).toEqual([
+    DISCARD_ALL,
+    HYPOPG_RESET_FUNCTIONS,
+    DISCARD_ALL,
+    HYPOPG_RESET_FUNCTIONS,
+  ]);
   expect(fake.releases).toEqual([undefined, false, false]);
 });
 
 test('the reset calls the hypopg functions it finds, schema-qualified and quoted, in one statement', async () => {
-  const { fake, driver } = driverFor(({ text }) => [text === HYPOPG_RESET_FUNCTIONS ? HYPO_FUNCTIONS : noRowsResult]);
+  const fake = createFakePool(undefined, { hypopgFunctions: HYPO_FUNCTIONS });
+  const driver = new SqlDriver({ conn: new DbConnPool('postgresql://user:pass@localhost/db', () => fake.pool) });
 
   await driver.executeResultSet('SELECT 2');
 
-  expect(fake.queries.map((q) => q.text).slice(-3)).toEqual([DISCARD_ALL, HYPOPG_RESET_FUNCTIONS, HYPO_CALL]);
+  expect(fake.resets.map((q) => q.text)).toEqual([DISCARD_ALL, HYPOPG_RESET_FUNCTIONS, HYPO_CALL]);
   expect(fake.releases).toEqual([undefined, false]);
 });
 
 test('a failed session reset destroys the connection and keeps the call result', async () => {
-  const { fake, driver } = driverFor(({ text }) => {
-    if (text === 'SELECT 2') {
-      return [rowsResult(TWO_ROWS)];
-    }
-    if (text === HYPOPG_RESET_FUNCTIONS) {
-      return [HYPO_FUNCTIONS];
-    }
-    if (text === HYPO_CALL) {
-      throw databaseError('permission denied for function hypopg_reset', '42501');
-    }
-    return [noRowsResult];
+  const fake = createFakePool(({ text }) => [text === 'SELECT 2' ? rowsResult(TWO_ROWS) : noRowsResult], {
+    hypopgFunctions: HYPO_FUNCTIONS,
+    failReset: true,
   });
+  const driver = new SqlDriver({ conn: new DbConnPool('postgresql://user:pass@localhost/db', () => fake.pool) });
 
   const result = await driver.executeResultSet('SELECT 2', null, true);
 

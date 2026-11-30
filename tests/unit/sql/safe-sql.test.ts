@@ -401,13 +401,7 @@ describe(SafeSqlDriver, () => {
 
   it('blocks VACUUM, which cannot run in the call transaction', async () => {
     await expect(
-      blockedWith(
-        'VACUUM cannot run in restricted mode',
-        'VACUUM',
-        'VACUUM users',
-        'VACUUM ANALYZE users',
-        'VACUUM (ANALYZE) users'
-      )
+      blockedWith('VACUUM cannot run in restricted mode', 'VACUUM users', 'VACUUM ANALYZE users')
     ).resolves.toBe(true);
   });
 

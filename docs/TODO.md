@@ -248,3 +248,11 @@ The `WithClause` branch of `ColumnWalk.walk` (`src/sql/column-collector.ts`) add
 ## 2026-11-30 · Minor · Refactor · The column walk keeps a breadth-first queue only for alias precedence
 
 `ColumnWalk.walk` in `src/sql/column-collector.ts` walks a FIFO queue, and `select()` returns the steps of the fields beside a level so they are reached in breadth-first order. The order no longer reaches the index candidates; it only decides which target-list alias wins when two share a name, and keying aliases by level ("Target-list aliases are shared across query levels") would remove that too. Then the walk can be plain recursion, with `select()` recursing directly.
+
+## 2026-11-30 · Minor · Refactor · Restricted mode allows PREPARE and DEALLOCATE, which it can never use
+
+`PrepareStmt` and `DeallocateStmt` are on the statement allowlist in `src/sql/allowlists.ts`, but `EXECUTE` is not, and the session reset (`DISCARD ALL`) drops a prepared statement after the call, so a statement prepared in restricted mode can never run. Remove both entries, so a refusal says so up front, unless a tool comes to need them.
+
+## 2026-11-30 · Minor · Security · Allowlisted function names reach extension overloads
+
+The function allowlist in `src/sql/allowlists.ts` is checked by name, and the shadow arm of `shadowPrecheck` (`src/sql/shadow-check.ts`) exempts extension members, so an installed extension's function that shares a name with an allowlisted one (`name`, `oid`, `path` and `timezone` are generic examples) is callable, by call syntax or attribute notation, whatever it does. No stock contrib extension is known to ship such a function. Options: exempt only the extensions the server knows, or refuse a non-`pg_catalog` overload of an allowlisted name unless the extension is on a list.

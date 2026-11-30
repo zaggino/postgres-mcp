@@ -4,17 +4,10 @@ export const ALLOWED_STMT_TYPES: ReadonlySet<string> = new Set([
   'VariableShowStmt', // SHOW statements
   'VacuumStmt', // ANALYZE; the validator refuses VACUUM, which cannot run in the call's transaction
   'PrepareStmt', // PREPARE statement (for prepared queries)
-  // ExecuteStmt,  # EXECUTE statement (for prepared queries)
   'DeallocateStmt', // DEALLOCATE statement (for prepared queries)
-  // CopyStmt,  # COPY TO (for exporting query results - will be validated to ensure COPY FROM is not allowed)
-  // DiscardStmt,  # DISCARD (for discarding client-side caches)
   'DeclareCursorStmt', // DECLARE CURSOR (for cursor operations)
   'ClosePortalStmt', // CLOSE (for closing cursors)
   'FetchStmt', // FETCH (for retrieving cursor results)
-  // CheckPointStmt,  # CHECKPOINT (read-only administrative command)
-  // ListenStmt,  # LISTEN (notification system)
-  // UnlistenStmt,  # UNLISTEN (notification system)
-  // VariableSetStmt,  # SET (for session variables - will be validated)
 ]);
 
 export const ALLOWED_FUNCTIONS: ReadonlySet<string> = new Set([
@@ -590,13 +583,8 @@ export const ALLOWED_NODE_TYPES: ReadonlySet<string> = new Set([
   'SubLink',
   'MinMaxExpr',
   'RowExpr',
-  // EXPLAIN components
-  'ExplainStmt',
+  // EXPLAIN and ANALYZE options
   'DefElem',
-  // SHOW components
-  'VariableShowStmt',
-  // ANALYZE components
-  'VacuumStmt',
   'VacuumRelation', // The table and columns of ANALYZE t (a, b)
   // Sorting/grouping
   'SortBy',

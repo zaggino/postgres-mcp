@@ -29,11 +29,7 @@ export function validationError(detail: string, options?: { cause?: unknown }): 
 export interface UsedNames {
   readonly functions: ReadonlySet<string>;
   readonly operators: ReadonlySet<string>;
-  /**
-   * Attribute names off the function allowlist, which Postgres may run as a call to a function of that name. The
-   * precheck refuses each one that names a one-argument function, even when some column has the name: the parser
-   * cannot tell whether the attribute's qualifier is a row or a scalar.
-   */
+  /** Attribute names off the function allowlist, which Postgres may run as a call to a function of that name. */
   readonly unlistedAttributes: ReadonlySet<string>;
 }
 

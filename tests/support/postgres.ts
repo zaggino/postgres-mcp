@@ -10,7 +10,7 @@ import { resetPostgresVersionCache } from '../../src/sql/extension-utils.ts';
 const ALL_VERSIONS = ['15', '16', '17', '18', '19'];
 const POSTGRES_PASSWORD = 'test_password';
 const POSTGRES_DB = 'test_db';
-const CONTEXT_DIR = import.meta.dirname.replace(/[\\/]support$/u, '');
+const CONTEXT_DIR = path.dirname(import.meta.dirname);
 const DOCKERFILE = 'Dockerfile.postgres-hypopg';
 /** Part of the image tag, so a changed Dockerfile builds a new image instead of reusing a cached one. */
 const DOCKERFILE_HASH = createHash('sha256')
@@ -64,6 +64,8 @@ function ensureImage(major: string): Promise<string> {
 export interface PostgresContext {
   /** Connection string of the container for the current PostgreSQL version. */
   connectionString: () => string;
+  /** The PostgreSQL major version under test. */
+  major: number;
 }
 
 /**
@@ -78,6 +80,7 @@ export function describeWithPostgres(name: string, define: (context: PostgresCon
       describe.skip(suiteName, () => {
         define({
           connectionString: () => '',
+          major: Number(version),
         });
       });
       continue;
@@ -120,7 +123,7 @@ export function describeWithPostgres(name: string, define: (context: PostgresCon
         await container?.stop({ timeout: 1 });
       });
 
-      define({ connectionString: () => connectionString });
+      define({ connectionString: () => connectionString, major: Number(version) });
     });
   }
 }

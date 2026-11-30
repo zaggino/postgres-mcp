@@ -68,8 +68,8 @@ function shadowArm(kind: Kind, names: ReadonlySet<string>): Arm {
 /**
  * The attribute arm: a name off the allowlist is refused when a function attribute notation could call has it, in
  * `pg_catalog` or an extension too. A column of that name does not exempt it: Postgres reads `q.f` as a column only
- * when `q` is a row that has one, and as `f(q)` when `q` is a scalar (a column, a function in FROM, or any
- * parenthesised expression), which the parse tree cannot tell apart. An unqualified column name is never a call.
+ * when `q` is a row that has one, and as `f(q)` when `q` is a scalar (a function in FROM, or `(expr).f`), which the
+ * parse tree cannot tell apart. An unqualified column name is never a call.
  */
 function attributeArm(names: ReadonlySet<string>): Arm {
   return {

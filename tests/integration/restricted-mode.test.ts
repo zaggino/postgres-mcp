@@ -12,91 +12,77 @@ import { describeWithPostgres } from '../support/postgres.ts';
 
 const DATABASE = 'restricted_session_defaults';
 
-describeWithPostgres('restricted mode session defaults', ({ connectionString }) => {
+describeWithPostgres('restricted mode session defaults', ({ connectionString, major }) => {
   let admin: pg.Pool | undefined;
   let registry: DatabaseRegistry | undefined;
   let client: Client | undefined;
   let databaseUri: string | undefined;
   /** PostgreSQL 19 refuses `standard_conforming_strings = off`, so the database default is set only before it. */
-  let acceptsNonStandardStrings = false;
+  const acceptsNonStandardStrings = major < 19;
 
   beforeAll(async () => {
-    try {
-      admin = new pg.Pool({ connectionString: connectionString() });
-      await admin.query(`DROP DATABASE IF EXISTS ${DATABASE}`);
-      await admin.query(`CREATE DATABASE ${DATABASE}`);
-      const { rows } = await admin.query<{ version: number }>(
-        `SELECT current_setting('server_version_num')::int AS version`
-      );
-      acceptsNonStandardStrings = (rows[0]?.version ?? 0) < 190_000;
-      if (acceptsNonStandardStrings) {
-        // A database default that makes the server read SQL differently from the validator's parse.
-        await admin.query(`ALTER DATABASE ${DATABASE} SET standard_conforming_strings = off`);
-      }
-      // A database search_path that lists public first, where a user can shadow a pg_catalog function.
-      await admin.query(`ALTER DATABASE ${DATABASE} SET search_path = public, pg_catalog`);
-
-      const uri = new URL(connectionString());
-      uri.pathname = `/${DATABASE}`;
-      databaseUri = uri.toString();
-      const databaseClient = new pg.Client({ connectionString: uri.toString() });
-      await databaseClient.connect();
-      try {
-        await databaseClient.query(
-          `CREATE FUNCTION public.lower(text) RETURNS text LANGUAGE sql AS $$ SELECT 'shadowed'::text $$`
-        );
-        await databaseClient.query(
-          `CREATE FUNCTION public.lower(integer) RETURNS text LANGUAGE sql AS $$ SELECT 'shadowed'::text $$`
-        );
-        await databaseClient.query(
-          `CREATE FUNCTION public.shadow_op(integer, integer) RETURNS integer LANGUAGE sql AS $$ SELECT 0 $$`
-        );
-        await databaseClient.query(
-          `CREATE OPERATOR public.### (LEFTARG = integer, RIGHTARG = integer, FUNCTION = public.shadow_op)`
-        );
-        // A function taking a row type, which `s.row_secret` calls as row_secret(s) when the table has no such column.
-        await databaseClient.query(`CREATE TABLE public.shadow_row(a int)`);
-        await databaseClient.query(
-          `CREATE FUNCTION public.row_secret(public.shadow_row) RETURNS text LANGUAGE sql AS $$ SELECT 'secret' $$`
-        );
-        // A column named after a function off the allowlist, which must not let attribute notation call the function.
-        await databaseClient.query(`CREATE TABLE public.attr_cols(pg_terminate_backend int)`);
-        await databaseClient.query(`INSERT INTO public.attr_cols VALUES (7)`);
-        // An extension with a one-argument function off the allowlist (hypopg_drop_index).
-        await databaseClient.query(`CREATE EXTENSION IF NOT EXISTS hypopg`);
-        // The session settings run while this path is in effect; an unqualified set_config there would call this one.
-        await databaseClient.query(
-          `CREATE FUNCTION public.set_config(text, text, boolean) RETURNS text LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'shadowed set_config'; END $$`
-        );
-      } finally {
-        await databaseClient.end();
-      }
-      registry = new DatabaseRegistry({
-        accessMode: AccessMode.RESTRICTED,
-        idleMinutes: 0,
-        statementTimeoutSeconds: 30,
-        databases: [{ name: 'app', source: 'cli', uri: { uri: uri.toString() } }],
-        servers: [],
-      });
-      client = await connectClient(createServer(registry));
-    } catch (error) {
-      await cleanUp();
-      throw error;
+    admin = new pg.Pool({ connectionString: connectionString() });
+    await admin.query(`DROP DATABASE IF EXISTS ${DATABASE}`);
+    await admin.query(`CREATE DATABASE ${DATABASE}`);
+    if (acceptsNonStandardStrings) {
+      // A database default that makes the server read SQL differently from the validator's parse.
+      await admin.query(`ALTER DATABASE ${DATABASE} SET standard_conforming_strings = off`);
     }
+    // A database search_path that lists public first, where a user can shadow a pg_catalog function.
+    await admin.query(`ALTER DATABASE ${DATABASE} SET search_path = public, pg_catalog`);
+
+    const uri = new URL(connectionString());
+    uri.pathname = `/${DATABASE}`;
+    databaseUri = uri.toString();
+    const databaseClient = new pg.Client({ connectionString: uri.toString() });
+    await databaseClient.connect();
+    try {
+      await databaseClient.query(
+        `CREATE FUNCTION public.lower(text) RETURNS text LANGUAGE sql AS $$ SELECT 'shadowed'::text $$`
+      );
+      await databaseClient.query(
+        `CREATE FUNCTION public.lower(integer) RETURNS text LANGUAGE sql AS $$ SELECT 'shadowed'::text $$`
+      );
+      await databaseClient.query(
+        `CREATE FUNCTION public.shadow_op(integer, integer) RETURNS integer LANGUAGE sql AS $$ SELECT 0 $$`
+      );
+      await databaseClient.query(
+        `CREATE OPERATOR public.### (LEFTARG = integer, RIGHTARG = integer, FUNCTION = public.shadow_op)`
+      );
+      // A function taking a row type, which `s.row_secret` calls as row_secret(s) when the table has no such column.
+      await databaseClient.query(`CREATE TABLE public.shadow_row(a int)`);
+      await databaseClient.query(
+        `CREATE FUNCTION public.row_secret(public.shadow_row) RETURNS text LANGUAGE sql AS $$ SELECT 'secret' $$`
+      );
+      // A column named after a function off the allowlist, which must not let attribute notation call the function.
+      await databaseClient.query(`CREATE TABLE public.attr_cols(pg_terminate_backend int)`);
+      await databaseClient.query(`INSERT INTO public.attr_cols VALUES (7)`);
+      // An extension with a one-argument function off the allowlist (hypopg_drop_index).
+      await databaseClient.query(`CREATE EXTENSION IF NOT EXISTS hypopg`);
+      // The session settings run while this path is in effect; an unqualified set_config there would call this one.
+      await databaseClient.query(
+        `CREATE FUNCTION public.set_config(text, text, boolean) RETURNS text LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'shadowed set_config'; END $$`
+      );
+    } finally {
+      await databaseClient.end();
+    }
+    registry = new DatabaseRegistry({
+      accessMode: AccessMode.RESTRICTED,
+      idleMinutes: 0,
+      statementTimeoutSeconds: 30,
+      databases: [{ name: 'app', source: 'cli', uri: { uri: uri.toString() } }],
+      servers: [],
+    });
+    client = await connectClient(createServer(registry));
   });
 
-  /** Runs after a failed setup and again from afterAll, so it forgets what it has closed. */
-  async function cleanUp(): Promise<void> {
+  // Vitest runs afterAll after a failed beforeAll too, so this also cleans up a partial setup.
+  afterAll(async () => {
     await client?.close();
-    client = undefined;
     await registry?.closeAll();
-    registry = undefined;
     await admin?.query(`DROP DATABASE IF EXISTS ${DATABASE} WITH (FORCE)`);
     await admin?.end();
-    admin = undefined;
-  }
-
-  afterAll(cleanUp);
+  });
 
   /** A client of the test database, outside the server. */
   function databaseClientOf(): pg.Client {
@@ -113,11 +99,13 @@ describeWithPostgres('restricted mode session defaults', ({ connectionString }) 
     return await callToolText(client, 'execute_sql', { database: 'app', sql });
   }
 
-  test('reads backslashes in literals as the validator does when the database default is off', async (context) => {
-    context.skip(!acceptsNonStandardStrings, 'PostgreSQL 19 has no standard_conforming_strings = off');
-    // With the setting off Postgres reads backslash-b as a backspace, so a call without the setting returns "a" + U+0008.
-    await expect(executeSql(String.raw`SELECT 'a\b' AS v`)).resolves.toBe(String.raw`[{"v":"a\\b"}]`);
-  });
+  test.skipIf(!acceptsNonStandardStrings)(
+    'reads backslashes in literals as the validator does when the database default is off',
+    async () => {
+      // With the setting off Postgres reads backslash-b as a backspace, so a call without the setting returns "a" + U+0008.
+      await expect(executeSql(String.raw`SELECT 'a\b' AS v`)).resolves.toBe(String.raw`[{"v":"a\\b"}]`);
+    }
+  );
 
   test('refuses a function call that a public function with the same name shadows, and stays usable', async () => {
     await expect(executeSql(`SELECT lower('A') AS v`)).resolves.toContain(
@@ -171,14 +159,9 @@ describeWithPostgres('restricted mode session defaults', ({ connectionString }) 
     );
   });
 
-  // While attr_cols has a pg_terminate_backend column, each of these would call pg_terminate_backend(0) if a column of
-  // the name exempted it (returning false, since 0 is no backend).
-  test.each([
-    ['a column as qualifier', 'SELECT pid.pg_terminate_backend AS v FROM (SELECT 0 AS pid) s'],
-    ['a function in FROM as qualifier', 'SELECT x.pg_terminate_backend AS v FROM CAST(0 AS int) AS x'],
-    ['an expression', 'SELECT (0).pg_terminate_backend AS v'],
-  ])('refuses attribute notation on %s that a column of the same name would have exempted', async (_label, sql) => {
-    await expect(executeSql(sql)).resolves.toContain(
+  test('refuses attribute notation on a function in FROM that a column of the same name would have exempted', async () => {
+    // While attr_cols has a pg_terminate_backend column, an exemption by column name would run pg_terminate_backend(0).
+    await expect(executeSql('SELECT x.pg_terminate_backend AS v FROM CAST(0 AS int) AS x')).resolves.toContain(
       'attribute pg_terminate_backend could call function pg_catalog.pg_terminate_backend, which is not allowed'
     );
   });

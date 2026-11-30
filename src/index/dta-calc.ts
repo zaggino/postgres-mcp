@@ -1,4 +1,4 @@
-import { addColumn } from '../sql/catalog-columns.ts';
+import { mergeColumns } from '../sql/catalog-columns.ts';
 import * as cell from '../sql/cells.ts';
 import type { ColumnUsage } from '../sql/column-collector.ts';
 import { collectColumns } from '../sql/column-collector.ts';
@@ -86,6 +86,26 @@ function countColumnUsage(usages: readonly ColumnUsage[]): Map<string, Map<strin
     }
   }
   return tableColumnsUsage;
+}
+
+/**
+ * The column order of a table's index candidates; each column set is generated in this one order. The columns a filter
+ * compares for equality come first, because an index can lead with them, then the other filter columns (ranges, say),
+ * then the rest, which an index serves only after the filter columns (ORDER BY columns; columns used nowhere in a
+ * condition are dropped with their candidates later). Names order each group.
+ */
+function orderIndexColumns(
+  columns: readonly string[],
+  equalities: ReadonlySet<string>,
+  filters: ReadonlySet<string>
+): string[] {
+  const rank = (column: string): number => {
+    if (equalities.has(column)) {
+      return 0;
+    }
+    return filters.has(column) ? 1 : 2;
+  };
+  return columns.toSorted((a, b) => rank(a) - rank(b) || (a < b ? -1 : Number(a > b)));
 }
 
 /** A column of a candidate table; avgWidth is null when pg_stats has no statistics for it. */
@@ -212,11 +232,18 @@ export class DatabaseTuningAdvisor extends IndexTuningBase {
       usages.push(await collectColumns(stmt, this.catalogColumns));
     }
     const tableColumnsUsage = countColumnUsage(usages);
+    const filterColumns = mergeColumns(usages.map((usage) => usage.filters));
+    const equalityColumns = mergeColumns(usages.map((usage) => usage.equalities));
 
-    // Filter out columns that appear in fewer than minColumnUsage queries
+    // Filter out columns that appear in fewer than minColumnUsage queries, and order the rest. A column is an equality
+    // or a filter when any query of the workload uses it as one.
     const tableColumns = new Map<string, string[]>();
     for (const [tbl, usageMap] of tableColumnsUsage) {
-      const keptCols = [...usageMap].filter(([, usage]) => usage >= this.minColumnUsage).map(([column]) => column);
+      const keptCols = orderIndexColumns(
+        [...usageMap].filter(([, usage]) => usage >= this.minColumnUsage).map(([column]) => column),
+        equalityColumns.get(tbl) ?? new Set(),
+        filterColumns.get(tbl) ?? new Set()
+      );
       if (keptCols.length > 0) {
         tableColumns.set(tbl, keptCols);
       }
@@ -372,15 +399,7 @@ export class DatabaseTuningAdvisor extends IndexTuningBase {
     }
 
     // Columns used in conditions across all queries, by table
-    const conditionColumns = new Map<string, Set<string>>();
-
-    for (const { conditions } of usages) {
-      for (const [table, cols] of conditions) {
-        for (const col of cols) {
-          addColumn(conditionColumns, table, col);
-        }
-      }
-    }
+    const conditionColumns = mergeColumns(usages.map((usage) => usage.conditions));
 
     // Keep only candidates where all columns are used in conditions
     return candidates.filter((candidate) => {

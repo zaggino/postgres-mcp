@@ -110,13 +110,22 @@ export interface ColumnUsage {
   readonly used: Map<string, Set<string>>;
   /** The columns its WHERE, JOIN, HAVING and ORDER BY conditions read. */
   readonly conditions: Map<string, Set<string>>;
+  /** The columns its WHERE, JOIN and HAVING conditions read: the conditions without ORDER BY. */
+  readonly filters: Map<string, Set<string>>;
+  /** The filter columns compared directly with `=`, `IN` or `= ANY` (`comparesForEquality`): an index can lead with them. */
+  readonly equalities: Map<string, Set<string>>;
 }
 
 /** The columns of one statement, collected in one walk and resolved through `catalog`. */
 export async function collectColumns(stmt: AstNode, catalog: CatalogColumns): Promise<ColumnUsage> {
   const walk = new ColumnWalk();
   walk.statement(stmt);
-  return { used: await catalog.resolve(walk.used), conditions: await catalog.resolve(walk.conditions) };
+  return {
+    used: await catalog.resolve(walk.used),
+    conditions: await catalog.resolve(walk.conditions),
+    filters: await catalog.resolve(walk.filters),
+    equalities: await catalog.resolve(walk.equalities),
+  };
 }
 
 /** Columns a walk found, before the catalog places the unqualified ones: the mutable form of `FoundColumns`. */
@@ -163,6 +172,23 @@ const NESTED_ONLY_FIELDS: ReadonlySet<string> = new Set([
   'rarg',
 ]);
 
+/**
+ * Whether a node compares its operands for equality: `=`, `IN` or `= ANY`, over a list, an array or a subquery. Every
+ * column operand counts, those of an IN list included (`a IN (b, c)` compares `b` and `c` with `a`).
+ */
+function comparesForEquality(node: AstNode): boolean {
+  if (node.is('SubLink')) {
+    const operator = node.strings('operName').at(-1);
+    return node.string('subLinkType') === 'ANY_SUBLINK' && (operator === undefined || operator === '=');
+  }
+  const kind = node.string('kind');
+  return (
+    node.is('A_Expr') &&
+    (kind === 'AEXPR_OP' || kind === 'AEXPR_IN' || kind === 'AEXPR_OP_ANY') &&
+    node.strings('name').at(-1) === '='
+  );
+}
+
 /** One step per node of `nodes`, skipping absent ones. */
 function stepsAt(
   level: Level,
@@ -175,14 +201,16 @@ function stepsAt(
 
 /**
  * One recursive walk over a statement. Each SelectStmt is walked once, with the scopes of the levels around it; its
- * WHERE, JOIN, HAVING and ORDER BY count as conditions, and its select list, other FROM content, GROUP BY, DISTINCT and
- * WINDOW as used only. Each clause is walked breadth-first, which decides the order columns are found in (and so the
- * column order of index candidates). Target-list aliases are kept by name for the whole statement, the latest one
- * winning.
+ * WHERE, JOIN, HAVING and ORDER BY count as conditions (all but ORDER BY also as filters), and its select list, other
+ * FROM content, GROUP BY, DISTINCT and WINDOW as used only. A column a filter compares for equality
+ * (`comparesForEquality`) is also an equality. Each clause is walked breadth-first; the order matters only for
+ * target-list aliases, which are kept by name for the whole statement, the latest one winning.
  */
 class ColumnWalk {
   readonly used: Found = { columns: new Map(), unresolved: [] };
   readonly conditions: Found = { columns: new Map(), unresolved: [] };
+  readonly filters: Found = { columns: new Map(), unresolved: [] };
+  readonly equalities: Found = { columns: new Map(), unresolved: [] };
   private readonly aliases = new Map<string, ColumnAlias>();
   /** The aliases being expanded, so an alias whose expression names itself is not expanded again. */
   private readonly expanding = new Set<ColumnAlias>();
@@ -209,11 +237,16 @@ class ColumnWalk {
       } else if (node.is('ColumnRef')) {
         this.columnRef(node, step.level, sinks);
       } else if (node.is('JoinExpr')) {
-        // The ON condition of a join is a condition; the joined items are not.
+        // The ON condition of a join is a condition and a filter; the joined items are not.
         queue.push(
           ...stepsAt(step.level, [node.node('larg'), node.node('rarg')], sinks, step.used),
-          ...stepsAt(step.level, [node.node('quals')], [...sinks, this.conditions], step.used)
+          ...stepsAt(step.level, [node.node('quals')], [...sinks, this.conditions, this.filters], step.used)
         );
+      } else if (sinks.includes(this.filters) && comparesForEquality(node)) {
+        // Only a column that is itself an operand is compared for equality, not one inside an operand's expression.
+        for (const child of node.children()) {
+          queue.push({ ...step, node: child, sinks: child.is('ColumnRef') ? [...sinks, this.equalities] : sinks });
+        }
       } else if (node.is('WithClause')) {
         // A CTE body sees the levels around the WITH; in a non-recursive WITH, only the CTEs defined before it.
         const ctes = node.nodes('ctes');
@@ -239,6 +272,7 @@ class ColumnWalk {
     const depth = level.scopes.length;
     const plain = used ? [this.used] : [];
     const condition = [...plain, this.conditions];
+    const filter = [...condition, this.filters];
     const steps = (nodes: readonly (AstNode | undefined)[], sinks: readonly Found[]): Step[] =>
       stepsAt(level, nodes, sinks, used);
 
@@ -252,14 +286,14 @@ class ColumnWalk {
     for (const target of select.nodes('targetList')) {
       this.walk(steps([target.node('val')], plain));
     }
-    this.walk(steps([select.node('whereClause')], condition));
+    this.walk(steps([select.node('whereClause')], filter));
     for (const item of select.nodes('fromClause')) {
       this.walk(steps([item], plain));
     }
     for (const clause of ['groupClause', 'distinctClause', 'windowClause']) {
       this.walk(steps(select.nodes(clause), plain));
     }
-    this.walk(steps([select.node('havingClause')], condition));
+    this.walk(steps([select.node('havingClause')], filter));
     for (const sortItem of select.nodes('sortClause')) {
       const node = sortItem.node('node');
       const alias = node?.is('ColumnRef') ? this.aliasNamed(node) : undefined;
@@ -283,7 +317,7 @@ class ColumnWalk {
 
   /**
    * A column reference. A single name that is a target-list alias is no column: in a condition of the level that
-   * defines it, its expression counts as a condition instead.
+   * defines it, its expression counts as a condition (and a filter, in one) instead.
    */
   private columnRef(node: AstNode, level: Level, sinks: readonly Found[]): void {
     // A column outside every SelectStmt (in an UPDATE, say) is not collected.
@@ -297,7 +331,9 @@ class ColumnWalk {
       const alias = this.aliases.get(first);
       if (alias) {
         if (sinks.includes(this.conditions) && alias.depth === level.scopes.length) {
-          this.expandAlias(alias, stepsAt(level, [alias.node], [this.conditions], false));
+          // The expression an alias names is no operand of the comparison around the alias.
+          const conditionSinks = sinks.filter((found) => found !== this.used && found !== this.equalities);
+          this.expandAlias(alias, stepsAt(level, [alias.node], conditionSinks, false));
         }
         return;
       }

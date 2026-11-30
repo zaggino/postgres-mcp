@@ -249,10 +249,6 @@ The precheck (`shadowPrecheck` in `src/sql/shadow-check.ts`, run by `ClientExecu
 
 The `WithClause` branch of `ColumnWalk.walk` (`src/sql/column-collector.ts`) adds the CTE names only to the levels of the CTE bodies, so in `WITH c AS (...) INSERT INTO t SELECT x FROM c` the SELECT is walked with no CTE names visible and `c` counts as a table. A WITH on an INSERT, UPDATE, DELETE or MERGE should make its names visible to the whole statement.
 
-## 2026-11-30 · Minor · Bug · Advisor candidates can lead with an ORDER BY-only column
-
-`generateCandidates` in `src/index/dta-calc.ts` generates each column set once, in the order `countColumnUsage` first met the columns in the query walk (`src/sql/column-collector.ts`), ORDER BY columns included. When a sort column is met before a filter column, `(sort_col, filter_col)` is the only candidate for that set, so the order that serves the filter is never evaluated. Upstream's [crystaldba/postgres-mcp#261](https://github.com/crystaldba/postgres-mcp/pull/261) puts WHERE, JOIN and HAVING columns first, ORDER BY-only columns last, then orders by name.
-
 ## 2026-11-30 · Minor · Tests · The test image builds HypoPG from its default branch
 
 `tests/Dockerfile.postgres-hypopg` clones HypoPG's default branch, so a HypoPG change can break or change the integration tests with no change here. Pin it to a release tag, as upstream did in [crystaldba/postgres-mcp#262](https://github.com/crystaldba/postgres-mcp/pull/262).
@@ -268,3 +264,19 @@ The attribute arm of `shadowPrecheck` (`src/sql/shadow-check.ts`) lets an attrib
 ## 2026-11-30 · Minor · Performance · The session reset adds two round trips to every call
 
 `executeWithClient` (`src/sql/sql-driver.ts`) resets the session (`src/sql/session.ts`) on every connection that goes back to the pool: `DISCARD ALL`, which cannot share a message, and the hypopg function lookup, plus a third statement calling hypopg's functions when the extension is installed. That is two or three more round trips per call on top of the session settings, BEGIN and COMMIT, and the statements appear in `pg_stat_statements` (and so in `get_top_queries`) with a call count equal to the server's. Folding the settings into the reset's message, or skipping the lookup with a per-pool flag invalidated by `CREATE`/`DROP EXTENSION`, would cut that. The reset could also leave the call's latency entirely by releasing the client from a non-awaited `resetSession(client).then((ok) => client.release(!ok))`, the connection staying checked out until the reset finishes.
+
+## 2026-11-30 · Minor · Feature · Advisor candidates are generated in one column order per set
+
+`generateCandidates` in `src/index/dta-calc.ts` generates each column set in one order (`orderIndexColumns`): columns compared for equality, then other filter columns, then ORDER BY-only columns, by name within each group. The groups are workload-wide: a column leads as an equality when any query compares it for one, even if the heaviest query uses it as a range. Two columns of the same group are ordered by name, not by selectivity. Ordering by per-query weight or `pg_stats` selectivity, or evaluating more than one order per set, would let the advisor find better leading columns.
+
+## 2026-11-30 · Minor · Refactor · The column collector models one column role as four parallel sinks
+
+`ColumnWalk` in `src/sql/column-collector.ts` records columns into four `Found` sinks (`used`, `conditions`, `filters`, `equalities`), although equalities are a subset of filters, which are a subset of conditions. The walk asks which clause it is in by sink identity (`sinks.includes(this.filters)`), alias expansion drops sinks by a deny-list that a new sink must be added to, `collectColumns` resolves the same names through the catalog four times, and `generateCandidates` in `src/index/dta-calc.ts` merges the sets back and rebuilds the order in `orderIndexColumns`. Record one role per column instead (equality, filter, sort, used; strongest wins), clamp equality to filter in alias expansion, resolve once, and rank by lookup. An alias expanded with `used: false` can yield a condition column that is not in `used`; keep `used` as a separate flag if that must survive.
+
+## 2026-11-30 · Minor · Refactor · Advisor candidates are generated from columns no condition uses
+
+`generateCandidates` in `src/index/dta-calc.ts` builds every combination of a table's used columns and only then drops, in `filterCandidatesByQueryConditions`, each candidate with a column outside the conditions. Keeping only condition columns before `combinations` gives the same candidates without the wasted ones, and reduces `filterCandidatesByQueryConditions` (called directly by a test in `tests/unit/index/dta-calc.test.ts`) to that predicate.
+
+## 2026-11-30 · Minor · Refactor · The column walk keeps a breadth-first queue only for alias precedence
+
+`ColumnWalk.walk` in `src/sql/column-collector.ts` walks a FIFO queue, and `select()` returns the steps of the fields beside a level so they are reached in breadth-first order. The order no longer reaches the index candidates; it only decides which target-list alias wins when two share a name, and keying aliases by level ("Target-list aliases are shared across query levels") would remove that too. Then the walk can be plain recursion, with `select()` recursing directly.

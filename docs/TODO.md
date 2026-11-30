@@ -249,10 +249,6 @@ The precheck (`shadowPrecheck` in `src/sql/shadow-check.ts`, run by `ClientExecu
 
 The `WithClause` branch of `ColumnWalk.walk` (`src/sql/column-collector.ts`) adds the CTE names only to the levels of the CTE bodies, so in `WITH c AS (...) INSERT INTO t SELECT x FROM c` the SELECT is walked with no CTE names visible and `c` counts as a table. A WITH on an INSERT, UPDATE, DELETE or MERGE should make its names visible to the whole statement.
 
-## 2026-11-30 · Major · Bug · The advisor's greedy pick depends on candidate order
-
-The greedy search in `DatabaseTuningAdvisor` (`src/index/dta-calc.ts`) accepts a candidate only when its objective is below both the current configuration's and the best candidate's so far in the round, and its time improvement strictly exceeds that candidate's (`testObjective < bestObjective && timeImprovement > bestTimeImprovement`). Once a smaller index is picked, its objective becomes the bar, so a later candidate with a larger time improvement but a larger index is rejected. On equal improvement the first candidate wins rather than the smaller index, and candidates are visited in generation order. The result is stable for a given workload but changes with the order of its queries and can miss the better index. Upstream fixed the same logic in [crystaldba/postgres-mcp#261](https://github.com/crystaldba/postgres-mcp/pull/261): candidates are visited in sorted order, a pick must improve on the current configuration, and ties go to the lower objective.
-
 ## 2026-11-30 · Minor · Bug · Advisor candidates can lead with an ORDER BY-only column
 
 `generateCandidates` in `src/index/dta-calc.ts` generates each column set once, in the order `countColumnUsage` first met the columns in the query walk (`src/sql/column-collector.ts`), ORDER BY columns included. When a sort column is met before a filter column, `(sort_col, filter_col)` is the only candidate for that set, so the order that serves the filter is never evaluated. Upstream's [crystaldba/postgres-mcp#261](https://github.com/crystaldba/postgres-mcp/pull/261) puts WHERE, JOIN and HAVING columns first, ORDER BY-only columns last, then orders by name.

@@ -8,6 +8,7 @@ import { DatabaseTuningAdvisor } from '../../src/index/dta-calc.ts';
 import type { WorkloadQuery as AdvisorWorkloadQuery } from '../../src/index/index-opt-base.ts';
 import { IndexTuningResult } from '../../src/index/index-opt-base.ts';
 import { SqlBindParams } from '../../src/sql/bind-params.ts';
+import { CatalogColumns } from '../../src/sql/catalog-columns.ts';
 import * as cell from '../../src/sql/cells.ts';
 import { SafeSqlDriver, queryRows } from '../../src/sql/safe-sql.ts';
 import { SqlDriver } from '../../src/sql/sql-driver.ts';
@@ -1245,7 +1246,7 @@ describeWithPostgres('database tuning advisor', (postgres) => {
       const expected = { cc_users: ['id', 'name'], cc_orders: ['total', 'user_id'] };
 
       for (const driver of [sqlDriver, new SafeSqlDriver(sqlDriver)]) {
-        const columns = await new SqlBindParams(driver).extractColumns(sql);
+        const columns = await new SqlBindParams(driver, new CatalogColumns(driver)).extractColumns(sql);
         expect(Object.fromEntries([...columns].map(([table, cols]) => [table, [...cols].sort()]))).toEqual(expected);
       }
     } finally {

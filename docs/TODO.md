@@ -217,13 +217,9 @@ In unrestricted mode, SQL that ends its own transaction (`COMMIT; SELECT ...`) h
 
 The `replace parameters` tests in `tests/unit/index/dta-calc.test.ts` spy on `extractStmtColumns`/`identifyParameterColumn`/`getColumnStatistics` and hand-build `ColumnStats`; move them to `tests/unit/sql/bind-params.test.ts` on the `statsDriver` seam and make those methods private.
 
-## 2026-11-29 · Major · Refactor · Column collectors patch the visitor instead of walking scopes
-
-Both collectors (`src/sql/column-collector.ts`, `src/index/condition-column-collector.ts`) subclass the always-descending `Visitor` and hand-walk clauses, so each SelectStmt is processed 2^depth times and the code needs `inNestedSelect` guards, the two-lookup `CteVisibility`, the `addUnresolved` dedupe and per-visit query levels. The two collectors are one algorithm with different clause lists, and callers must merge `columns` with `unresolved` and resolve them (`SqlBindParams.extractStmtColumns` vs inline in `dta-calc.ts`); `SqlBindParams`'s default `CatalogColumns` forfeits the shared cache. Remedy: one recursive collector with a parent scope chain, parameterised by a clause list, behind one `collectColumns(stmt, clauses, catalog)` entry point with a required `CatalogColumns`; one walk could feed both `countColumnUsage` and `filterCandidatesByQueryConditions`.
-
 ## 2026-11-29 · Minor · Bug · Target-list aliases are shared across query levels
 
-The alias map is keyed by name only and a subquery is visited at different levels by different walks, so in `SELECT a AS x FROM t WHERE k IN (SELECT b AS x FROM u) ORDER BY x` the inner `x` overwrites the outer before ORDER BY, and `ConditionColumnCollector` drops `a`.
+The target-list alias map of `ColumnWalk` (`src/sql/column-collector.ts`) is keyed by name only for the whole statement, so in `SELECT a AS x FROM t WHERE k IN (SELECT b AS x FROM u) ORDER BY x` the inner `x` overwrites the outer before ORDER BY, and the condition columns drop `a`. Any subquery walked before a clause has its aliases recorded first: a select-list subquery's before the outer WHERE (`SELECT a, (SELECT max(b) AS a FROM u) FROM t WHERE a = 1` loses `t.a` as a condition), a FROM subquery's before the outer HAVING and ORDER BY (`SELECT * FROM (SELECT a AS x FROM t) s ORDER BY x`). Keying aliases by the level that defines them also removes the ORDER BY special case and `aliasNamed` in `ColumnWalk`, and the step that expands an alias without recording it as used.
 
 ## 2026-11-29 · Minor · Bug · Unqualified outer columns in a correlated subquery are dropped
 
@@ -231,15 +227,11 @@ An unqualified column inside a subquery gets only the subquery's tables as candi
 
 ## 2026-11-29 · Minor · Bug · A scope's tables include those of its FROM subqueries
 
-`scopeOf` walks FROM items with the unbounded `TableAliasVisitor`, so `FROM (SELECT … FROM inner_t) d JOIN t` lists `inner_t` as a candidate for outer unqualified columns, and a nested WITH's names apply to every RangeVar visited later in that walk.
+`scopeOf` walks FROM items with the unbounded `TableAliasVisitor`, so `FROM (SELECT … FROM inner_t) d JOIN t` lists `inner_t` as a candidate for outer unqualified columns, and a nested WITH's names apply to every RangeVar visited later in that walk. Remedy: replace `TableAliasVisitor` with a function over the FROM items that stops at `RangeSubselect` and `SelectStmt`; it is the last `Visitor` subclass, so `Visitor` could go too.
 
 ## 2026-11-29 · Minor · Bug · The catalog column lookup keys tables by bare name
 
 Collectors drop the schema, so two tables of the same name in different schemas are conflated, and a table outside `search_path` is unknown to `CatalogColumns` (handled only by the single-candidate fallback).
-
-## 2026-11-29 · Minor · Tests · Condition column collector lacks scope tests
-
-`ConditionColumnCollector` (`src/index/condition-column-collector.ts`) has no unit test for three scope cases that `ColumnCollector` covers: a condition on a FROM-subquery alias or WITH name (`WHERE s.id > 5`) must not create a phantom table, a condition column after a subquery in the same scope must still be collected, and a WITH name used inside a nested subquery or shadowing a real table must resolve as in Postgres. A regression in its own scope handling would go unnoticed. Moot if the collectors are merged into one scope-chain walk.
 
 ## 2026-11-30 · Minor · Security · Restricted mode does not check casts to user-defined types or domain constraints
 
@@ -256,3 +248,15 @@ The precheck (`shadowPrecheck` in `src/sql/shadow-check.ts`, run by `ClientExecu
 ## 2026-11-30 · Minor · Security · Restricted mode allows NOTIFY
 
 `NotifyStmt` is on the statement and node allowlists in `src/sql/allowlists.ts`, and Postgres allows `NOTIFY` in a read-only transaction, so an agent in restricted mode can send a notification on any channel to sessions that `LISTEN` on it. It is harmless unless an application acts on notifications. Remove it from the allowlists unless a tool needs it.
+
+## 2026-11-30 · Minor · Bug · A target-list alias named after a column hides that column
+
+`ColumnWalk.columnRef` (`src/sql/column-collector.ts`) skips every single-name reference that matches a target-list alias, in any clause, so `SELECT lower(name) AS name FROM users` and `SELECT id AS id FROM t WHERE id = 1` never record `name` or `id` as used or as a condition, and the advisor cannot propose an index on them. Postgres resolves such a name as the input column everywhere except ORDER BY (and GROUP BY when no column matches); only those clauses should treat it as an alias.
+
+## 2026-11-30 · Minor · Bug · A non-LATERAL FROM subquery resolves qualifiers against its sibling FROM items
+
+`ColumnWalk.select` (`src/sql/column-collector.ts`) walks a FROM subquery with the enclosing level's scope on the chain, so a qualifier inside it can resolve to a sibling FROM item: in `SELECT (SELECT 1 FROM (SELECT t.f FROM v) z, u t) FROM t`, `t.f` is credited to `u`. Postgres lets only a LATERAL subquery see its siblings; a non-LATERAL one should see the levels around the FROM but not the FROM itself.
+
+## 2026-11-30 · Minor · Bug · A WITH on a data-modifying statement is invisible to its SELECT
+
+The `WithClause` branch of `ColumnWalk.walk` (`src/sql/column-collector.ts`) adds the CTE names only to the levels of the CTE bodies, so in `WITH c AS (...) INSERT INTO t SELECT x FROM c` the SELECT is walked with no CTE names visible and `c` counts as a table. A WITH on an INSERT, UPDATE, DELETE or MERGE should make its names visible to the whole statement.

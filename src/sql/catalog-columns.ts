@@ -1,8 +1,6 @@
 import { errorMessage } from '../errors.ts';
 import { log } from '../log.ts';
 import * as cell from './cells.ts';
-import type { UnresolvedColumn } from './column-collector.ts';
-import { addColumn } from './column-collector.ts';
 import type { SqlExecutor } from './safe-sql.ts';
 import { SafeSqlDriver } from './safe-sql.ts';
 
@@ -15,6 +13,28 @@ const COLUMNS_QUERY: Sql = `
   JOIN pg_catalog.pg_attribute a ON a.attrelid = c.oid
   WHERE c.relname = ANY({}) AND a.attnum > 0 AND NOT a.attisdropped AND pg_catalog.pg_table_is_visible(c.oid)
 `;
+
+/** Adds `column` to the set of `table` in a by-table column map. */
+export function addColumn(columns: Map<string, Set<string>>, table: string, column: string): void {
+  let set = columns.get(table);
+  if (!set) {
+    set = new Set<string>();
+    columns.set(table, set);
+  }
+  set.add(column);
+}
+
+/** An unqualified column and the tables of the scope it appears in, one of which owns it; the catalog says which. */
+export interface UnresolvedColumn {
+  readonly column: string;
+  readonly tables: readonly string[];
+}
+
+/** Columns found in a statement: the qualified ones by table, and the unqualified ones the catalog places. */
+export interface FoundColumns {
+  readonly columns: ReadonlyMap<string, ReadonlySet<string>>;
+  readonly unresolved: readonly UnresolvedColumn[];
+}
 
 /**
  * Resolves the unqualified columns a collector could not place, against the columns the catalog says each candidate
@@ -32,14 +52,11 @@ export class CatalogColumns {
   }
 
   /**
-   * The `columns` map plus each unresolved column added to every candidate table that has it. A column no candidate
+   * The found `columns` plus each unresolved column added to every candidate table that has it. A column no candidate
    * table has (an output column of a derived table, say) is dropped, unless exactly one candidate has unknown columns
    * (a table the catalog does not show, or a catalog that cannot be read): it gets the column.
    */
-  async resolve(
-    columns: ReadonlyMap<string, ReadonlySet<string>>,
-    unresolved: readonly UnresolvedColumn[]
-  ): Promise<Map<string, Set<string>>> {
+  async resolve({ columns, unresolved }: FoundColumns): Promise<Map<string, Set<string>>> {
     const resolved = new Map<string, Set<string>>();
     for (const [table, names] of columns) {
       for (const name of names) {

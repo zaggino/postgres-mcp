@@ -2,6 +2,8 @@
 
 postgres-mcp is a fork of [crystaldba/postgres-mcp](https://github.com/crystaldba/postgres-mcp) (Postgres MCP Pro), forked at commit `8637996`. The fork no longer tracks upstream and fixes inherited defects as it finds them.
 
+Upstream reviewed through commit `03c9b31` (2026-11-30). New upstream commits are reviewed with the `upstream-sync` skill (`.claude/skills/upstream-sync/SKILL.md`), which records the ones that apply here in [TODO.md](TODO.md).
+
 This page lists every change since the fork that someone moving from upstream would notice, with the pull request that made it, oldest first: new features, changes to inherited behaviour, and fixes of bugs upstream has too. Refactors and other changes with no visible effect are left out, and so are fixes of bugs in code upstream does not have.
 
 - [#1](https://github.com/zaggino/postgres-mcp/pull/1): TypeScript on Node.js 26+ instead of Python.
@@ -10,7 +12,6 @@ This page lists every change since the fork that someone moving from upstream wo
 - [#1](https://github.com/zaggino/postgres-mcp/pull/1): The experimental LLM index tuning method (`method="llm"`) is not included.
 - [#1](https://github.com/zaggino/postgres-mcp/pull/1): SQL is parsed with the PostgreSQL 18 grammar (`libpg-query`) instead of the PostgreSQL 17 grammar (pglast).
 - [#1](https://github.com/zaggino/postgres-mcp/pull/1): Sample values taken from table statistics are quoted as literals when the index advisor fills query parameters. Upstream inserted them into the SQL unescaped.
-- [#1](https://github.com/zaggino/postgres-mcp/pull/1): Index advisor results are deterministic. Upstream's depended on Python set ordering.
 - [#1](https://github.com/zaggino/postgres-mcp/pull/1): Plan diffs are computed with jsdiff instead of Python's `difflib`, so hunks can be aligned differently.
 - [#1](https://github.com/zaggino/postgres-mcp/pull/1): Numbers are rounded with JavaScript's `toFixed`, which rounds exact ties up where Python rounds them to even, so a last digit can differ.
 - [#1](https://github.com/zaggino/postgres-mcp/pull/1): HTTP request bodies are limited to 4 MB.
@@ -21,7 +22,7 @@ This page lists every change since the fork that someone moving from upstream wo
 - [#8](https://github.com/zaggino/postgres-mcp/pull/8): The index advisor quotes table and column names as literals in its catalog lookup. Upstream inserted them into the SQL unescaped.
 - [#9](https://github.com/zaggino/postgres-mcp/pull/9): The `--config` file is JSONC: `//` and `/* */` comments and trailing commas are accepted, and a syntax error reports its line and column.
 - [#10](https://github.com/zaggino/postgres-mcp/pull/10): The default access mode is `restricted`. Upstream defaults to `unrestricted`.
-- [#13](https://github.com/zaggino/postgres-mcp/pull/13): An `Error: ...` tool result sets `isError` when the failure is anything other than Postgres rejecting the statement (unknown database, configuration or connection failure, restricted-mode refusal, or a rejected argument value); the text is unchanged. Upstream returns every failure as a plain text result.
+- [#13](https://github.com/zaggino/postgres-mcp/pull/13): An `Error: ...` tool result sets `isError` when the failure is anything other than Postgres rejecting the statement (unknown database, configuration or connection failure, restricted-mode refusal, or a rejected argument value); the text is unchanged. Upstream sets `isError` on every `execute_sql` failure, a rejected statement included, and returns the other tools' failures as plain text results.
 - [#13](https://github.com/zaggino/postgres-mcp/pull/13): The server sends MCP `instructions` to every client: the access mode and its timeout, how to read `isError`, how to diagnose a failure, and where to report problems with the server.
 - [#14](https://github.com/zaggino/postgres-mcp/pull/14): Statement timeouts are enforced by Postgres (`statement_timeout`), so a statement that runs too long is stopped; `--statement-timeout` sets the limit in either mode (default 30 seconds in restricted mode, none in unrestricted mode). Upstream stops waiting after 30 seconds in restricted mode and leaves the statement running. A timeout sets `isError`.
 - [#14](https://github.com/zaggino/postgres-mcp/pull/14): Cancelling a tool call (`notifications/cancelled`) cancels its running statement in Postgres and sets `isError`. In unrestricted mode a new `cancel_query` tool lists the session's running calls and cancels one by id. Upstream ignores cancellation.
@@ -46,10 +47,7 @@ This page lists every change since the fork that someone moving from upstream wo
 - [#32](https://github.com/zaggino/postgres-mcp/pull/32): Index recommendation results have no advisor debug trace; upstream adds `_langfuse_trace` unless `POSTGRES_MCP_INCLUDE_LANGFUSE_TRACE=false`.
 - [#32](https://github.com/zaggino/postgres-mcp/pull/32): PostgreSQL 15, 16 and 17 are the supported servers; code paths for servers older than 13 are gone.
 - [#33](https://github.com/zaggino/postgres-mcp/pull/33): A `pg_stat_statements` the server has not preloaded is a missing prerequisite: `get_top_queries` sets `isError` and says how to load it instead of returning the Postgres error.
-- [#34](https://github.com/zaggino/postgres-mcp/pull/34): `execute_sql` resets hypothetical indexes (`hypopg_reset()`) on its connection after a call whose SQL names a hypopg function, so they last for that call only; upstream left them on the pooled connection, where later plans could use them.
 - [#35](https://github.com/zaggino/postgres-mcp/pull/35): The index advisor reports a zero workload cost as zero and recommends no index for it; upstream counted it as a cost of 1. An improvement multiple is `null` when either cost is zero.
-- [#37](https://github.com/zaggino/postgres-mcp/pull/37): Restricted mode sets `standard_conforming_strings = on` for every call, so a role or database that turns it off cannot make Postgres read a string literal differently from the validator.
-- [#38](https://github.com/zaggino/postgres-mcp/pull/38): Restricted mode rejects `ts_stat` and `ts_rewrite`, which run query text the validator never checks; upstream allows them.
 - [#40](https://github.com/zaggino/postgres-mcp/pull/40): Restricted mode puts `pg_catalog` first on `search_path`, which settles a same-named function with an identical signature elsewhere on the path. It rejects a query with no statement.
 - [#41](https://github.com/zaggino/postgres-mcp/pull/41): `analyze_db_health` reports replication lag in restricted mode too; upstream's allowlist refuses the functions it needs.
 - [#41](https://github.com/zaggino/postgres-mcp/pull/41): The sequence health check skips sequences the role cannot read and names them in a `Skipped N sequence(s)` line.

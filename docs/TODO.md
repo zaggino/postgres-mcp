@@ -256,3 +256,23 @@ The precheck (`shadowPrecheck` in `src/sql/shadow-check.ts`, run by `ClientExecu
 ## 2026-11-30 · Minor · Bug · A WITH on a data-modifying statement is invisible to its SELECT
 
 The `WithClause` branch of `ColumnWalk.walk` (`src/sql/column-collector.ts`) adds the CTE names only to the levels of the CTE bodies, so in `WITH c AS (...) INSERT INTO t SELECT x FROM c` the SELECT is walked with no CTE names visible and `c` counts as a table. A WITH on an INSERT, UPDATE, DELETE or MERGE should make its names visible to the whole statement.
+
+## 2026-11-30 · Major · Bug · Unrestricted calls leave session state on pooled connections
+
+`DbConnPool` (`src/sql/sql-driver.ts`) returns a connection to the pool after an unrestricted call without resetting it; the only cleanup is `hypopg_reset()`, and only when the SQL names a hypopg function. A `SET` (`search_path`, `role`, and `statement_timeout` when no timeout is configured), a temporary table, a prepared statement, a `LISTEN` or a session advisory lock left by one `execute_sql` call therefore changes or blocks later calls, other tools included, that get the same connection. Restricted mode cannot set session state, so it is not affected. Upstream fixed this in [crystaldba/postgres-mcp#247](https://github.com/crystaldba/postgres-mcp/pull/247) by running `DISCARD ALL` and then `hypopg_reset()` on every returned connection; here the session settings are applied again on every call, so a `DISCARD ALL` would not undo them.
+
+## 2026-11-30 · Major · Bug · The advisor's greedy pick depends on candidate order
+
+The greedy search in `DatabaseTuningAdvisor` (`src/index/dta-calc.ts`) accepts a candidate only when its objective beats the best candidate found so far in the round, not the current configuration, so a candidate with a larger time improvement but a larger index is rejected when a smaller one came first. On equal improvement the first candidate wins rather than the smaller index, and candidates are visited in generation order. Candidate column order follows the query walk, so a column used only in ORDER BY can lead an index. The result is stable for a given workload but changes with the order of its queries and can miss the better index. Upstream fixed the same logic in [crystaldba/postgres-mcp#261](https://github.com/crystaldba/postgres-mcp/pull/261): sorted candidates, a pick must improve on the current configuration, ties go to the lower objective, and filter columns precede ORDER BY-only columns, then by name.
+
+## 2026-11-30 · Minor · Feature · Restricted mode rejects AT TIME ZONE and timezone()
+
+`timezone` is not on the function allowlist (`src/sql/allowlists.ts`), and the PostgreSQL 18 grammar parses `x AT TIME ZONE z` and `x AT LOCAL` as calls to `pg_catalog.timezone`, so restricted mode refuses all three, a common way to read timestamps. Upstream added `timezone` in [crystaldba/postgres-mcp#209](https://github.com/crystaldba/postgres-mcp/pull/209). Adding it is an allowlist decision with its reason in a comment.
+
+## 2026-11-30 · Major · Tests · PostgreSQL 18 and 19 are untested and HypoPG is unpinned
+
+The integration tests run against PostgreSQL 15, 16 and 17 only (`ALL_VERSIONS` in `tests/support/postgres.ts`), and `AGENTS.md`, the README and `docs/upstream.md` name those as the supported servers, although 18 and 19 are released. `tests/Dockerfile.postgres-hypopg` builds HypoPG from its default branch, so a HypoPG change can break or change the tests without a change here. Upstream added 17, 18 and 19 to its matrix and pinned HypoPG to a release tag in [crystaldba/postgres-mcp#262](https://github.com/crystaldba/postgres-mcp/pull/262).
+
+## 2026-11-30 · Minor · Security · The column exemption lets a function-alias scalar call a function off the allowlist
+
+The attribute arm of `shadowPrecheck` (`src/sql/shadow-check.ts`) lets an attribute name through when any permanent relation in the database has a column of that name, because the parser cannot tell which relation a reference means. For a function in FROM that returns a scalar, no relation is involved: if some table has a column named `pg_terminate_backend`, `SELECT x.pg_terminate_backend FROM CAST(12345 AS int) AS x` passes and Postgres runs `pg_terminate_backend(12345)`. It needs an application column named after a function off the allowlist, so exposure is narrow. Upstream's [crystaldba/postgres-mcp#268](https://github.com/crystaldba/postgres-mcp/pull/268) checks qualified column names against the function catalog alone whenever a function appears in FROM; dropping the exemption for a query with a `RangeFunction` would do the same here.

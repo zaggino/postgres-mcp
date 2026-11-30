@@ -1,9 +1,8 @@
 export const ALLOWED_STMT_TYPES: ReadonlySet<string> = new Set([
   'SelectStmt', // Regular SELECT
   'ExplainStmt', // EXPLAIN SELECT
-  'CreateExtensionStmt', // CREATE EXTENSION
   'VariableShowStmt', // SHOW statements
-  'VacuumStmt', // VACUUM and ANALYZE statements
+  'VacuumStmt', // ANALYZE; the validator refuses VACUUM, which cannot run in the call's transaction
   'PrepareStmt', // PREPARE statement (for prepared queries)
   // ExecuteStmt,  # EXECUTE statement (for prepared queries)
   'DeallocateStmt', // DEALLOCATE statement (for prepared queries)
@@ -380,6 +379,7 @@ export const ALLOWED_FUNCTIONS: ReadonlySet<string> = new Set([
   'statement_timestamp',
   'timeofday',
   'transaction_timestamp',
+  'timezone', // AT TIME ZONE and AT LOCAL parse to pg_catalog.timezone; it only converts a value
   // Additional Type Conversion
   'cast',
   'text',
@@ -396,6 +396,10 @@ export const ALLOWED_FUNCTIONS: ReadonlySet<string> = new Set([
   'timestamp',
   'timestamptz',
   'interval',
+  // Conversions named like stock catalog columns, so attribute notation such as `c.oid` and `a.name` passes the precheck
+  'name',
+  'oid',
+  'path', // pg_backend_memory_contexts.path (PostgreSQL 18); path(polygon) converts a geometric value
   // ACL functions
   'acldefault',
   'aclexplode',
@@ -566,6 +570,7 @@ export const ALLOWED_FUNCTIONS: ReadonlySet<string> = new Set([
   'nth_value',
 ]);
 
+/** Node types of the raw parse tree (`gram.y`); types that only parse analysis or the planner builds never appear. */
 export const ALLOWED_NODE_TYPES: ReadonlySet<string> = new Set([
   ...ALLOWED_STMT_TYPES,
   // Basic SELECT components
@@ -579,7 +584,6 @@ export const ALLOWED_NODE_TYPES: ReadonlySet<string> = new Set([
   'NullTest',
   'RangeVar',
   'JoinExpr',
-  'FromExpr',
   'WithClause',
   'CommonTableExpr',
   // Basic operators
@@ -591,11 +595,11 @@ export const ALLOWED_NODE_TYPES: ReadonlySet<string> = new Set([
   'DefElem',
   // SHOW components
   'VariableShowStmt',
-  // VACUUM and ANALYZE components
+  // ANALYZE components
   'VacuumStmt',
+  'VacuumRelation', // The table and columns of ANALYZE t (a, b)
   // Sorting/grouping
   'SortBy',
-  'SortGroupClause',
   // Constants and basic types
   'Integer',
   'Float',
@@ -618,11 +622,8 @@ export const ALLOWED_NODE_TYPES: ReadonlySet<string> = new Set([
   'RangeFunction',
   'A_ArrayExpr',
   // Window functions
-  'WindowFunc',
   'WindowDef',
-  'WindowClause',
   // Table functions
-  'TableFunc',
   'RangeTableFunc',
   'RangeTableFuncCol',
   // Array access
@@ -633,136 +634,6 @@ export const ALLOWED_NODE_TYPES: ReadonlySet<string> = new Set([
   'GroupingFunc',
   // Table sampling
   'RangeTableSample',
-  'TableSampleClause',
-  // Row comparison
-  'RowCompareExpr',
   // Collation
   'CollateClause',
-  // Others
-  'TargetEntry',
-  // Additional expression types
-  'ScalarArrayOpExpr', // ARRAY[...] @> or <@ operators
-  'NotifyStmt', // NOTIFY command
-]);
-
-export const ALLOWED_EXTENSIONS: ReadonlySet<string> = new Set([
-  // Core PostgreSQL extensions
-  'hypopg',
-  'pg_stat_statements',
-  'pg_trgm',
-  'btree_gin',
-  'btree_gist',
-  'earthdistance',
-  'cube',
-  'fuzzystrmatch',
-  'intarray',
-  'pgcrypto',
-  'hstore',
-  'ltree',
-  'xml2',
-  'tablefunc',
-  'tsm_system_rows',
-  'tsm_system_time',
-  'unaccent',
-  'uuid-ossp',
-  // Common extensions
-  'adminpack',
-  'amcheck',
-  'bloom',
-  'citext',
-  'dict_int',
-  'dict_xsyn',
-  'file_fdw',
-  'intagg',
-  'isn',
-  'lo',
-  'pg_buffercache',
-  'pg_freespacemap',
-  'pg_prewarm',
-  'pg_visibility',
-  'pgrowlocks',
-  'pgstattuple',
-  'plpgsql',
-  'seg',
-  'spi',
-  'sslinfo',
-  // Foreign data wrappers
-  'postgres_fdw',
-  'dblink',
-  'mysql_fdw',
-  'mongo_fdw',
-  'tds_fdw',
-  'oracle_fdw',
-  // Popular extensions
-  'postgis',
-  'pgrouting',
-  'timescaledb',
-  'pg_partman',
-  'orafce',
-  'pgaudit',
-  'pgtap',
-  'pgsphere',
-  'pg_qualstats',
-  'pg_hint_plan',
-  'auto_explain',
-  'pg_wait_sampling',
-  'plv8',
-  'pg_stat_monitor',
-  'pg_cron',
-  'pglogical',
-  'pgq',
-  'pgpool_adm',
-  'pg_fuzzystrmatch',
-  'pg_bigm',
-  'pgvector',
-  'rum',
-  'zhparser',
-  'ip4r',
-  'chkpass',
-  'tsvector2',
-  'pg_stat_kcache',
-  'wal2json',
-  'pg_repack',
-  // Programming languages
-  'plperl',
-  'plperlu',
-  'plpython3u',
-  'plpython',
-  'pltcl',
-  'pltclu',
-  'pljava',
-  'plrust',
-  // AWS RDS extensions
-  'aws_commons',
-  'aws_s3',
-  // Supabase extensions
-  'h3',
-  'pg_graphql',
-  'pg_net',
-  'pgjwt',
-  'moddatetime',
-  // Additional data types
-  'age',
-  'semver',
-  'rdkit',
-  'vector',
-  // Distributed PostgreSQL
-  'citus',
-  // Other validated extensions
-  'pg_tle',
-  'pg_roaringbitmap',
-  'pg_ivm',
-  'pg_rational',
-  'pg_partman_bgw',
-  'q3c',
-  'pg_track_settings',
-  'pg_variables',
-  'pg_walinspect',
-  'pgmq',
-  'address_standardizer',
-  'address_standardizer_data_us',
-  'postgis_raster',
-  'postgis_sfcgal',
-  'postgis_tiger_geocoder',
-  'postgis_topology',
 ]);

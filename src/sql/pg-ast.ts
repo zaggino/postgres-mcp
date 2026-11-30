@@ -91,6 +91,8 @@ const STRUCT_FIELD_TYPES: ReadonlyMap<string, ReadonlyMap<string, string>> = new
   ['RangeFunction', new Map([['alias', 'Alias']])],
   ['RangeTableFunc', new Map([['alias', 'Alias']])],
   ['RangeTableFuncCol', new Map([['typeName', 'TypeName']])],
+  // The table of ANALYZE t, checked as a RangeVar like any table in FROM.
+  ['VacuumRelation', new Map([['relation', 'RangeVar']])],
   // For the visitor (`extractIndexInfo` reads `node('relation')`). It grants
   // nothing in restricted mode: IndexStmt is not on the node allowlist, so the
   // validator rejects it before reaching its fields.

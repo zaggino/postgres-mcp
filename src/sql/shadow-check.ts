@@ -23,8 +23,8 @@ type Kind = keyof typeof CATALOGS;
 /**
  * Which functions attribute notation could call: Postgres runs `x.f` and `(x).f` as `f(x)` when `x` has no column
  * `f`, for any function on the path that takes one argument. Parameters with defaults count as optional; a VARIADIC
- * parameter needs an argument. It reads `pg_proc` as `o`. Exported so the test of the column exemption asks about
- * the same functions.
+ * parameter needs an argument. It reads `pg_proc` as `o`. Exported so the test that stock catalog columns pass asks
+ * about the same functions.
  */
 export const ONE_ARGUMENT_FUNCTION = `o.prokind OPERATOR(pg_catalog.<>) 'p'
   AND o.pronargs OPERATOR(pg_catalog.>=) 1
@@ -67,20 +67,15 @@ function shadowArm(kind: Kind, names: ReadonlySet<string>): Arm {
 
 /**
  * The attribute arm: a name off the allowlist is refused when a function attribute notation could call has it, in
- * `pg_catalog` or an extension too. A name that is a column of a permanent or unlogged relation passes, since the
- * parser cannot tell which one a query means; temporary tables do not count, since any role with TEMP (PUBLIC by
- * default) could create one in another session.
+ * `pg_catalog` or an extension too. A column of that name does not exempt it: Postgres reads `q.f` as a column only
+ * when `q` is a row that has one, and as `f(q)` when `q` is a scalar (a column, a function in FROM, or any
+ * parenthesised expression), which the parse tree cannot tell apart. An unqualified column name is never a call.
  */
 function attributeArm(names: ReadonlySet<string>): Arm {
   return {
-    sql: armSql(
-      'function',
-      names,
-      `${ONE_ARGUMENT_FUNCTION}
-  AND NOT EXISTS (SELECT FROM pg_catalog.pg_attribute a JOIN pg_catalog.pg_class c ON c.oid OPERATOR(pg_catalog.=) a.attrelid WHERE a.attname OPERATOR(pg_catalog.=) o.proname AND NOT a.attisdropped AND c.relpersistence OPERATOR(pg_catalog.<>) 't')`
-    ),
+    sql: armSql('function', names, ONE_ARGUMENT_FUNCTION),
     refusal: (schema, name) =>
-      `attribute ${name} could call function ${schema}.${name}, which is not allowed (no column has that name)`,
+      `attribute ${name} could call function ${schema}.${name}, which is not allowed; to read a column of that name, write it without a qualifier`,
   };
 }
 

@@ -8,8 +8,8 @@ RUN apt-get update && apt-get install -y \
   postgresql-server-dev-${PG_MAJOR} \
   && rm -rf /var/lib/apt/lists/*
 
-# Clone and build HypoPG
-RUN git clone --depth 1 https://github.com/HypoPG/hypopg.git /tmp/hypopg \
+# Clone and build HypoPG at a release tag, so a HypoPG change cannot alter the tests unseen
+RUN git clone --depth 1 --branch 1.4.5 https://github.com/HypoPG/hypopg.git /tmp/hypopg \
   && cd /tmp/hypopg \
   && make \
   && make install \

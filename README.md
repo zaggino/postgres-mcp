@@ -27,7 +27,7 @@ The server supports the stdio and streamable HTTP [transports](https://modelcont
 
 1. Access credentials for your database. You can check them with `psql` or a GUI tool such as [pgAdmin](https://www.pgadmin.org/).
 2. Node.js 26 or higher.
-3. PostgreSQL 15, 16 or 17.
+3. PostgreSQL 15, 16, 17, 18 or 19.
 4. A direct or session-mode connection to Postgres, not a transaction-mode pooler such as PgBouncer: session settings and hypothetical indexes need the same backend for the whole call.
 
 ### Run the server
@@ -338,7 +338,7 @@ The simplest way to guarantee read-only SQL is a database user with read-only pe
 ROLLBACK; DROP TABLE users;
 ```
 
-To prevent this the SQL is parsed before execution with `libpg-query`, and anything that is not on an allowlist of statement types, parse tree nodes, functions and extensions is rejected. That includes `COMMIT` and `ROLLBACK`. Function and operator names are checked too, and a call is refused, naming the object, when a function or operator of the same name in another schema on the search path could be picked instead; it stays refused until that object is dropped, renamed or moved off the search path. Attribute notation (`(x).f`, which Postgres runs as `f(x)`) is refused for a name off the allowlist that a one-argument function on the path has, such as `pg_terminate_backend`, unless a column of that name exists somewhere in the database (stock catalogs exempt only harmless names; temporary tables do not count), so a role that can create a table can reopen that call. Objects the database defines itself (views, domains, casts, row-level security policies and the functions they call) and functions and operators of installed extensions are not checked and are trusted. The common stored procedure languages, including PL/pgSQL and PL/Python, do not allow `COMMIT` or `ROLLBACK` inside functions, but if you have unsafe procedural languages enabled, the read-only protection could be circumvented.
+To prevent this the SQL is parsed before execution with `libpg-query`, and anything that is not on an allowlist of statement types, parse tree nodes and functions is rejected. That includes `COMMIT` and `ROLLBACK`. Function and operator names are checked too, and a call is refused, naming the object, when a function or operator of the same name in another schema on the search path could be picked instead; it stays refused until that object is dropped, renamed or moved off the search path. Attribute notation (`(x).f`, which Postgres runs as `f(x)`) is refused for a name off the allowlist that a one-argument function on the path has, such as `pg_terminate_backend`, even when a column of that name exists, since Postgres also runs `t.f` as `f(t)` when `t` is a scalar; read such a column without a qualifier. Objects the database defines itself (views, domains, casts, row-level security policies and the functions they call) and functions and operators of installed extensions are not checked and are trusted. The common stored procedure languages, including PL/pgSQL and PL/Python, do not allow `COMMIT` or `ROLLBACK` inside functions, but if you have unsafe procedural languages enabled, the read-only protection could be circumvented.
 
 Restricted mode also limits each statement to 30 seconds by default (`--statement-timeout`). Postgres enforces the limit and cancels the statement.
 
@@ -360,7 +360,7 @@ Requirements: Node.js 26+ and pnpm 12. Clone and build as shown in [Run the serv
 | `pnpm test:unit`        | Unit tests.                                              |
 | `pnpm test:integration` | Integration tests against real databases (needs Docker). |
 
-The integration tests start Postgres 15, 16 and 17 in containers. Set `PG_VERSIONS=16` to run a single version, and `REQUIRE_DOCKER=1` to fail instead of skip when Docker is missing.
+The integration tests start Postgres 15, 16, 17, 18 and 19 in containers. Set `PG_VERSIONS=16` to run a single version, and `REQUIRE_DOCKER=1` to fail instead of skip when Docker is missing.
 
 `pnpm install` installs git hooks (`lefthook.yml`) that check formatting and lint on commit and run the typecheck and build on push.
 

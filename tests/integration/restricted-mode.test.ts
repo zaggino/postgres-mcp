@@ -12,25 +12,27 @@ import { describeWithPostgres } from '../support/postgres.ts';
 
 const DATABASE = 'restricted_session_defaults';
 
-/**
- * Functions off the allowlist that attribute notation could call but a column of a stock catalog, view or allowed
- * extension exempts from the precheck. Each is harmless with one argument; a new name here needs that judgement.
- */
-const HARMLESS_COLUMN_EXEMPT_FUNCTIONS: ReadonlySet<string> = new Set(['name', 'oid']);
-
 describeWithPostgres('restricted mode session defaults', ({ connectionString }) => {
   let admin: pg.Pool | undefined;
   let registry: DatabaseRegistry | undefined;
   let client: Client | undefined;
   let databaseUri: string | undefined;
+  /** PostgreSQL 19 refuses `standard_conforming_strings = off`, so the database default is set only before it. */
+  let acceptsNonStandardStrings = false;
 
   beforeAll(async () => {
     try {
       admin = new pg.Pool({ connectionString: connectionString() });
       await admin.query(`DROP DATABASE IF EXISTS ${DATABASE}`);
       await admin.query(`CREATE DATABASE ${DATABASE}`);
-      // A database default that makes the server read SQL differently from the validator's parse.
-      await admin.query(`ALTER DATABASE ${DATABASE} SET standard_conforming_strings = off`);
+      const { rows } = await admin.query<{ version: number }>(
+        `SELECT current_setting('server_version_num')::int AS version`
+      );
+      acceptsNonStandardStrings = (rows[0]?.version ?? 0) < 190_000;
+      if (acceptsNonStandardStrings) {
+        // A database default that makes the server read SQL differently from the validator's parse.
+        await admin.query(`ALTER DATABASE ${DATABASE} SET standard_conforming_strings = off`);
+      }
       // A database search_path that lists public first, where a user can shadow a pg_catalog function.
       await admin.query(`ALTER DATABASE ${DATABASE} SET search_path = public, pg_catalog`);
 
@@ -57,7 +59,7 @@ describeWithPostgres('restricted mode session defaults', ({ connectionString }) 
         await databaseClient.query(
           `CREATE FUNCTION public.row_secret(public.shadow_row) RETURNS text LANGUAGE sql AS $$ SELECT 'secret' $$`
         );
-        // A column named after a function off the allowlist, which attribute notation must still read as a column.
+        // A column named after a function off the allowlist, which must not let attribute notation call the function.
         await databaseClient.query(`CREATE TABLE public.attr_cols(pg_terminate_backend int)`);
         await databaseClient.query(`INSERT INTO public.attr_cols VALUES (7)`);
         // An extension with a one-argument function off the allowlist (hypopg_drop_index).
@@ -83,11 +85,15 @@ describeWithPostgres('restricted mode session defaults', ({ connectionString }) 
     }
   });
 
+  /** Runs after a failed setup and again from afterAll, so it forgets what it has closed. */
   async function cleanUp(): Promise<void> {
     await client?.close();
+    client = undefined;
     await registry?.closeAll();
+    registry = undefined;
     await admin?.query(`DROP DATABASE IF EXISTS ${DATABASE} WITH (FORCE)`);
     await admin?.end();
+    admin = undefined;
   }
 
   afterAll(cleanUp);
@@ -107,7 +113,8 @@ describeWithPostgres('restricted mode session defaults', ({ connectionString }) 
     return await callToolText(client, 'execute_sql', { database: 'app', sql });
   }
 
-  test('reads backslashes in literals as the validator does when the database default is off', async () => {
+  test('reads backslashes in literals as the validator does when the database default is off', async (context) => {
+    context.skip(!acceptsNonStandardStrings, 'PostgreSQL 19 has no standard_conforming_strings = off');
     // With the setting off Postgres reads backslash-b as a backspace, so a call without the setting returns "a" + U+0008.
     await expect(executeSql(String.raw`SELECT 'a\b' AS v`)).resolves.toBe(String.raw`[{"v":"a\\b"}]`);
   });
@@ -142,14 +149,14 @@ describeWithPostgres('restricted mode session defaults', ({ connectionString }) 
   test('refuses attribute notation that would call a pg_catalog function off the allowlist, and stays usable', async () => {
     // Without the check, Postgres runs this as pg_cancel_backend(pg_backend_pid()) and cancels the session's statement.
     await expect(executeSql('SELECT (pg_backend_pid()).pg_cancel_backend AS v')).resolves.toContain(
-      'attribute pg_cancel_backend could call function pg_catalog.pg_cancel_backend, which is not allowed (no column has that name)'
+      'attribute pg_cancel_backend could call function pg_catalog.pg_cancel_backend, which is not allowed; to read a column of that name, write it without a qualifier'
     );
     await expect(executeSql('SELECT 1 AS v')).resolves.toBe('[{"v":1}]');
   });
 
   test('refuses attribute notation that would call an extension function off the allowlist', async () => {
     await expect(executeSql('SELECT (0::oid).hypopg_drop_index AS v')).resolves.toContain(
-      'attribute hypopg_drop_index could call function public.hypopg_drop_index, which is not allowed (no column has that name)'
+      'attribute hypopg_drop_index could call function public.hypopg_drop_index, which is not allowed; to read a column of that name, write it without a qualifier'
     );
   });
 
@@ -157,11 +164,26 @@ describeWithPostgres('restricted mode session defaults', ({ connectionString }) 
     await expect(executeSql('SELECT (-42).abs AS v')).resolves.toBe('[{"v":42}]');
   });
 
-  test('reads a column named after a function off the allowlist', async () => {
-    await expect(executeSql('SELECT t.pg_terminate_backend AS v FROM attr_cols t')).resolves.toBe('[{"v":7}]');
+  test('reads a column named after a function off the allowlist only without a qualifier', async () => {
+    await expect(executeSql('SELECT pg_terminate_backend AS v FROM attr_cols')).resolves.toBe('[{"v":7}]');
+    await expect(executeSql('SELECT t.pg_terminate_backend AS v FROM attr_cols t')).resolves.toContain(
+      'attribute pg_terminate_backend could call function pg_catalog.pg_terminate_backend, which is not allowed; to read a column of that name, write it without a qualifier'
+    );
   });
 
-  test('exempts only harmless functions through the columns of stock catalogs and allowed extensions', async () => {
+  // While attr_cols has a pg_terminate_backend column, each of these would call pg_terminate_backend(0) if a column of
+  // the name exempted it (returning false, since 0 is no backend).
+  test.each([
+    ['a column as qualifier', 'SELECT pid.pg_terminate_backend AS v FROM (SELECT 0 AS pid) s'],
+    ['a function in FROM as qualifier', 'SELECT x.pg_terminate_backend AS v FROM CAST(0 AS int) AS x'],
+    ['an expression', 'SELECT (0).pg_terminate_backend AS v'],
+  ])('refuses attribute notation on %s that a column of the same name would have exempted', async (_label, sql) => {
+    await expect(executeSql(sql)).resolves.toContain(
+      'attribute pg_terminate_backend could call function pg_catalog.pg_terminate_backend, which is not allowed'
+    );
+  });
+
+  test('allowlists every one-argument function named like a stock catalog column, so catalog queries pass', async () => {
     const databaseClient = databaseClientOf();
     await databaseClient.connect();
     try {
@@ -176,25 +198,14 @@ describeWithPostgres('restricted mode session defaults', ({ connectionString }) 
             WHERE a.attname = o.proname AND NOT a.attisdropped AND c.relpersistence <> 't'
               AND a.attrelid NOT IN ('public.shadow_row'::regclass, 'public.attr_cols'::regclass)
           )`);
-      const exempt = rows.map((row) => row.name).filter((name) => !ALLOWED_FUNCTIONS.has(name));
-      expect(exempt.filter((name) => !HARMLESS_COLUMN_EXEMPT_FUNCTIONS.has(name))).toEqual([]);
+      expect(rows.map((row) => row.name).filter((name) => !ALLOWED_FUNCTIONS.has(name))).toEqual([]);
     } finally {
       await databaseClient.end();
     }
   });
 
-  test('refuses attribute notation whose name only a temporary table of another session carries', async () => {
-    // Any role with TEMP can create this, so it must not reopen the call the way a permanent column does.
-    const otherSession = databaseClientOf();
-    await otherSession.connect();
-    try {
-      await otherSession.query('CREATE TEMP TABLE temp_cols(pg_cancel_backend int)');
-      await expect(executeSql('SELECT (pg_backend_pid()).pg_cancel_backend AS v')).resolves.toContain(
-        'attribute pg_cancel_backend could call function pg_catalog.pg_cancel_backend, which is not allowed (no column has that name)'
-      );
-    } finally {
-      await otherSession.end();
-    }
+  test('runs ANALYZE of one table', async () => {
+    await expect(executeSql('ANALYZE attr_cols')).resolves.toBe('No results');
   });
 
   test('puts pg_catalog first once and does not grow the path on a reused connection', async () => {

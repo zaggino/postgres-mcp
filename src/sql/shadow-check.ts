@@ -12,7 +12,12 @@ const IMPLICIT_OPERATORS = ['=', '<>', '<', '>', '<=', '>='];
  * schema the session searches. Every operator is `pg_catalog`-qualified because it runs on the untrusted path.
  * Extension members (`pg_depend.deptype = 'e'`) are trusted.
  */
-function shadowArm(kind: string, catalog: string, nameColumn: string, namespaceColumn: string): string {
+function shadowArm(
+  kind: 'function' | 'operator',
+  catalog: 'pg_proc' | 'pg_operator',
+  nameColumn: 'proname' | 'oprname',
+  namespaceColumn: 'pronamespace' | 'oprnamespace'
+): string {
   return `SELECT '${kind}' AS kind, n.nspname AS schema, o.${nameColumn} AS name
 FROM pg_catalog.${catalog} o JOIN pg_catalog.pg_namespace n ON n.oid OPERATOR(pg_catalog.=) o.${namespaceColumn}
 WHERE o.${nameColumn} OPERATOR(pg_catalog.=) ANY ({}::pg_catalog.name[])

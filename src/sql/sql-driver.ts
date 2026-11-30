@@ -421,7 +421,8 @@ export function poolCacheKey(executor: SqlExecutor): DbConnPool | SqlExecutor {
   return executor.pool ?? executor;
 }
 
-interface ExecutionOptions extends QueryOptions {
+/** What executeWithClient needs; the precheck goes to the call's ClientExecutor instead. */
+interface ExecutionOptions extends Pick<QueryOptions, 'cleanup' | 'restrictedSession'> {
   forceReadonly: boolean;
   statementTimeoutSeconds: number;
   signal: AbortSignal | undefined;
@@ -903,7 +904,8 @@ export class SqlDriver implements SqlExecutor {
     const client = await this.#checkout(conn);
     try {
       const result = await executeWithClient(client, (c) => run(new ClientExecutor(c, conn)), {
-        ...options,
+        cleanup: options.cleanup,
+        restrictedSession: options.restrictedSession,
         forceReadonly: forceReadonly || this.readOnly,
         statementTimeoutSeconds: this.statementTimeoutSeconds,
         signal: this.signal,

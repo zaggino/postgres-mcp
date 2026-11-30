@@ -9,6 +9,9 @@ import { CallRefusedError } from './sql-driver.ts';
 
 const STMT_NOT_ALLOWED =
   'Only SELECT, ANALYZE, VACUUM, EXPLAIN, SHOW and other read-only statements are allowed. Received';
+const HYPOPG_CREATE_INDEX = 'hypopg_create_index';
+/** Functions whose arguments the walk checks at the call, so they may only be called with call syntax. */
+const FUNCTIONS_WITH_ARGUMENT_CHECKS: ReadonlySet<string> = new Set([HYPOPG_CREATE_INDEX]);
 
 /** Raised when restricted mode refuses a statement. */
 export class QueryValidationError extends CallRefusedError {
@@ -39,10 +42,10 @@ function nameParts(list: unknown, what: string): string[] {
   }
   return list.map((part) => {
     const node = asWrappedNode(part);
-    if (node?.type !== 'String') {
+    if (node?.type !== 'String' || typeof node.fields.sval !== 'string') {
       throw new Error(`${what} name part is not a string`);
     }
-    return typeof node.fields.sval === 'string' ? node.fields.sval : '';
+    return node.fields.sval;
   });
 }
 
@@ -166,7 +169,7 @@ export class QueryValidator {
     if (resolved.unqualified) {
       this.#functions.add(resolved.name);
     }
-    if (resolved.name === 'hypopg_create_index') {
+    if (resolved.name === HYPOPG_CREATE_INDEX) {
       this.#checkHypotheticalIndexDefinition(fields.args);
     }
   }
@@ -196,10 +199,11 @@ export class QueryValidator {
    */
   #recordAttributeNames(list: unknown): void {
     const names = stringParts(list);
-    // Postgres runs `(x).f` as `f(x)` for any one-argument function, which would skip the CREATE INDEX check that
-    // runs only for a FuncCall.
-    if (names.includes('hypopg_create_index')) {
-      throw new Error('hypopg_create_index must be called as a function');
+    // Postgres runs `(x).f` as `f(x)` for any one-argument function, which would skip the argument check that runs
+    // only for a FuncCall.
+    const checked = names.find((name) => FUNCTIONS_WITH_ARGUMENT_CHECKS.has(name));
+    if (checked !== undefined) {
+      throw new Error(`${checked} must be called as a function`);
     }
     for (const name of names) {
       this.#functions.add(name);

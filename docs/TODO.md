@@ -195,7 +195,7 @@ In unrestricted mode, SQL that ends its own transaction (`COMMIT; SELECT ...`) h
 
 ## 2026-11-29 · Minor · Refactor · One transaction primitive on SqlExecutor
 
-`executeTable`'s `transform` (`TableOptions` in `src/sql/sql-driver.ts`) is a one-caller hook for "run more queries in the call's transaction". A `SqlExecutor.transaction(fn, forceReadonly?, options?)` that hands `fn` the client-bound executor (wrapped in a `SafeSqlDriver` in restricted mode) would make `executeResultSet`/`executeTable` one-liners over it, let `execute_sql` call `decodeArrayColumns` itself, and remove `TableOptions`. The call's own statement would then be validated after `BEGIN` too (the transform's queries already are).
+`executeTable`'s `transform` (`TableOptions` in `src/sql/sql-driver.ts`) is a one-caller hook for "run more queries in the call's transaction". A `SqlExecutor.transaction(fn, forceReadonly?, options?)` that hands `fn` the client-bound executor (wrapped in a `SafeSqlDriver` in restricted mode) would make `executeResultSet`/`executeTable` one-liners over it, let `execute_sql` call `decodeArrayColumns` itself, and remove `TableOptions`. The call's own statement would then be validated after `BEGIN` too (the transform's queries already are). The positional `forceReadonly` argument can go at the same time: `SafeSqlDriver` and `ClientExecutor` ignore it, read-only tools get a read-only `SqlDriver` through `registry.use(..., { readOnly })`, and no production caller passes `true`.
 
 ## 2026-11-29 · Minor · Refactor · Transform failures are classified by error identity
 
@@ -203,7 +203,7 @@ In unrestricted mode, SQL that ends its own transaction (`COMMIT; SELECT ...`) h
 
 ## 2026-11-29 · Minor · Refactor · The restricted-mode rule checks read raw parse-tree JSON
 
-`validateNode` in `src/sql/safe-sql.ts` walks the tree through `classifyField` (`src/sql/pg-ast.ts`), but the rule checks it calls (`functionName`, `stringConstant`, `constantStringArgument`, `checkExplain`) still decode their nodes from raw JSON with `asWrappedNode` and `isJsonObject`. The walk and the rules therefore read the tree two ways. Port them to `AstNode` accessors, but not naively: `functionName` throws on a name part that is not a `String` node, while `nodes()` and `strings()` drop such parts silently, so a direct port would loosen a restricted-mode check.
+`QueryValidator` in `src/sql/query-validator.ts` walks the tree through `classifyField` (`src/sql/pg-ast.ts`), but the rule checks it calls (`nameParts`, `stringConstant`, `constantStringArgument`, `checkExplain`) still decode their nodes from raw JSON with `asWrappedNode` and `isJsonObject`. The walk and the rules therefore read the tree two ways. Port them to `AstNode` accessors, but not naively: `nameParts` throws on a name part that is not a `String` node, while `nodes()` and `strings()` drop such parts silently, so a direct port would loosen a restricted-mode check.
 
 ## 2026-11-29 · Minor · Bug · The advisor's table size ignores the table's schema
 
@@ -243,8 +243,16 @@ Collectors drop the schema, so two tables of the same name in different schemas 
 
 ## 2026-11-30 · Minor · Security · Restricted mode does not check casts to user-defined types or domain constraints
 
-A cast to a user-defined type runs its input function, a domain cast runs its CHECK expressions, and a user-defined cast runs its cast function; none of these goes through the allowlists, because `checkNodeRules` in `src/sql/safe-sql.ts` sees only the `TypeCast` node. Options: refuse casts to types outside `pg_catalog`, or extend the shadow precheck to cast and type names.
+A cast to a user-defined type runs its input function, a domain cast runs its CHECK expressions, and a user-defined cast runs its cast function; none of these goes through the allowlists, because the validator in `src/sql/query-validator.ts` sees only the `TypeCast` node. Options: refuse casts to types outside `pg_catalog`, or extend the shadow precheck to cast and type names. `TABLESAMPLE` is a similar path: its method name (`RangeTableSample`, on the node allowlist) resolves through `search_path` to a `tsm_handler` function, though creating one needs a C function and so a superuser.
 
 ## 2026-11-30 · Minor · Security · DDL between the shadow check and the query is not seen
 
-The precheck (`SHADOW_QUERY` in `src/sql/safe-sql.ts`, run by `ClientExecutor` in `src/sql/sql-driver.ts`) reads the catalogs before the query in the same transaction, but catalog lookups for name resolution use the latest committed state, not the transaction snapshot, so a function or operator committed in between is resolved without being checked. The window is narrow and needs concurrent DDL rights.
+The precheck (`shadowPrecheck` in `src/sql/shadow-check.ts`, run by `ClientExecutor` in `src/sql/sql-driver.ts`) reads the catalogs before the query in the same transaction, but catalog lookups for name resolution use the latest committed state, not the transaction snapshot, so a function or operator committed in between is resolved without being checked. The window is narrow and needs concurrent DDL rights.
+
+## 2026-11-30 · Minor · Security · Attribute notation can call a pg_catalog function outside the allowlist
+
+Postgres runs `t.f` as `f(t)` when `f` is not a column of `t`. `QueryValidator` in `src/sql/query-validator.ts` passes such names (from a `ColumnRef` of two or more fields and from `A_Indirection`) only to the shadow precheck, which refuses a same-named function outside `pg_catalog`; a `pg_catalog` function that is not on the function allowlist and accepts a row argument (`row_to_json`, `to_jsonb`, `pg_column_size` and the like) still runs. None found so far reads anything the role could not read anyway, but the allowlist does not hold for this path. Closing it needs a catalog lookup in the precheck, since the parser cannot tell a column from a function.
+
+## 2026-11-30 · Minor · Performance · The shadow precheck adds a round trip to every restricted statement
+
+`SafeSqlDriver` in `src/sql/safe-sql.ts` sends `shadowPrecheck` (`src/sql/shadow-check.ts`) before every restricted statement, including each internal query of the health checks and every `EXPLAIN` the index advisor sends, and again for each query an `executeTable` transform sends through its nested `SafeSqlDriver`. The operator list always holds the implicit comparison set, so it never skips. Remembering the names already cleared on the call's `ClientExecutor` (`src/sql/sql-driver.ts`) for the rest of its transaction would remove the repeats.

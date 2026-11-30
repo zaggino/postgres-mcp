@@ -9,6 +9,12 @@ export default defineConfig({
   // Keep the existing wrapping.
   proseWrap: 'preserve',
   singleQuote: true,
-  // CHANGELOG.md is written by release-please, which formats it its own way.
-  ignorePatterns: [...(ultracite.ignorePatterns ?? []), '.claude', '.github', 'CHANGELOG.md'],
+  // release-please writes CHANGELOG.md and .release-please-manifest.json and formats them its own way.
+  ignorePatterns: [
+    ...(ultracite.ignorePatterns ?? []),
+    '.claude',
+    '.github',
+    'CHANGELOG.md',
+    '.release-please-manifest.json',
+  ],
 });

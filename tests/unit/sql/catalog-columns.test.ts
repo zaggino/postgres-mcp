@@ -1,7 +1,7 @@
 import { beforeAll, expect, test } from 'vitest';
 
 import { CatalogColumns } from '../../../src/sql/catalog-columns.ts';
-import { ColumnCollector } from '../../../src/sql/column-collector.ts';
+import { collectColumns } from '../../../src/sql/column-collector.ts';
 import { AstNode, loadParser, parseSql } from '../../../src/sql/pg-ast.ts';
 import { catalogExecutor, isCatalogQuery } from '../../support/catalog.ts';
 import { fakeExecutor, sentQueries } from '../../support/fake-executor.ts';
@@ -15,10 +15,12 @@ const JOIN = 'SELECT name FROM users JOIN orders ON users.id = orders.user_id WH
 /** The columns a SELECT uses, with unqualified ones resolved through `catalog`. */
 async function resolveColumns(catalog: CatalogColumns, sql: string): Promise<Record<string, string[]>> {
   const { stmts } = await parseSql(sql);
-  const collector = new ColumnCollector();
-  collector.visit(AstNode.from(stmts[0]?.stmt));
-  const resolved = await catalog.resolve(collector.columns, collector.unresolved);
-  return Object.fromEntries([...resolved].map(([table, columns]) => [table, [...columns].sort()]));
+  const stmt = AstNode.from(stmts[0]?.stmt);
+  if (!stmt) {
+    throw new Error(`no statement in ${sql}`);
+  }
+  const { used } = await collectColumns(stmt, catalog);
+  return Object.fromEntries([...used].map(([table, columns]) => [table, [...columns].sort()]));
 }
 
 test('an unqualified column is credited only to the joined table that has it', async () => {

@@ -1,10 +1,12 @@
+import { addColumn } from '../sql/catalog-columns.ts';
 import * as cell from '../sql/cells.ts';
+import type { ColumnUsage } from '../sql/column-collector.ts';
+import { collectColumns } from '../sql/column-collector.ts';
 import { literal } from '../sql/literal.ts';
 import { AstNode, loadParser, parseSqlSync } from '../sql/pg-ast.ts';
 import type { SqlExecutor } from '../sql/safe-sql.ts';
 import { queryRows } from '../sql/safe-sql.ts';
 import type { Row } from '../sql/sql-driver.ts';
-import { ConditionColumnCollector } from './condition-column-collector.ts';
 import type { IndexConfiguration, QueryWeight } from './index-opt-base.ts';
 import { IndexRecommendation, IndexTuningBase } from './index-opt-base.ts';
 
@@ -66,6 +68,24 @@ function* combinations<T>(items: readonly T[], size: number): Generator<T[]> {
       yield [head, ...tail];
     }
   }
+}
+
+/** table -> {column -> number of queries using it} */
+function countColumnUsage(usages: readonly ColumnUsage[]): Map<string, Map<string, number>> {
+  const tableColumnsUsage = new Map<string, Map<string, number>>();
+  for (const { used } of usages) {
+    for (const [tbl, cols] of used) {
+      let usage = tableColumnsUsage.get(tbl);
+      if (!usage) {
+        usage = new Map();
+        tableColumnsUsage.set(tbl, usage);
+      }
+      for (const c of cols) {
+        usage.set(c, (usage.get(c) ?? 0) + 1);
+      }
+    }
+  }
+  return tableColumnsUsage;
 }
 
 /** A column of a candidate table; avgWidth is null when pg_stats has no statistics for it. */
@@ -166,7 +186,11 @@ export class DatabaseTuningAdvisor extends IndexTuningBase {
     // The parser must be loaded before the synchronous index comparison.
     await loadParser();
 
-    const tableColumnsUsage = await this.countColumnUsage(workload);
+    const usages: ColumnUsage[] = [];
+    for (const [, stmt] of workload) {
+      usages.push(await collectColumns(stmt, this.catalogColumns));
+    }
+    const tableColumnsUsage = countColumnUsage(usages);
 
     // Filter out columns that appear in fewer than minColumnUsage queries
     const tableColumns = new Map<string, string[]>();
@@ -192,29 +216,10 @@ export class DatabaseTuningAdvisor extends IndexTuningBase {
     const filteredCandidates = candidates.filter((c) => !this.indexExists(c, existingDefs));
 
     // filter out candidates with columns not used in query conditions
-    const usedColumnCandidates = await this.filterCandidatesByQueryConditions(workload, filteredCandidates);
+    const usedColumnCandidates = this.filterCandidatesByQueryConditions(usages, filteredCandidates);
 
     // filter out long text columns
     return await this.filterLongTextColumns(usedColumnCandidates);
-  }
-
-  /** table -> {column -> number of queries using it} */
-  private async countColumnUsage(workload: readonly QueryWeight[]): Promise<Map<string, Map<string, number>>> {
-    const tableColumnsUsage = new Map<string, Map<string, number>>();
-    for (const [, stmt] of workload) {
-      const columnsPerTable = await this.sqlBindParams.extractStmtColumns(stmt);
-      for (const [tbl, cols] of columnsPerTable) {
-        let usage = tableColumnsUsage.get(tbl);
-        if (!usage) {
-          usage = new Map();
-          tableColumnsUsage.set(tbl, usage);
-        }
-        for (const c of cols) {
-          usage.set(c, (usage.get(c) ?? 0) + 1);
-        }
-      }
-    }
-    return tableColumnsUsage;
   }
 
   /**
@@ -346,31 +351,22 @@ export class DatabaseTuningAdvisor extends IndexTuningBase {
     return total;
   }
 
-  /** Filter out index candidates that contain columns not used in query conditions. */
-  async filterCandidatesByQueryConditions(
-    workload: readonly QueryWeight[],
+  /** Filter out index candidates that contain columns not used in the conditions of the workload's queries. */
+  filterCandidatesByQueryConditions(
+    usages: readonly ColumnUsage[],
     candidates: IndexRecommendation[]
-  ): Promise<IndexRecommendation[]> {
-    if (workload.length === 0 || candidates.length === 0) {
+  ): IndexRecommendation[] {
+    if (usages.length === 0 || candidates.length === 0) {
       return candidates;
     }
 
     // Columns used in conditions across all queries, by table
     const conditionColumns = new Map<string, Set<string>>();
 
-    for (const [, stmt] of workload) {
-      const collector = new ConditionColumnCollector();
-      collector.visit(stmt);
-
-      const resolved = await this.catalogColumns.resolve(collector.conditionColumns, collector.unresolved);
-      for (const [table, cols] of resolved) {
-        let merged = conditionColumns.get(table);
-        if (!merged) {
-          merged = new Set();
-          conditionColumns.set(table, merged);
-        }
+    for (const { conditions } of usages) {
+      for (const [table, cols] of conditions) {
         for (const col of cols) {
-          merged.add(col);
+          addColumn(conditionColumns, table, col);
         }
       }
     }

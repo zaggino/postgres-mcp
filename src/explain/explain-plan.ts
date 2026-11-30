@@ -4,6 +4,7 @@ import { isJsonObject } from '../json.ts';
 import { logLine } from '../log.ts';
 import { pyTypeName } from '../py-format.ts';
 import { SqlBindParams } from '../sql/bind-params.ts';
+import { CatalogColumns } from '../sql/catalog-columns.ts';
 import * as cell from '../sql/cells.ts';
 import { HYPOPG_RESET, checkPostgresVersionRequirement } from '../sql/extension-utils.ts';
 import type { IndexDefinition } from '../sql/index-definition.ts';
@@ -62,7 +63,7 @@ export class ExplainPlanTool {
 
       // PostgreSQL < 16, or LIKE expressions (which don't work with GENERIC_PLAN)
       if (!meetsPgVersionRequirement || hasLike) {
-        const bindParams = new SqlBindParams(this.sqlDriver);
+        const bindParams = new SqlBindParams(this.sqlDriver, new CatalogColumns(this.sqlDriver));
         query = await bindParams.replaceParameters(query);
       } else {
         useGenericPlan = true;

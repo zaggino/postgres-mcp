@@ -1,3 +1,5 @@
+import type { CatalogColumns, UnresolvedColumn } from './catalog-columns.ts';
+import { addColumn } from './catalog-columns.ts';
 import type { AstNode } from './pg-ast.ts';
 import { Visitor } from './pg-ast.ts';
 
@@ -17,7 +19,7 @@ export class TableAliasVisitor extends Visitor {
 
   /** Record the CTE names a SelectStmt defines, which are visible in everything below it. */
   visitSelectStmt(_ancestors: readonly AstNode[], node: AstNode): void {
-    for (const name of cteNamesOf(node)) {
+    for (const name of cteNamesOf(node.node('withClause'))) {
       this.ctes.add(name);
     }
   }
@@ -57,76 +59,23 @@ export class TableAliasVisitor extends Visitor {
 }
 
 /** The tables a query level reads, and its table aliases resolved to table names. */
-export interface Scope {
+interface Scope {
   readonly aliases: ReadonlyMap<string, string>;
   /** Derived-table aliases and CTE names (and aliases of CTEs) in this scope. */
   readonly derived: ReadonlySet<string>;
   readonly tables: ReadonlySet<string>;
 }
 
-/** The CTE names a SelectStmt's WITH clause defines. */
-function cteNamesOf(select: AstNode): string[] {
-  return (
-    select
-      .node('withClause')
-      ?.nodes('ctes')
-      .flatMap((cte) => cte.string('ctename') ?? []) ?? []
-  );
-}
-
-/** What {@link CteVisibility} remembers of a SelectStmt: the CTE names it inherits, those it defines, and both. */
-interface VisibleCtes {
-  readonly inherited: ReadonlySet<string>;
-  readonly own: readonly string[];
-  readonly names: ReadonlySet<string>;
-  readonly recursive: boolean;
-}
-
-/**
- * Tracks the CTE names visible at each SelectStmt: its own and those of the enclosing ones. A SelectStmt reached by
- * the outer walk's descent (a CTE body, a FROM subquery) finds them through its nearest SelectStmt ancestor; one
- * reached by a nested `visit` call, which starts a new walk, through the SelectStmt being processed. The body of a
- * non-recursive CTE sees the names its parent inherits plus the CTEs defined before it, not its own name or later
- * ones, so a table of the same name inside the body is the real table; in a recursive WITH every name is visible.
- */
-export class CteVisibility {
-  private readonly visible = new WeakMap<object, VisibleCtes>();
-  private readonly stack: VisibleCtes[] = [];
-
-  /** Enters `select` and returns the CTE names visible in it; pair with {@link leave}. */
-  enter(ancestors: readonly AstNode[], select: AstNode): ReadonlySet<string> {
-    const parent = ancestors.findLast((ancestor) => ancestor.is('SelectStmt'));
-    const parentEntry = (parent && this.visible.get(parent.fields)) ?? this.stack.at(-1);
-    const cte = ancestors.at(-1);
-    let inherited = parentEntry?.names ?? new Set<string>();
-    if (parentEntry && parent && cte?.is('CommonTableExpr') && !parentEntry.recursive) {
-      const before = parentEntry.own.slice(0, cteNamesOf(parent).indexOf(cte.string('ctename') ?? ''));
-      inherited = new Set([...parentEntry.inherited, ...before]);
-    }
-    const own = cteNamesOf(select);
-    const names = own.length === 0 ? inherited : new Set([...inherited, ...own]);
-    const entry = { inherited, own, names, recursive: select.node('withClause')?.fields.recursive === true };
-    this.visible.set(select.fields, entry);
-    this.stack.push(entry);
-    return names;
-  }
-
-  leave(): void {
-    this.stack.pop();
-  }
-}
-
-/** A target-list alias: the aliased expression and the query level that defines it. */
-export interface ColumnAlias {
-  readonly level: number;
-  readonly node: AstNode | undefined;
+/** The CTE names a WITH clause defines. */
+function cteNamesOf(withClause: AstNode | undefined): string[] {
+  return withClause?.nodes('ctes').flatMap((cte) => cte.string('ctename') ?? []) ?? [];
 }
 
 /**
  * The tables and table aliases under `roots`, such as a SelectStmt's FROM items. Each root is walked on its own, so the
  * tables keep root order (one walk over the list would reach a top-level table before a subquery's). `ctes` are the CTE names visible at that level.
  */
-export function scopeOf(roots: readonly AstNode[], ctes: ReadonlySet<string> = new Set()): Scope {
+function scopeOf(roots: readonly AstNode[], ctes: ReadonlySet<string>): Scope {
   const aliasVisitor = new TableAliasVisitor(ctes);
   for (const root of roots) {
     aliasVisitor.visit(root);
@@ -134,31 +83,12 @@ export function scopeOf(roots: readonly AstNode[], ctes: ReadonlySet<string> = n
   return { tables: aliasVisitor.tables, aliases: aliasVisitor.aliases, derived: aliasVisitor.derived };
 }
 
-/** Records the named target-list entries of a SelectStmt as column aliases at `level`. */
-export function collectColumnAliases(select: AstNode, level: number, into: Map<string, ColumnAlias>): void {
-  for (const targetEntry of select.nodes('targetList')) {
-    const colAlias = targetEntry.string('name');
-    if (colAlias) {
-      into.set(colAlias, { node: targetEntry.node('val'), level });
-    }
-  }
-}
-
-/**
- * Whether a node sits below a nested SelectStmt of the current walk. Such a node belongs to that subquery, whose own
- * `visitSelectStmt` collects it in the right scope; the walk that reached it from outside must not.
- */
-export function inNestedSelect(ancestors: readonly AstNode[]): boolean {
-  return ancestors.some((ancestor) => ancestor.is('SelectStmt'));
-}
-
 /**
  * The table a column qualifier names: the innermost scope of `scopes` (innermost last) that has it as a table alias or
  * a table decides, so a correlated reference reaches the enclosing query's table. Undefined for a derived-table or CTE
- * name, whose columns are collected in its own subquery's scope, and for a qualifier no scope knows: the walk that
- * holds the enclosing scope credits it.
+ * name, whose columns are collected in its own subquery's scope, and for a qualifier no scope knows.
  */
-export function tableForQualifier(scopes: readonly Scope[], qualifier: string): string | undefined {
+function tableForQualifier(scopes: readonly Scope[], qualifier: string): string | undefined {
   for (const scope of scopes.toReversed()) {
     const aliased = scope.aliases.get(qualifier);
     if (aliased !== undefined) {
@@ -174,143 +104,231 @@ export function tableForQualifier(scopes: readonly Scope[], qualifier: string): 
   return undefined;
 }
 
-/** Adds `column` to the set of `table` in a by-table column map. */
-export function addColumn(columns: Map<string, Set<string>>, table: string, column: string): void {
-  let set = columns.get(table);
-  if (!set) {
-    set = new Set<string>();
-    columns.set(table, set);
-  }
-  set.add(column);
+/** The columns a statement uses, by table, with unqualified ones placed by the catalog. */
+export interface ColumnUsage {
+  /** Every column the statement reads. */
+  readonly used: Map<string, Set<string>>;
+  /** The columns its WHERE, JOIN, HAVING and ORDER BY conditions read. */
+  readonly conditions: Map<string, Set<string>>;
 }
 
-/** An unqualified column and the tables of the scope it appears in, one of which owns it; the catalog says which. */
-export interface UnresolvedColumn {
-  readonly column: string;
-  readonly tables: readonly string[];
+/** The columns of one statement, collected in one walk and resolved through `catalog`. */
+export async function collectColumns(stmt: AstNode, catalog: CatalogColumns): Promise<ColumnUsage> {
+  const walk = new ColumnWalk();
+  walk.statement(stmt);
+  return { used: await catalog.resolve(walk.used), conditions: await catalog.resolve(walk.conditions) };
 }
 
-/** Records an unqualified column with the tables of `scope` as its candidates; an identical entry is kept once. */
-export function addUnresolved(unresolved: UnresolvedColumn[], column: string, scope: Scope): void {
-  const tables = [...scope.tables];
-  const known = unresolved.some(
-    (entry) =>
-      entry.column === column && entry.tables.length === tables.length && entry.tables.every((t, i) => t === tables[i])
-  );
-  if (!known) {
-    unresolved.push({ column, tables });
-  }
+/** Columns a walk found, before the catalog places the unqualified ones: the mutable form of `FoundColumns`. */
+interface Found {
+  readonly columns: Map<string, Set<string>>;
+  readonly unresolved: UnresolvedColumn[];
 }
 
-/** The target-list alias a ColumnRef names, when it is a single name that is one. */
-export function aliasOf(ref: AstNode, aliases: ReadonlyMap<string, ColumnAlias>): ColumnAlias | undefined {
-  if (!ref.is('ColumnRef')) {
-    return undefined;
-  }
-  const fields = ref.strings('fields');
-  const [name] = fields;
-  return fields.length === 1 && name !== undefined ? aliases.get(name) : undefined;
+/** A target-list alias: the aliased expression and the depth (count of scopes) of the query level that defines it. */
+interface ColumnAlias {
+  readonly depth: number;
+  readonly node: AstNode | undefined;
+}
+
+/** Where a walk is: the scopes of the query levels around it (innermost last) and the CTE names visible there. */
+interface Level {
+  readonly ctes: ReadonlySet<string>;
+  readonly scopes: readonly Scope[];
 }
 
 /**
- * Collects columns used in WHERE, JOIN, ORDER BY, GROUP BY, HAVING, and SELECT
- * clauses, with handling of column aliases.
+ * A node to walk: its level, where the column references in it are recorded, and whether the SelectStmts in it record
+ * their used columns.
  */
-export class ColumnCollector extends Visitor {
-  /** Collected columns, keyed by table. */
-  readonly columns = new Map<string, Set<string>>();
-  /** Unqualified columns, which belong to one of the tables of their scope. */
-  readonly unresolved: UnresolvedColumn[] = [];
-  private readonly contextStack: Scope[] = [];
-  private insideSelect = false;
-  private readonly cteVisibility = new CteVisibility();
-  private readonly columnAliases = new Map<string, ColumnAlias>();
-  private currentQueryLevel = 0;
+interface Step {
+  readonly level: Level;
+  readonly node: AstNode;
+  readonly sinks: readonly Found[];
+  readonly used: boolean;
+}
 
-  /** Visit a SelectStmt node and process its targetList for column aliases. */
-  visitSelectStmt(ancestors: readonly AstNode[], node: AstNode): void {
-    const wasInsideSelect = this.insideSelect;
-    this.insideSelect = true;
-    this.currentQueryLevel += 1;
-    const queryLevel = this.currentQueryLevel;
+const OUTSIDE: Level = { scopes: [], ctes: new Set() };
 
-    this.contextStack.push(scopeOf(node.nodes('fromClause'), this.cteVisibility.enter(ancestors, node)));
+/**
+ * The fields of a SelectStmt besides its clauses: only the subqueries in them are walked. They are queued in field
+ * order at their own depth, as a visitor descending the tree reaches them.
+ */
+const NESTED_ONLY_FIELDS: ReadonlySet<string> = new Set([
+  'valuesLists',
+  'limitOffset',
+  'limitCount',
+  'withClause',
+  'larg',
+  'rarg',
+]);
 
-    // First pass: collect column aliases from targetList
-    collectColumnAliases(node, queryLevel, this.columnAliases);
+/** One step per node of `nodes`, skipping absent ones. */
+function stepsAt(
+  level: Level,
+  nodes: readonly (AstNode | undefined)[],
+  sinks: readonly Found[],
+  used: boolean
+): Step[] {
+  return nodes.flatMap((node) => (node ? [{ node, level, sinks, used }] : []));
+}
 
-    // Second pass: process the rest of the query
-    this.processQueryClauses(node);
+/**
+ * One recursive walk over a statement. Each SelectStmt is walked once, with the scopes of the levels around it; its
+ * WHERE, JOIN, HAVING and ORDER BY count as conditions, and its select list, other FROM content, GROUP BY, DISTINCT and
+ * WINDOW as used only. Each clause is walked breadth-first, which decides the order columns are found in (and so the
+ * column order of index candidates). Target-list aliases are kept by name for the whole statement, the latest one
+ * winning.
+ */
+class ColumnWalk {
+  readonly used: Found = { columns: new Map(), unresolved: [] };
+  readonly conditions: Found = { columns: new Map(), unresolved: [] };
+  private readonly aliases = new Map<string, ColumnAlias>();
+  /** The aliases being expanded, so an alias whose expression names itself is not expanded again. */
+  private readonly expanding = new Set<ColumnAlias>();
 
-    this.contextStack.pop();
-    this.cteVisibility.leave();
-    this.insideSelect = wasInsideSelect;
-    this.currentQueryLevel -= 1;
+  /** Walks a statement; one that is no SelectStmt contributes the SelectStmts inside it. */
+  statement(stmt: AstNode): void {
+    this.walk([{ node: stmt, level: OUTSIDE, sinks: [], used: true }]);
   }
 
-  private processQueryClauses(node: AstNode): void {
-    for (const targetEntry of node.nodes('targetList')) {
-      this.visit(targetEntry.node('val'));
-    }
-
-    this.visit(node.node('whereClause'));
-
-    for (const fromItem of node.nodes('fromClause')) {
-      this.visit(fromItem);
-    }
-
-    for (const clause of ['groupClause', 'distinctClause', 'windowClause']) {
-      this.visit(node.nodes(clause));
-    }
-
-    this.visit(node.node('havingClause'));
-
-    for (const sortItem of node.nodes('sortClause')) {
-      this.processSortItem(sortItem);
-    }
-  }
-
-  /** Process a sort item, resolving column aliases if needed. */
-  private processSortItem(sortItem: AstNode): void {
-    const sortNode = sortItem.node('node');
-    const alias = sortNode && aliasOf(sortNode, this.columnAliases);
-    this.visit(alias?.level === this.currentQueryLevel ? alias.node : sortNode);
-  }
-
-  /** Visit a ColumnRef node and collect column names, skipping aliases. */
-  visitColumnRef(ancestors: readonly AstNode[], node: AstNode): void {
-    if (!this.insideSelect || inNestedSelect(ancestors)) {
-      return;
-    }
-    const refFields = node.nodes('fields');
-    if (refFields.length === 0) {
-      return;
-    }
-    const fields = refFields.map((field) => (field.is('String') ? (field.string('sval') ?? '') : '*'));
-
-    // Skip collecting if this is a reference to a column alias
-    const [first, second] = fields;
-    if (fields.length === 1 && first !== undefined && (first === '*' || this.columnAliases.has(first))) {
-      return;
-    }
-    if (fields.length === 2 && second === '*') {
-      return;
-    }
-
-    // insideSelect is set only while a SelectStmt's scope is on the stack.
-    const scope = this.contextStack.at(-1);
-    if (!scope) {
-      return;
-    }
-
-    if (fields.length === 2 && first !== undefined && second !== undefined) {
-      // Qualified column (e.g., u.name), possibly of an enclosing query (a correlated reference).
-      const table = tableForQualifier(this.contextStack, first);
-      if (table !== undefined) {
-        addColumn(this.columns, table, second);
+  /**
+   * Walks `steps` breadth-first, walking each SelectStmt reached as a query level inside the step's level. The fields of
+   * a SelectStmt that hold only further SelectStmts join the queue, so they are reached in breadth-first order too.
+   */
+  private walk(steps: readonly Step[]): void {
+    const queue = [...steps];
+    // for-of over an array also visits elements appended during iteration.
+    for (const step of queue) {
+      const { node, sinks } = step;
+      if (node.is('SelectStmt')) {
+        // One push per step: a VALUES list can have more rows than a spread call takes arguments.
+        for (const next of this.select(node, step.level, step.used)) {
+          queue.push(next);
+        }
+      } else if (node.is('ColumnRef')) {
+        this.columnRef(node, step.level, sinks);
+      } else if (node.is('JoinExpr')) {
+        // The ON condition of a join is a condition; the joined items are not.
+        queue.push(
+          ...stepsAt(step.level, [node.node('larg'), node.node('rarg')], sinks, step.used),
+          ...stepsAt(step.level, [node.node('quals')], [...sinks, this.conditions], step.used)
+        );
+      } else if (node.is('WithClause')) {
+        // A CTE body sees the levels around the WITH; in a non-recursive WITH, only the CTEs defined before it.
+        const ctes = node.nodes('ctes');
+        const names = cteNamesOf(node);
+        const recursive = node.fields.recursive === true;
+        for (const [index, cte] of ctes.entries()) {
+          const visible = new Set([...step.level.ctes, ...(recursive ? names : names.slice(0, index))]);
+          queue.push({ ...step, node: cte, level: { ...step.level, ctes: visible } });
+        }
+      } else {
+        for (const child of node.children()) {
+          queue.push({ ...step, node: child });
+        }
       }
-    } else if (fields.length === 1 && first !== undefined) {
-      addUnresolved(this.unresolved, first, scope);
     }
+  }
+
+  /** Walks the clauses of a SelectStmt and returns the steps of its other fields, which only subqueries can be in. */
+  private select(select: AstNode, outer: Level, used: boolean): Step[] {
+    const own = cteNamesOf(select.node('withClause'));
+    const ctes = own.length === 0 ? outer.ctes : new Set([...outer.ctes, ...own]);
+    const level: Level = { scopes: [...outer.scopes, scopeOf(select.nodes('fromClause'), ctes)], ctes };
+    const depth = level.scopes.length;
+    const plain = used ? [this.used] : [];
+    const condition = [...plain, this.conditions];
+    const steps = (nodes: readonly (AstNode | undefined)[], sinks: readonly Found[]): Step[] =>
+      stepsAt(level, nodes, sinks, used);
+
+    for (const target of select.nodes('targetList')) {
+      const name = target.string('name');
+      if (name) {
+        this.aliases.set(name, { node: target.node('val'), depth });
+      }
+    }
+
+    for (const target of select.nodes('targetList')) {
+      this.walk(steps([target.node('val')], plain));
+    }
+    this.walk(steps([select.node('whereClause')], condition));
+    for (const item of select.nodes('fromClause')) {
+      this.walk(steps([item], plain));
+    }
+    for (const clause of ['groupClause', 'distinctClause', 'windowClause']) {
+      this.walk(steps(select.nodes(clause), plain));
+    }
+    this.walk(steps([select.node('havingClause')], condition));
+    for (const sortItem of select.nodes('sortClause')) {
+      const node = sortItem.node('node');
+      const alias = node?.is('ColumnRef') ? this.aliasNamed(node) : undefined;
+      if (alias?.depth === depth) {
+        this.expandAlias(alias, steps([alias.node], condition));
+      } else {
+        this.walk(steps([node], condition));
+      }
+    }
+
+    // The other fields sit beside this level: set-operation arms, VALUES and LIMIT see its CTEs, and the WITH clause
+    // sees the CTEs around it (the walk adds its own per CTE body).
+    const beside: Level = { scopes: outer.scopes, ctes };
+    // `operand` gives one node, a list of nodes or nothing; the steps want a list.
+    return Object.keys(select.fields)
+      .filter((field) => NESTED_ONLY_FIELDS.has(field))
+      .flatMap((field) =>
+        stepsAt(field === 'withClause' ? outer : beside, [select.operand(field) ?? []].flat(), [], used)
+      );
+  }
+
+  /**
+   * A column reference. A single name that is a target-list alias is no column: in a condition of the level that
+   * defines it, its expression counts as a condition instead.
+   */
+  private columnRef(node: AstNode, level: Level, sinks: readonly Found[]): void {
+    // A column outside every SelectStmt (in an UPDATE, say) is not collected.
+    const scope = level.scopes.at(-1);
+    const fields = node.nodes('fields').map((field) => (field.is('String') ? (field.string('sval') ?? '') : '*'));
+    const [first, second] = fields;
+    if (!scope || first === undefined || first === '*') {
+      return;
+    }
+    if (fields.length === 1) {
+      const alias = this.aliases.get(first);
+      if (alias) {
+        if (sinks.includes(this.conditions) && alias.depth === level.scopes.length) {
+          this.expandAlias(alias, stepsAt(level, [alias.node], [this.conditions], false));
+        }
+        return;
+      }
+      const tables = [...scope.tables];
+      for (const found of sinks) {
+        found.unresolved.push({ column: first, tables });
+      }
+    } else if (fields.length === 2 && second !== undefined && second !== '*') {
+      // Qualified column (e.g., u.name), possibly of an enclosing query (a correlated reference).
+      const table = tableForQualifier(level.scopes, first);
+      if (table !== undefined) {
+        for (const found of sinks) {
+          addColumn(found.columns, table, second);
+        }
+      }
+    }
+  }
+
+  private expandAlias(alias: ColumnAlias, steps: readonly Step[]): void {
+    if (this.expanding.has(alias)) {
+      return;
+    }
+    this.expanding.add(alias);
+    this.walk(steps);
+    this.expanding.delete(alias);
+  }
+
+  /** The target-list alias a ColumnRef names, when it is a single name that is one. */
+  private aliasNamed(ref: AstNode): ColumnAlias | undefined {
+    const fields = ref.strings('fields');
+    const [name] = fields;
+    return fields.length === 1 && name !== undefined ? this.aliases.get(name) : undefined;
   }
 }

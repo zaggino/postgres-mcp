@@ -222,18 +222,19 @@ test('analyze_query_indexes with nothing to recommend returns the empty structur
 });
 
 test.each([
-  ['an empty list', [], 'No queries provided for analysis'],
-  ['more than 10 queries', Array.from({ length: 11 }, () => 'SELECT 1'), 'up to 10 queries'],
-])(
-  'analyze_query_indexes with %s is reported with isError and not logged as a server error',
-  async (_case, queries, message) => {
-    const { result, logged } = await callTool('analyze_query_indexes', { queries }, withExtensions('hypopg'));
+  ['an empty list', []],
+  ['more than 10 queries', Array.from({ length: 11 }, () => 'SELECT 1')],
+])('analyze_query_indexes with %s is rejected by input validation without querying', async (_case, queries) => {
+  const queried: string[] = [];
+  const { result, logged } = await callTool('analyze_query_indexes', { queries }, ({ text }) => {
+    queried.push(text);
+    return [noRowsResult];
+  });
 
-    expect(result.isError).toBe(true);
-    expect(JSON.stringify(result.content)).toContain(message);
-    expect(logged.filter((line) => line.startsWith('ERROR'))).toEqual([]);
-  }
-);
+  expect(result.isError).toBe(true);
+  expect(queried).toEqual([]);
+  expect(logged.filter((line) => line.startsWith('ERROR'))).toEqual([]);
+});
 
 /** A database where an index on users.name halves the cost of every plan. */
 function withRecommendableIndex(): QueryHandler {

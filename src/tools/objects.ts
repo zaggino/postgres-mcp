@@ -5,7 +5,7 @@ import * as cell from '../sql/cells.ts';
 import type { SqlExecutor } from '../sql/safe-sql.ts';
 import { SafeSqlDriver, queryRows } from '../sql/safe-sql.ts';
 import type { Row } from '../sql/sql-driver.ts';
-import { formatError, formatTextResponse } from './result.ts';
+import { formatTextResponse } from './result.ts';
 
 /*
  * The listings read pg_catalog rather than information_schema: the information_schema views show only objects the
@@ -205,31 +205,23 @@ const extensionKind: ObjectKind = {
   },
 };
 
-const objectKinds: Record<string, ObjectKind> = {
+/** The object types list_objects and get_object_details accept; the tool schema is built from this list. */
+export const OBJECT_TYPES = ['table', 'view', 'sequence', 'extension'] as const;
+export type ObjectType = (typeof OBJECT_TYPES)[number];
+
+const objectKinds: Record<ObjectType, ObjectKind> = {
   table: tableKind('table', 'BASE TABLE', ['r', 'p']),
   view: tableKind('view', 'VIEW', ['v']),
   sequence: sequenceKind,
   extension: extensionKind,
 };
 
-/** Runs `run` for a supported object type; an unknown type is a tool error. */
-async function withObjectKind(
-  objectType: string,
-  run: (kind: ObjectKind) => Promise<unknown>
-): Promise<CallToolResult> {
-  const kind = Object.hasOwn(objectKinds, objectType) ? objectKinds[objectType] : undefined;
-  if (!kind) {
-    return formatError(`Unsupported object type: ${objectType}`);
-  }
-  return formatTextResponse(toJson(await run(kind)));
-}
-
 export async function listObjects(
   sqlDriver: SqlExecutor,
   schemaName: string,
-  objectType: string
+  objectType: ObjectType
 ): Promise<CallToolResult> {
-  return await withObjectKind(objectType, (kind) => kind.list(sqlDriver, schemaName));
+  return formatTextResponse(toJson(await objectKinds[objectType].list(sqlDriver, schemaName)));
 }
 
 /** The columns, constraints and indexes of the table or view with this oid. */
@@ -312,7 +304,7 @@ export async function getObjectDetails(
   sqlDriver: SqlExecutor,
   schemaName: string,
   objectName: string,
-  objectType: string
+  objectType: ObjectType
 ): Promise<CallToolResult> {
-  return await withObjectKind(objectType, (kind) => kind.details(sqlDriver, schemaName, objectName));
+  return formatTextResponse(toJson(await objectKinds[objectType].details(sqlDriver, schemaName, objectName)));
 }

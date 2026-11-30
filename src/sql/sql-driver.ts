@@ -120,6 +120,9 @@ export function isStatementError(error: unknown): error is pg.DatabaseError {
  * it is unclear whether the connection survived it is not reused.
  */
 function failureKind(error: unknown): 'answered' | 'cancelled' | 'connection' {
+  if (error instanceof CallRefusedError) {
+    return 'answered';
+  }
   if (error instanceof TransformError) {
     // Our own code failed, not the connection, unless the client threw the cause.
     return error.fromClient ? failureKind(error.cause) : 'answered';
@@ -146,6 +149,14 @@ export class TransformError extends Error {
     super(`The statement was rolled back because processing its result failed: ${errorMessage(cause)}`, { cause });
     this.name = 'TransformError';
     this.fromClient = fromClient;
+  }
+}
+
+/** A refusal by our own checks before or instead of running the statement; the connection is fine. */
+export class CallRefusedError extends Error {
+  constructor(message: string, options?: { cause?: unknown }) {
+    super(message, options);
+    this.name = 'CallRefusedError';
   }
 }
 
@@ -346,6 +357,12 @@ export function createPoolFactory(connectTimeoutMs = CONNECT_TIMEOUT_MS): PoolFa
 
 export const defaultPoolFactory: PoolFactory = createPoolFactory();
 
+/** A query run before a call's own, and the check of its rows that refuses the call by throwing. */
+export interface Precheck {
+  query: string;
+  check: (rows: Row[]) => void;
+}
+
 /** Per-call options of the `SqlExecutor` execute methods and `queryRows`. */
 export interface QueryOptions {
   /**
@@ -362,6 +379,11 @@ export interface QueryOptions {
    * validator assumes; restricted mode sets it.
    */
   restrictedSession?: boolean;
+  /**
+   * A query run on the call's connection inside its transaction before the call's query. `check` gets its rows and
+   * throws to refuse the call; a refusal should be a `CallRefusedError`, which leaves the connection usable.
+   */
+  precheck?: Precheck;
 }
 
 /** Options of `executeTable`. */
@@ -399,7 +421,8 @@ export function poolCacheKey(executor: SqlExecutor): DbConnPool | SqlExecutor {
   return executor.pool ?? executor;
 }
 
-interface ExecutionOptions extends QueryOptions {
+/** What executeWithClient needs; the precheck goes to the call's ClientExecutor instead. */
+interface ExecutionOptions extends Pick<QueryOptions, 'cleanup' | 'restrictedSession'> {
   forceReadonly: boolean;
   statementTimeoutSeconds: number;
   signal: AbortSignal | undefined;
@@ -708,12 +731,15 @@ export interface SqlDriverOptions {
   signal?: AbortSignal;
   /** Server-side statement_timeout per query; 0 or undefined means none. */
   statementTimeoutSeconds?: number;
+  /** Runs every statement in a READ ONLY transaction, whatever the caller passes for forceReadonly. */
+  readOnly?: boolean;
 }
 
 /**
  * An executor bound to one checked-out client, so its queries run inside the call's transaction, and the one place a
  * query's last result is shaped. The transaction already decides read-only and the call already set the session, so
- * `forceReadonly` and `restrictedSession` are ignored; `cleanup` and `transform` have no meaning inside it and throw.
+ * `forceReadonly` and `restrictedSession` are ignored; `cleanup` and `transform` have no meaning inside it and throw, and
+ * `precheck` runs before the query.
  */
 class ClientExecutor implements SqlExecutor {
   readonly pool: DbConnPool;
@@ -734,8 +760,21 @@ class ClientExecutor implements SqlExecutor {
   async #send<T>(options: TableOptions, send: () => Promise<T[]>): Promise<T | undefined> {
     // Outside the try: a rejected option is our own error, not the client's.
     rejectCallOptions(options);
+    const { precheck } = options;
+    if (precheck) {
+      const result = (await this.#remember(() => this.#client.query(precheck.query))).at(-1);
+      if (!result) {
+        // Failing closed: no result is not the same as a passed check.
+        throw new CallRefusedError('The precheck query returned no result');
+      }
+      precheck.check(result.rows);
+    }
+    return (await this.#remember(send)).at(-1);
+  }
+
+  async #remember<T>(send: () => Promise<T>): Promise<T> {
     try {
-      return (await send()).at(-1);
+      return await send();
     } catch (error) {
       if (typeof error === 'object' && error !== null) {
         this.#thrown.add(error);
@@ -777,15 +816,22 @@ function rejectCallOptions(options: TableOptions): void {
   }
 }
 
+/** The options a call hands to its in-transaction executor: only the precheck, which runs there. */
+function forwardedOptions({ precheck }: QueryOptions): QueryOptions {
+  return precheck ? { precheck } : {};
+}
+
 /** Adapter that runs queries through a DbConnPool and returns row objects. */
 export class SqlDriver implements SqlExecutor {
   conn?: DbConnPool;
   readonly engineUrl: string | undefined;
   readonly signal: AbortSignal | undefined;
   readonly statementTimeoutSeconds: number;
+  readonly readOnly: boolean;
 
-  constructor({ conn, engineUrl, signal, statementTimeoutSeconds }: SqlDriverOptions) {
+  constructor({ conn, engineUrl, signal, statementTimeoutSeconds, readOnly }: SqlDriverOptions) {
     this.signal = signal;
+    this.readOnly = readOnly ?? false;
     this.statementTimeoutSeconds = statementTimeoutSeconds ?? 0;
     if (conn) {
       this.conn = conn;
@@ -817,7 +863,11 @@ export class SqlDriver implements SqlExecutor {
     forceReadonly = false,
     options: QueryOptions = {}
   ): Promise<ResultSet> {
-    return await this.#execute((tx) => tx.executeResultSet(query, params), forceReadonly, options);
+    return await this.#execute(
+      (tx) => tx.executeResultSet(query, params, false, forwardedOptions(options)),
+      forceReadonly,
+      options
+    );
   }
 
   /** Like executeResultSet without parameters, with rows as arrays so duplicate column names keep every value. */
@@ -828,7 +878,7 @@ export class SqlDriver implements SqlExecutor {
   ): Promise<Table> {
     return await this.#execute(
       async (tx) => {
-        const table = await tx.executeTable(query);
+        const table = await tx.executeTable(query, false, forwardedOptions(options));
         if (!transform) {
           return table;
         }
@@ -854,8 +904,9 @@ export class SqlDriver implements SqlExecutor {
     const client = await this.#checkout(conn);
     try {
       const result = await executeWithClient(client, (c) => run(new ClientExecutor(c, conn)), {
-        ...options,
-        forceReadonly,
+        cleanup: options.cleanup,
+        restrictedSession: options.restrictedSession,
+        forceReadonly: forceReadonly || this.readOnly,
         statementTimeoutSeconds: this.statementTimeoutSeconds,
         signal: this.signal,
       });

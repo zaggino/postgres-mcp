@@ -21,16 +21,16 @@ export function defaultStatementTimeoutSeconds(accessMode: AccessMode): number {
   return accessMode === AccessMode.RESTRICTED ? RESTRICTED_TIMEOUT_SECONDS : 0;
 }
 
-export type SqlDriverFactoryOptions = Pick<SqlDriverOptions, 'signal'> &
+export type SqlDriverFactoryOptions = Pick<SqlDriverOptions, 'signal' | 'readOnly'> &
   Required<Pick<SqlDriverOptions, 'statementTimeoutSeconds'>>;
 
 /** Get the appropriate SQL driver for the access mode. */
 export function getSqlDriver(
   accessMode: AccessMode,
   conn: DbConnPool,
-  { signal, statementTimeoutSeconds }: SqlDriverFactoryOptions
+  { signal, statementTimeoutSeconds, readOnly }: SqlDriverFactoryOptions
 ): SqlExecutor {
-  const baseDriver = new SqlDriver({ conn, signal, statementTimeoutSeconds });
+  const baseDriver = new SqlDriver({ conn, signal, statementTimeoutSeconds, readOnly });
 
   if (accessMode === AccessMode.RESTRICTED) {
     return new SafeSqlDriver(baseDriver);

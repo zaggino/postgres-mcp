@@ -1,18 +1,10 @@
-import { errorMessage } from '../errors.ts';
-import type { JsonObject } from '../json.ts';
-import { isJsonObject } from '../json.ts';
-import { ALLOWED_EXTENSIONS, ALLOWED_FUNCTIONS, ALLOWED_NODE_TYPES, ALLOWED_STMT_TYPES } from './allowlists.ts';
-import { parseIndexStmt } from './index-definition.ts';
 import type { Identifier } from './literal.ts';
 import { paramSqlToQuery } from './literal.ts';
-import type { AstValue, RawStmtJson } from './pg-ast.ts';
-import { asWrappedNode, classifyField, classifyValue, parseSql, SqlParseError } from './pg-ast.ts';
+import { QueryValidator } from './query-validator.ts';
+import { shadowPrecheck } from './shadow-check.ts';
 import type { DbConnPool, QueryOptions, ResultSet, Row, SqlExecutor, Table, TableOptions } from './sql-driver.ts';
 import { QueryTimeoutError } from './sql-driver.ts';
 
-const PG_CATALOG_PATTERN = /^pg_catalog\.(?<name>.+)$/u;
-const STMT_NOT_ALLOWED =
-  'Only SELECT, ANALYZE, VACUUM, EXPLAIN, SHOW and other read-only statements are allowed. Received';
 const SQL_COMMENT_PREFIX = '/* postgres-mcp */';
 
 /** The timeout error as upstream words it in restricted mode. */
@@ -32,190 +24,9 @@ export async function queryRows(executor: SqlExecutor, query: string, options?: 
   return (await executor.executeResultSet(query, null, false, options)).rows;
 }
 
-function functionName(funcname: unknown): string {
-  if (!Array.isArray(funcname)) {
-    return '';
-  }
-  return funcname
-    .map((part) => {
-      const node = asWrappedNode(part);
-      if (node?.type !== 'String') {
-        throw new Error('Function name part is not a string');
-      }
-      return typeof node.fields.sval === 'string' ? node.fields.sval : '';
-    })
-    .join('.')
-    .toLowerCase();
-}
-
-/** The text of a string constant, or undefined when the value is not one. */
-function stringConstant(value: unknown): string | undefined {
-  const node = asWrappedNode(value);
-  return node?.type === 'A_Const' && isJsonObject(node.fields.sval) && typeof node.fields.sval.sval === 'string'
-    ? node.fields.sval.sval
-    : undefined;
-}
-
-function isStringConstant(value: unknown): boolean {
-  return stringConstant(value) !== undefined;
-}
-
-function checkLikePattern(fields: JsonObject): void {
-  if ((fields.kind === 'AEXPR_LIKE' || fields.kind === 'AEXPR_ILIKE') && !isStringConstant(fields.rexpr)) {
-    throw new Error('LIKE pattern must be a constant string');
-  }
-}
-
-/** The string constant a call argument is, also when passed by name (`sql_order => '...'`), or undefined. */
-function constantStringArgument(arg: unknown): string | undefined {
-  const node = asWrappedNode(arg);
-  return stringConstant(node?.type === 'NamedArgExpr' ? node.fields.arg : arg);
-}
-
-/**
- * hypopg_create_index takes its CREATE INDEX as a string, which the walk would otherwise pass as an opaque constant:
- * it must be one constant CREATE INDEX on a table (see parseIndexStmt), and the expressions of its elements and INCLUDE
- * columns and its predicate pass the same allowlists as the statement around it.
- */
-function checkHypotheticalIndexDefinition(args: unknown): void {
-  const list: readonly unknown[] = Array.isArray(args) ? args : [];
-  const definition = list.length === 1 ? constantStringArgument(list[0]) : undefined;
-  if (definition === undefined) {
-    throw new Error('hypopg_create_index takes one constant CREATE INDEX');
-  }
-  const { elements, including, whereClause } = parseIndexStmt(definition);
-  for (const element of [...elements, ...including]) {
-    validateValue(classifyValue(element.expr));
-  }
-  validateValue(classifyValue(whereClause));
-}
-
-function checkFunctionCall(fields: JsonObject): void {
-  const name = functionName(fields.funcname);
-  const unqualified = PG_CATALOG_PATTERN.exec(name)?.groups?.name ?? name;
-  if (!ALLOWED_FUNCTIONS.has(unqualified)) {
-    throw new Error(`Function ${name} is not allowed`);
-  }
-  if (unqualified === 'hypopg_create_index') {
-    checkHypotheticalIndexDefinition(fields.args);
-  }
-}
-
-function checkExplain(fields: JsonObject): void {
-  const options = Array.isArray(fields.options) ? fields.options : [];
-  for (const option of options) {
-    const node = asWrappedNode(option);
-    if (node?.type === 'DefElem' && node.fields.defname === 'analyze') {
-      throw new Error('EXPLAIN ANALYZE is not supported');
-    }
-  }
-}
-
-function checkNodeRules(type: string, fields: JsonObject): void {
-  switch (type) {
-    case 'A_Expr': {
-      checkLikePattern(fields);
-      break;
-    }
-    case 'FuncCall': {
-      checkFunctionCall(fields);
-      break;
-    }
-    case 'SelectStmt': {
-      if (Array.isArray(fields.lockingClause) && fields.lockingClause.length) {
-        throw new Error('Locking clause on select is prohibited');
-      }
-      break;
-    }
-    case 'ExplainStmt': {
-      checkExplain(fields);
-      break;
-    }
-    case 'CreateExtensionStmt': {
-      if (typeof fields.extname !== 'string' || !ALLOWED_EXTENSIONS.has(fields.extname)) {
-        throw new Error(`CREATE EXTENSION ${String(fields.extname)} is not supported`);
-      }
-      break;
-    }
-    default: {
-      break;
-    }
-  }
-}
-
-function validateNode(type: string, fields: JsonObject): void {
-  // pglast models a List as a plain tuple, so it is traversed, not allowlisted.
-  if (type !== 'List') {
-    if (!ALLOWED_NODE_TYPES.has(type)) {
-      throw new Error(`Node type ${type} is not allowed`);
-    }
-    checkNodeRules(type, fields);
-  }
-  for (const [name, value] of Object.entries(fields)) {
-    validateValue(classifyField(type, name, value));
-  }
-}
-
-/**
- * Validates a classified parse-tree value at any depth. A bare struct of
- * unknown type is rejected, never skipped.
- */
-function validateValue(classified: AstValue): void {
-  if (classified.kind === 'list') {
-    for (const item of classified.items) {
-      validateValue(item);
-    }
-  } else if (classified.kind === 'node') {
-    validateNode(classified.node.type, classified.node.fields);
-  } else if (classified.kind === 'struct') {
-    throw new Error('Unrecognised structure in parse tree');
-  }
-}
-
-function validateStatement(raw: RawStmtJson): void {
-  const inner = asWrappedNode(raw.stmt);
-  if (!(inner && ALLOWED_STMT_TYPES.has(inner.type))) {
-    throw new Error(`${STMT_NOT_ALLOWED} statement type: ${inner?.type ?? 'unknown'}`);
-  }
-  validateNode('RawStmt', raw);
-}
-
-/** Raised when restricted mode refuses a statement. */
-export class QueryValidationError extends Error {
-  constructor(message: string, options?: { cause?: unknown }) {
-    super(message, options);
-    this.name = 'QueryValidationError';
-  }
-}
-
-/** The statement as restricted mode sends it, once it has passed validation. */
-async function checked(query: string): Promise<string> {
-  await validateQuery(query);
+/** The statement as restricted mode sends it. */
+function prefix(query: string): string {
   return `${SQL_COMMENT_PREFIX} ${query}`;
-}
-
-async function validateQuery(query: string): Promise<void> {
-  let stmts: readonly RawStmtJson[];
-  try {
-    ({ stmts } = await parseSql(query));
-  } catch (error) {
-    if (error instanceof SqlParseError) {
-      throw new QueryValidationError('Failed to parse SQL statement', { cause: error });
-    }
-    throw error;
-  }
-  if (stmts.length === 0) {
-    throw new QueryValidationError('No SQL statement to run');
-  }
-  try {
-    for (const stmt of stmts) {
-      validateStatement(stmt);
-    }
-  } catch (error) {
-    throw new QueryValidationError(`Error validating query: ${errorMessage(error)}`, {
-      cause: error,
-    });
-  }
 }
 
 /** Wraps an executor so only read-only, allowlisted SQL reaches the database. */
@@ -267,11 +78,17 @@ export class SafeSqlDriver implements SqlExecutor {
     { cleanup }: QueryOptions,
     run: (prefixed: string, options: QueryOptions) => Promise<T>
   ): Promise<T> {
+    const validator = new QueryValidator();
+    if (cleanup !== undefined) {
+      await validator.validate(cleanup);
+    }
+    await validator.validate(query);
     const options: QueryOptions = {
       restrictedSession: true,
-      ...(cleanup === undefined ? {} : { cleanup: await checked(cleanup) }),
+      precheck: shadowPrecheck(validator.names),
+      ...(cleanup === undefined ? {} : { cleanup: prefix(cleanup) }),
     };
-    const prefixed = await checked(query);
+    const prefixed = prefix(query);
     try {
       return await run(prefixed, options);
     } catch (error) {

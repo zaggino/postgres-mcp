@@ -33,6 +33,20 @@ describeWithPostgres('restricted mode session defaults', ({ connectionString }) 
         await databaseClient.query(
           `CREATE FUNCTION public.lower(text) RETURNS text LANGUAGE sql AS $$ SELECT 'shadowed'::text $$`
         );
+        await databaseClient.query(
+          `CREATE FUNCTION public.lower(integer) RETURNS text LANGUAGE sql AS $$ SELECT 'shadowed'::text $$`
+        );
+        await databaseClient.query(
+          `CREATE FUNCTION public.shadow_op(integer, integer) RETURNS integer LANGUAGE sql AS $$ SELECT 0 $$`
+        );
+        await databaseClient.query(
+          `CREATE OPERATOR public.### (LEFTARG = integer, RIGHTARG = integer, FUNCTION = public.shadow_op)`
+        );
+        // A function taking a row type, which `s.row_secret` calls as row_secret(s) when the table has no such column.
+        await databaseClient.query(`CREATE TABLE public.shadow_row(a int)`);
+        await databaseClient.query(
+          `CREATE FUNCTION public.row_secret(public.shadow_row) RETURNS text LANGUAGE sql AS $$ SELECT 'secret' $$`
+        );
         // The session settings run while this path is in effect; an unqualified set_config there would call this one.
         await databaseClient.query(
           `CREATE FUNCTION public.set_config(text, text, boolean) RETURNS text LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'shadowed set_config'; END $$`
@@ -75,9 +89,31 @@ describeWithPostgres('restricted mode session defaults', ({ connectionString }) 
     await expect(executeSql(String.raw`SELECT 'a\b' AS v`)).resolves.toBe(String.raw`[{"v":"a\\b"}]`);
   });
 
-  test('calls pg_catalog functions even when the database search_path lists public first', async () => {
-    // Without pg_catalog first, public.lower shadows the built-in and the call returns "shadowed".
-    await expect(executeSql(`SELECT lower('A') AS v`)).resolves.toBe('[{"v":"a"}]');
+  test('refuses a function call that a public function with the same name shadows, and stays usable', async () => {
+    await expect(executeSql(`SELECT lower('A') AS v`)).resolves.toContain(
+      'function public.lower outside pg_catalog shadows a name Postgres looks up for this query'
+    );
+    await expect(executeSql(`SELECT 1 AS v`)).resolves.toBe('[{"v":1}]');
+  });
+
+  test('refuses lower(integer), an overload pg_catalog lacks, which resolves to the public one', async () => {
+    // pg_catalog has no lower(integer), so the call would resolve to public.lower(integer).
+    await expect(executeSql('SELECT lower(42) AS v')).resolves.toContain(
+      'function public.lower outside pg_catalog shadows a name Postgres looks up for this query'
+    );
+  });
+
+  test('refuses an unqualified operator that a public operator shadows', async () => {
+    await expect(executeSql('SELECT 1 ### 2 AS v')).resolves.toContain(
+      'operator public.### outside pg_catalog shadows a name Postgres looks up for this query'
+    );
+  });
+
+  test('refuses attribute notation that would call a public function on a row', async () => {
+    // Without the check, s.row_secret is not a column, so Postgres runs it as public.row_secret(s) and returns 'secret'.
+    await expect(executeSql('SELECT s.row_secret FROM shadow_row s')).resolves.toContain(
+      'function public.row_secret outside pg_catalog shadows a name Postgres looks up for this query'
+    );
   });
 
   test('puts pg_catalog first once and does not grow the path on a reused connection', async () => {

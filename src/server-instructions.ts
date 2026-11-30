@@ -9,8 +9,8 @@ function accessModeClause({ accessMode, statementTimeoutSeconds: seconds }: Data
       : 'Access mode is restricted: read-only, with no statement timeout.';
   }
   return seconds > 0
-    ? `Access mode is unrestricted: statements can write, and Postgres cancels each statement after ${seconds} s.`
-    : 'Access mode is unrestricted: statements can write and have no timeout.';
+    ? `Access mode is unrestricted: execute_sql can write, the other tools run read-only, and Postgres cancels each statement after ${seconds} s.`
+    : 'Access mode is unrestricted: execute_sql can write, the other tools run read-only, and statements have no timeout.';
 }
 
 /** Whether the cancel_query tool is registered; it is only in unrestricted mode. */

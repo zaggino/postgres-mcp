@@ -8,6 +8,7 @@ import type { PoolLike } from '../../../src/sql/sql-driver.ts';
 import {
   createPoolFactory,
   DbConnPool,
+  CallRefusedError,
   poolConfig,
   QueryCancelledError,
   SqlDriver,
@@ -112,6 +113,45 @@ test('a failed cleanup statement destroys the connection and keeps the call resu
 
   expect(result.rows).toEqual(TWO_ROWS);
   expect(fake.releases).toEqual([undefined, true]);
+});
+
+test('a refused precheck rolls the call back before its query is sent and keeps the connection', async () => {
+  const { fake, conn, driver } = driverFor(({ text }) =>
+    text === 'SELECT shadows' ? [rowsResult(TWO_ROWS)] : [noRowsResult]
+  );
+  const precheck = {
+    query: 'SELECT shadows',
+    check: (rows: unknown[]) => {
+      throw new CallRefusedError(`${rows.length} shadows`);
+    },
+  };
+
+  await expect(driver.executeResultSet('SELECT 1', null, true, { precheck })).rejects.toThrow('2 shadows');
+  await driver.executeResultSet('SELECT 1', null, true, { precheck: { ...precheck, check: () => {} } });
+
+  expect(issued(fake)).toEqual([
+    'BEGIN TRANSACTION READ ONLY',
+    'SELECT shadows',
+    'ROLLBACK',
+    'BEGIN TRANSACTION READ ONLY',
+    'SELECT shadows',
+    'SELECT 1',
+    'ROLLBACK',
+  ]);
+  expect(conn.isValid).toBe(true);
+  expect(fake.releases).toEqual([undefined, false, false]);
+});
+
+test('a precheck that returns no result refuses the call, never sends the query and keeps the connection', async () => {
+  const { fake, driver } = driverFor(({ text }) => (text === 'SELECT shadows' ? [] : [noRowsResult]));
+  const precheck = { query: 'SELECT shadows', check: () => {} };
+
+  await expect(driver.executeResultSet('SELECT 1', null, true, { precheck })).rejects.toThrow(
+    new CallRefusedError('The precheck query returned no result')
+  );
+
+  expect(issued(fake)).toEqual(['BEGIN TRANSACTION READ ONLY', 'SELECT shadows', 'ROLLBACK']);
+  expect(fake.releases).toEqual([undefined, false]);
 });
 
 test('a lost connection destroys the client and makes the next call reconnect', async () => {

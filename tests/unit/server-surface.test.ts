@@ -52,17 +52,17 @@ const EXPECTED_TOOLS: ExpectedTool[] = [
   {
     name: 'analyze_workload_indexes',
     outputSchema: true,
-    params: ['database', 'max_index_size_mb', 'method'],
+    params: ['database', 'max_index_size_mb'],
     required: ['database'],
-    defaults: { max_index_size_mb: 10_000, method: 'dta' },
+    defaults: { max_index_size_mb: 10_000 },
     annotations: { title: 'Analyze Workload Indexes', readOnlyHint: true },
   },
   {
     name: 'analyze_query_indexes',
     outputSchema: true,
-    params: ['database', 'queries', 'max_index_size_mb', 'method'],
+    params: ['database', 'queries', 'max_index_size_mb'],
     required: ['database', 'queries'],
-    defaults: { max_index_size_mb: 10_000, method: 'dta' },
+    defaults: { max_index_size_mb: 10_000 },
     annotations: { title: 'Analyze Query Indexes', readOnlyHint: true },
   },
   {
@@ -134,6 +134,22 @@ test('execute_sql without sql is rejected without querying the database', async 
   const client = await connectClient(createServer(registry));
 
   const result = await client.callTool({ name: 'execute_sql', arguments: { database: 'app' } });
+
+  expect(result.isError).toBe(true);
+  expect(fakes.get('app')?.queries ?? []).toEqual([]);
+});
+
+test.each([
+  ['list_objects', { schema_name: 'public', object_type: 'index' }],
+  ['get_object_details', { schema_name: 'public', object_name: 'i', object_type: 'index' }],
+  ['get_top_queries', { sort_by: 'bogus' }],
+  ['get_top_queries', { limit: 0 }],
+  ['analyze_workload_indexes', { max_index_size_mb: 0 }],
+])('%s rejects %j without querying the database', async (name, args) => {
+  const { registry, fakes } = createTestRegistry(['app']);
+  const client = await connectClient(createServer(registry));
+
+  const result = await client.callTool({ name, arguments: { database: 'app', ...args } });
 
   expect(result.isError).toBe(true);
   expect(fakes.get('app')?.queries ?? []).toEqual([]);

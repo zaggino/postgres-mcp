@@ -17,7 +17,9 @@ test('the instructions state the access mode in effect and where to report serve
   const unrestricted = await instructions({ accessMode: AccessMode.UNRESTRICTED });
 
   expect(restricted).toContain('Access mode is restricted: read-only, and Postgres cancels each statement after 30 s.');
-  expect(unrestricted).toContain('Access mode is unrestricted: statements can write and have no timeout.');
+  expect(unrestricted).toContain(
+    'Access mode is unrestricted: execute_sql can write, the other tools run read-only, and statements have no timeout.'
+  );
   expect(restricted).toContain('Cancelling a call cancels its running statement.');
   expect(restricted).toContain(ISSUES_URL);
   expect(unrestricted).toContain(ISSUES_URL);
@@ -37,7 +39,7 @@ test('the instructions point to cancel_query only in unrestricted mode', async (
 
 test('the instructions state a non-default statement timeout', async () => {
   await expect(instructions({ accessMode: AccessMode.UNRESTRICTED, statementTimeoutSeconds: 5 })).resolves.toContain(
-    'statements can write, and Postgres cancels each statement after 5 s.'
+    'the other tools run read-only, and Postgres cancels each statement after 5 s.'
   );
   await expect(instructions({ accessMode: AccessMode.RESTRICTED, statementTimeoutSeconds: 0 })).resolves.toContain(
     'read-only, with no statement timeout.'

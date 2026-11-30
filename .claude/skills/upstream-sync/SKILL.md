@@ -16,7 +16,7 @@ gh api "repos/crystaldba/postgres-mcp/compare/<marker-sha>...main" \
   --jq '.commits[] | "\(.sha[0:7]) \(.commit.author.date[0:10]) \(.commit.message | split("\n")[0])"'
 ```
 
-No output means nothing new: report that and stop, without a pull request; the marker's date moves only with a reviewed commit. The compare API lists at most 250 commits; with more, review the first 250 and move the marker to the last of them. No upstream remote and no merge: the GitHub "behind" counter stays non-zero by design.
+No output means nothing new: report that and stop, without a pull request; the marker's date moves only with a reviewed commit. If the compare fails (the marker SHA no longer resolves upstream), stop and report it; do not guess a range. The compare API lists at most 250 commits; with more, review the first 250 and move the marker to the last of them. No upstream remote and no merge: the GitHub "behind" counter stays non-zero by design.
 
 ## 2. Triage every commit
 
@@ -24,25 +24,29 @@ Read each commit's pull request (`gh pr view <n> -R crystaldba/postgres-mcp --js
 
 | Class                     | Meaning                                                                                                     | Outcome                       |
 | ------------------------- | ----------------------------------------------------------------------------------------------------------- | ----------------------------- |
-| **Applies**               | The defect, gap or feature exists here too.                                                                 | A `docs/TODO.md` entry, or an addition to the open entry on the same issue |
+| **Applies**               | The defect, gap or feature exists here too.                                                                 | New TODO entry, or extend the open one |
 | **Already covered**       | This code already has the fix or feature. Cite the file and line, or the PR here.                           | None                          |
 | **Intentional difference**| This fork chose otherwise on purpose (for example `isError` semantics, the access-mode design).             | None, unless step 3 says so   |
 | **N/A**                   | Upstream-only: Docker image, PyPI, Python tooling, the LLM tuning method, upstream's own docs and CI setup. | None                          |
 
-A commit that bundles several changes is triaged per change, and each change that applies is its own entry. For each one, search `docs/TODO.md` for an open entry on the same issue: extend that entry (its date stays; its priority and type may change) instead of adding a duplicate. Decide the obvious ones yourself. For each commit whose class depends on reading code here (a behaviour, an allowlist entry, a SQL path), check it with a read-only subagent where one is available (`sonnet-reviewer` if configured), in parallel, or inline otherwise. Brief a subagent with: the upstream PR number, title and diff; the part of this repo to compare (from `AGENTS.md`); the question "does this code have the same defect or gap, and where?"; and the instruction not to edit, check out or switch branches. Its answer is a claim: check the cited lines before using it.
+- A commit that bundles several changes is triaged per change, and each change that applies is its own entry.
+- For each change that applies, search `docs/TODO.md` for an open entry on the same issue and extend it (its date stays; its priority and type may change) instead of adding a duplicate.
+- Decide the obvious ones yourself. Check each commit whose class depends on reading code here (a behaviour, an allowlist entry, a SQL path) with a read-only subagent where one is available (`sonnet-reviewer` if configured), in parallel, or inline otherwise.
+- A subagent's brief carries the upstream PR number, title and diff; the part of this repo to compare (from `AGENTS.md`); the question "does this code have the same defect or gap, and where?"; and the instruction not to edit, check out or switch branches.
+- A subagent's answer is a claim: check the cited lines before using it.
 
 ## 3. Check `docs/upstream.md` against each commit
 
-`docs/upstream.md` tells someone moving from upstream what differs. A commit that makes upstream match an existing entry here (for example, upstream adding a flag an entry says it lacks) makes that entry wrong: list the entry and the correction, which is deleting the entry when no difference is left or rewording what it says upstream does (`AGENTS.md`, "Keep 'Differences from upstream' current"). An **Intentional difference** that the page does not mention yet is a candidate entry, but the page lists changes made by PRs here, so propose it rather than writing it.
+`docs/upstream.md` tells someone moving from upstream what differs. A commit that makes upstream match an existing entry here (for example, upstream adding a flag an entry says it lacks) makes that entry wrong: list the entry and the correction, which is deleting the entry when no difference is left or rewording what it says upstream does (`AGENTS.md`, "Keep 'Differences from upstream' current"). Do this for every commit that is not **N/A**, an **Applies** one included. An **Intentional difference** that the page does not mention yet is a candidate entry: propose it rather than writing it.
 
 ## 4. Present the triage and wait
 
-Show the user one table: upstream PR (linked), title, class, the evidence (file and line here, or the reason), and for **Applies** the proposed TODO heading (priority and type), or the open entry it extends. Add the `docs/upstream.md` corrections and candidates from step 3. Write nothing until the user approves; apply their changes to the table first.
+Show the user one table: upstream PR (linked), title, class, the evidence (file and line here, or the reason), the `docs/upstream.md` entries checked in step 3, and for **Applies** the proposed TODO heading (priority and type), or the open entry it extends. Add the `docs/upstream.md` corrections and candidates from step 3. Write nothing until the user approves; apply their changes to the table first.
 
 ## 5. Write
 
 - **`docs/TODO.md`**: the approved new entries and extensions, following `AGENTS.md` ("Follow-ups"). Each links the upstream pull request (`[crystaldba/postgres-mcp#N](https://github.com/crystaldba/postgres-mcp/pull/N)`) as the reference for its fix.
-- **`docs/upstream.md`**: the approved corrections, and the marker moved to the last commit reviewed, as a 7-character SHA with today's date.
+- **`docs/upstream.md`**: the approved corrections; each approved candidate, appended as an entry starting with the link of the PR here that made the difference; and the marker moved to the last commit reviewed, as a 7-character SHA with today's date.
 
 ## 6. Deliver
 

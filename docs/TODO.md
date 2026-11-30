@@ -201,21 +201,9 @@ In unrestricted mode, SQL that ends its own transaction (`COMMIT; SELECT ...`) h
 
 `SqlDriver.executeTable` in `src/sql/sql-driver.ts` decides whether a failed `transform` lost the connection by asking `ClientExecutor.threw(error)`, which looks the error object up in a `WeakSet` of what the client threw; `failureKind` and `mapExecutionError` then special-case `TransformError`. This holds only while the client's error object reaches the transform's `catch` unchanged: a transform or wrapper that rethrows it as a new error with `{ cause }` turns a lost socket into a kept connection and a pool marked reachable, and no test pins it. Either record the client's last failure on `ClientExecutor` and give `TransformError` a precomputed failure kind, or wrap what a `ClientLike` throws that is neither a `pg.DatabaseError` nor a cancellation in a `ConnectionLostError` at checkout, so `failureKind` is purely type-based (this fits "One transaction primitive on SqlExecutor").
 
-## 2026-11-29 · Minor · Docs · Transaction-mode connection poolers are unsupported
-
-Each call sends its session settings (`statement_timeout`, and in restricted mode `standard_conforming_strings = on` and `pg_catalog` first on `search_path`) in their own message before `BEGIN` (`sessionSettings` in `src/sql/sql-driver.ts`), so they outlast the call's ROLLBACK and cover its cleanup. Behind a transaction-mode pooler such as PgBouncer that message and the transaction can reach different backends: restricted mode would then lose the `standard_conforming_strings` and `search_path` guarantees and the timeout, and the SETs would persist on another client's backend. Hypothetical indexes and the `hypopg_reset()` cleanup already need one backend per connection too. Document in the README that the server needs a direct or session-mode connection; the settings cannot move into the `BEGIN` message, because Postgres then makes them part of the transaction and the ROLLBACK reverts them.
-
 ## 2026-11-29 · Minor · Refactor · The restricted-mode rule checks read raw parse-tree JSON
 
 `validateNode` in `src/sql/safe-sql.ts` walks the tree through `classifyField` (`src/sql/pg-ast.ts`), but the rule checks it calls (`functionName`, `stringConstant`, `constantStringArgument`, `checkExplain`) still decode their nodes from raw JSON with `asWrappedNode` and `isJsonObject`. The walk and the rules therefore read the tree two ways. Port them to `AstNode` accessors, but not naively: `functionName` throws on a name part that is not a `String` node, while `nodes()` and `strings()` drop such parts silently, so a direct port would loosen a restricted-mode check.
-
-## 2026-11-29 · Major · Security · Restricted mode can call a non-catalog overload of an allowlisted function
-
-`checkFunctionCall` in `src/sql/safe-sql.ts` allowlists functions by bare name. The restricted session settings (`sessionSettings` in `src/sql/sql-driver.ts`) put `pg_catalog` first on `search_path`, but path order only decides between identical signatures: Postgres picks the best-matching overload across every schema on the path. A `public.lower(integer)` created by someone with DDL rights therefore runs for a restricted `SELECT lower(42)`, since no `pg_catalog.lower` takes an integer. Closing it needs a check of what a call resolves to, not of its name. Two options: refuse restricted calls on a database where a schema on the path other than `pg_catalog` holds a non-extension function with an allowlisted name; or send the SQL with every allowlisted call qualified with `pg_catalog`.
-
-## 2026-11-29 · Major · Security · Restricted mode does not check operator names
-
-`checkNodeRules` in `src/sql/safe-sql.ts` checks an `A_Expr` only for LIKE patterns, and never checks its operator name. `OPERATOR(public.===)`, or an unqualified operator that exists only outside `pg_catalog`, runs the function behind an operator someone with DDL rights created, bypassing the function allowlist. Reject a schema-qualified operator other than `pg_catalog`, and allowlist the bare operator names. Casts to user-defined types, which run their I/O functions, are a similar unchecked path that has not been traced yet.
 
 ## 2026-11-29 · Minor · Bug · The advisor's table size ignores the table's schema
 
@@ -252,3 +240,11 @@ Collectors drop the schema, so two tables of the same name in different schemas 
 ## 2026-11-29 · Minor · Tests · Condition column collector lacks scope tests
 
 `ConditionColumnCollector` (`src/index/condition-column-collector.ts`) has no unit test for three scope cases that `ColumnCollector` covers: a condition on a FROM-subquery alias or WITH name (`WHERE s.id > 5`) must not create a phantom table, a condition column after a subquery in the same scope must still be collected, and a WITH name used inside a nested subquery or shadowing a real table must resolve as in Postgres. A regression in its own scope handling would go unnoticed. Moot if the collectors are merged into one scope-chain walk.
+
+## 2026-11-30 · Minor · Security · Restricted mode does not check casts to user-defined types or domain constraints
+
+A cast to a user-defined type runs its input function, a domain cast runs its CHECK expressions, and a user-defined cast runs its cast function; none of these goes through the allowlists, because `checkNodeRules` in `src/sql/safe-sql.ts` sees only the `TypeCast` node. Options: refuse casts to types outside `pg_catalog`, or extend the shadow precheck to cast and type names.
+
+## 2026-11-30 · Minor · Security · DDL between the shadow check and the query is not seen
+
+The precheck (`SHADOW_QUERY` in `src/sql/safe-sql.ts`, run by `ClientExecutor` in `src/sql/sql-driver.ts`) reads the catalogs before the query in the same transaction, but catalog lookups for name resolution use the latest committed state, not the transaction snapshot, so a function or operator committed in between is resolved without being checked. The window is narrow and needs concurrent DDL rights.

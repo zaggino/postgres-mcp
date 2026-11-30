@@ -21,8 +21,10 @@ The fork no longer tracks upstream and fixes inherited defects as it finds them.
 - In restricted mode, every `hypopg_create_index` call (from `execute_sql`, `explain_query` or the index advisor) must pass one constant `CREATE [UNIQUE] INDEX` on a table, with at most an INCLUDE list and a predicate and no storage options, whose expressions and predicate may only call functions restricted mode allows. Upstream passed the string through unchecked.
 - `execute_sql` resets hypothetical indexes (`hypopg_reset()`) on its connection after a call whose SQL names a hypopg function, so they last for that call only; upstream left them on the pooled connection, where later plans could use them.
 - Index recommendation results have no advisor debug trace; upstream adds `_langfuse_trace` unless `POSTGRES_MCP_INCLUDE_LANGFUSE_TRACE=false`.
-- The experimental LLM index tuning method (`method="llm"`) is not included. `method` accepts only `"dta"`.
-- Restricted mode runs statements in an enforced read-only transaction. It also sets `standard_conforming_strings = on` for every call, so a role or database that turns it off cannot make Postgres read a string literal differently from the validator, and puts `pg_catalog` first on `search_path`, so a same-named function elsewhere on the path cannot stand in for an allowlisted built-in. It rejects a query with no statement.
+- The experimental LLM index tuning method (`method="llm"`) is not included, and the `method` parameter is gone from `analyze_workload_indexes` and `analyze_query_indexes`.
+- Restricted mode runs statements in an enforced read-only transaction. It also sets `standard_conforming_strings = on` for every call, so a role or database that turns it off cannot make Postgres read a string literal differently from the validator, and puts `pg_catalog` first on `search_path`, which settles a same-named function with an identical signature elsewhere on the path. Postgres can still pick another overload or operator from a different schema, so each call also refuses, before the query and inside its transaction, when a schema on the path other than `pg_catalog` holds a non-extension function or operator with the name of an unqualified function or operator the query uses (or of `=`, `<>`, `<`, `>`, `<=`, `>=`); the refusal names the `schema.name`. An operator qualified with a schema other than `pg_catalog` is rejected statically. Function and operator names are compared exactly as parsed, so a quoted `"LOWER"(...)` or `"pg_catalog.lower"(...)` is not folded onto an allowlisted name and is rejected. It rejects a query with no statement.
+- `object_type` (`get_object_details`, `list_objects`) and `sort_by` (`get_top_queries`) are enums, and `limit` (at least 1), `max_index_size_mb` (above 0) and `queries` (1 to 10 items) are bounded in the tool schema.
+- Tools annotated read-only (`explain_query`, the index advisors, `analyze_db_health`, the listing tools, `get_top_queries`, and `execute_sql` in restricted mode) run in a read-only transaction in unrestricted mode too, so `explain_query` with `analyze: true` cannot write. Upstream commits them.
 - Restricted mode rejects `ts_stat` and `ts_rewrite`, which run query text the validator never checks; upstream allows them.
 - The default access mode is `restricted`. Upstream defaults to `unrestricted`.
 - SQL is parsed with the PostgreSQL 18 grammar (`libpg-query`) instead of the PostgreSQL 17 grammar (pglast).
@@ -66,6 +68,7 @@ The server supports the [stdio](https://modelcontextprotocol.io/docs/concepts/tr
 
 1. Access credentials for your database. You can check them with `psql` or a GUI tool such as [pgAdmin](https://www.pgadmin.org/).
 2. Node.js 26 or higher.
+3. A direct or session-mode connection to Postgres, not a transaction-mode pooler such as PgBouncer: session settings and hypothetical indexes need the same backend for the whole call.
 
 ### Run the server
 
@@ -110,7 +113,7 @@ To run the published package instead of a clone, use `npx` as the command and `"
 ### Access modes
 
 - **Unrestricted**: full read/write access to data and schema. Suitable for development.
-- **Restricted**: SQL is parsed and checked against allowlists of statements, node types and functions, executed in a read-only transaction, and each statement is limited to 30 seconds by default. Suitable for production.
+- **Restricted**: SQL is parsed and checked against allowlists of statements, node types and functions, executed in a read-only transaction, and each statement is limited to 30 seconds by default. The checks apply to the SQL the agent sends; objects defined in the database (views, domains, casts, row-level security policies and the functions they call) run as defined and are trusted, so restricted mode is only as safe as the roles that can create objects in the database.
 
 Select the mode with `--access-mode=restricted` (the default) or `--access-mode=unrestricted`.
 
@@ -378,7 +381,7 @@ The simplest way to guarantee read-only SQL is a database user with read-only pe
 ROLLBACK; DROP TABLE users;
 ```
 
-To prevent this the SQL is parsed before execution with `libpg-query`, and anything that is not on an allowlist of statement types, parse tree nodes, functions and extensions is rejected. That includes `COMMIT` and `ROLLBACK`. The common stored procedure languages, including PL/pgSQL and PL/Python, do not allow `COMMIT` or `ROLLBACK` inside functions, but if you have unsafe procedural languages enabled, the read-only protection could be circumvented.
+To prevent this the SQL is parsed before execution with `libpg-query`, and anything that is not on an allowlist of statement types, parse tree nodes, functions and extensions is rejected. That includes `COMMIT` and `ROLLBACK`. Function and operator names are checked too, and a call is refused when a function or operator of the same name in another schema on the search path could be picked instead. Objects the database defines itself (views, domains, casts, policies) are not checked and are trusted. The common stored procedure languages, including PL/pgSQL and PL/Python, do not allow `COMMIT` or `ROLLBACK` inside functions, but if you have unsafe procedural languages enabled, the read-only protection could be circumvented.
 
 Restricted mode also limits each statement to 30 seconds by default (`--statement-timeout`). Postgres enforces the limit and cancels the statement.
 

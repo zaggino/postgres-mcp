@@ -5,9 +5,7 @@
 
 A Postgres MCP server with index tuning, explain plans, health checks, and safe SQL execution.
 
-> This is a fork of [crystaldba/postgres-mcp](https://github.com/crystaldba/postgres-mcp) (Postgres MCP Pro), rewritten in TypeScript and published on npm as [`@zaggino/postgres-mcp`](https://www.npmjs.com/package/@zaggino/postgres-mcp). Credit for the design, the index tuning approach and the original implementation goes to Crystal DBA.
-
-The fork no longer tracks upstream and fixes inherited defects as it finds them. See [Differences from upstream](docs/upstream.md) for what changed.
+> This is a fork of [crystaldba/postgres-mcp](https://github.com/crystaldba/postgres-mcp) (Postgres MCP Pro), rewritten in TypeScript and published on npm as [`@zaggino/postgres-mcp`](https://www.npmjs.com/package/@zaggino/postgres-mcp). Credit for the design, the index tuning approach and the original implementation goes to Crystal DBA. The fork no longer tracks upstream and fixes inherited defects as it finds them. See [Differences from upstream](docs/upstream.md) for what changed.
 
 ## Overview
 
@@ -265,14 +263,6 @@ Every tool except `list_databases` and `cancel_query` takes a required `database
 - [Postgres MCP Pro](https://github.com/crystaldba/postgres-mcp). The original Python server by Crystal DBA that this project is a TypeScript fork of.
 - [PgHero](https://github.com/ankane/pghero). A performance dashboard for Postgres. The health checks here are adapted from it.
 - [Dexter](https://github.com/ankane/dexter). An automatic indexer for Postgres that also tests hypothetical indexes.
-
-## Frequently asked questions
-
-_What Postgres versions are supported?_
-PostgreSQL 15, 16 and 17 are supported, and the integration tests run against them. SQL is parsed with the PostgreSQL 18 grammar, so restricted mode accepts syntax up to that version.
-
-_Who created this project?_
-This is a TypeScript fork maintained by Martin Zagora. The original project was created by [Crystal DBA](https://www.crystaldba.ai).
 
 ## Issues and contributions
 

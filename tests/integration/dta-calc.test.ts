@@ -725,7 +725,22 @@ describeWithPostgres('database tuning advisor', (postgres) => {
         `
       );
 
-      // Force a thorough ANALYZE to ensure consistent statistics
+      // ANALYZE samples 300 * statistics target rows; at the default target (100) that is 30000 of the 50000 rows,
+      // so estimates and costs vary between runs. A target of 200 samples the whole table, which makes them fixed.
+      await queryRows(
+        sqlDriver,
+        `
+        ALTER TABLE large_table
+            ALTER COLUMN id SET STATISTICS 200,
+            ALTER COLUMN high_cardinality_col1 SET STATISTICS 200,
+            ALTER COLUMN high_cardinality_col2 SET STATISTICS 200,
+            ALTER COLUMN high_cardinality_col3 SET STATISTICS 200,
+            ALTER COLUMN medium_cardinality_col1 SET STATISTICS 200,
+            ALTER COLUMN medium_cardinality_col2 SET STATISTICS 200,
+            ALTER COLUMN low_cardinality_col1 SET STATISTICS 200,
+            ALTER COLUMN low_cardinality_col2 SET STATISTICS 200;
+        `
+      );
       await queryRows(sqlDriver, 'ANALYZE VERBOSE large_table');
 
       // Create queries with different index benefits
@@ -827,12 +842,13 @@ describeWithPostgres('database tuning advisor', (postgres) => {
       // We should have found at least one recommendation for the high-improvement columns
       expect(highImprovementRecommendations, 'No recommendations for high-improvement columns').toBeGreaterThan(0);
 
-      // We should have few or no recommendations for low-improvement columns
-      // Relaxed assertion to allow for occasional outliers
+      // No index on medium_cardinality_col2 improves the workload by the 5% threshold, and among candidates that tie
+      // on cost the advisor keeps the smallest, so the column must not appear, not even as a trailing column of an
+      // index chosen for another query.
       expect(
         lowImprovementRecommendations,
         `Found ${lowImprovementRecommendations} recommendations for low-improvement columns despite diminishing returns threshold`
-      ).toBeLessThanOrEqual(1);
+      ).toBe(0);
 
       // Now test with a lower threshold (1%)
       dta.minTimeImprovement = 0.01;

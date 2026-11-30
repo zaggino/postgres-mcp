@@ -279,7 +279,9 @@ export class DatabaseTuningAdvisor extends IndexTuningBase {
       let bestObjective = currentObjective;
       let bestTimeImprovement = 0;
 
-      for (const candidate of candidatesByKey.values()) {
+      // Visit candidates in a fixed order, so ties do not depend on the order of the workload's queries.
+      const ordered = [...candidatesByKey].toSorted(([a], [b]) => (a < b ? -1 : 1));
+      for (const [, candidate] of ordered) {
         // Additional size from this index
         const indexSize = await this.estimateIndexSize(candidate.table, candidate.columns);
         // Total space with this index = current space + new index size
@@ -307,8 +309,17 @@ export class DatabaseTuningAdvisor extends IndexTuningBase {
         // A configuration the planner costs at zero cannot be beaten.
         const testObjective = testTime > 0 ? pyLog(testTime) + alpha * pyLog(testSpace) : Number.NEGATIVE_INFINITY;
 
-        // Select the index with the best time improvement that meets our threshold
-        if (testObjective < bestObjective && timeImprovement > bestTimeImprovement) {
+        // The objective must improve on the current configuration's, not on the round's best so far.
+        if (testObjective >= currentObjective) {
+          continue;
+        }
+
+        // The largest time improvement wins. Candidates often tie on planner cost (trailing columns that do not
+        // change the plan); among those the lower objective, the smaller index, wins.
+        if (
+          timeImprovement > bestTimeImprovement ||
+          (bestIndex !== undefined && timeImprovement === bestTimeImprovement && testObjective < bestObjective)
+        ) {
           bestIndex = candidate;
           bestTime = testTime;
           bestSpace = testSpace;

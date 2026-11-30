@@ -298,11 +298,14 @@ async function validateQuery(query: string, names: UsedNames): Promise<void> {
 /** Refuses the call when the shadow query found a function or operator that could replace one the call uses. */
 function refuseShadowing(rows: Row[]): void {
   if (rows.length > 0) {
-    const found = rows.map(
-      (row) =>
-        `${cell.text(row, 'kind')} ${cell.text(row, 'schema')}.${cell.text(row, 'name')} outside pg_catalog shadows a name this query uses`
+    // A set: one clause per name, not one per overload.
+    const found = new Set(
+      rows.map(
+        (row) =>
+          `${cell.text(row, 'kind')} ${cell.text(row, 'schema')}.${cell.text(row, 'name')} outside pg_catalog shadows a name this query uses`
+      )
     );
-    throw new QueryValidationError(`Error validating query: ${found.join('; ')}`);
+    throw new QueryValidationError(`Error validating query: ${[...found].join('; ')}`);
   }
 }
 

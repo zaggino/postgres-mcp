@@ -137,13 +137,15 @@ describe('shadow precheck', () => {
     expect(query).toContain(`ANY ('{"=","<>","<",">","<=",">=","||","~~"}'::pg_catalog.name[])`);
   });
 
-  it('refuses the call naming each shadowing function and operator', async () => {
+  it('refuses the call naming each shadowing function and operator once', async () => {
     const { safeDriver, executeResultSet } = setup();
     await queryRows(safeDriver, 'SELECT 1');
     const { check } = precheckOf(executeResultSet.mock.calls);
 
     expect(() => {
       check([
+        { kind: 'function', schema: 'public', name: 'lower' },
+        // A second overload of the same function.
         { kind: 'function', schema: 'public', name: 'lower' },
         { kind: 'operator', schema: 'app', name: '=' },
       ]);

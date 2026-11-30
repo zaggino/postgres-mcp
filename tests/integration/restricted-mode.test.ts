@@ -33,6 +33,15 @@ describeWithPostgres('restricted mode session defaults', ({ connectionString }) 
         await databaseClient.query(
           `CREATE FUNCTION public.lower(text) RETURNS text LANGUAGE sql AS $$ SELECT 'shadowed'::text $$`
         );
+        await databaseClient.query(
+          `CREATE FUNCTION public.lower(integer) RETURNS text LANGUAGE sql AS $$ SELECT 'shadowed'::text $$`
+        );
+        await databaseClient.query(
+          `CREATE FUNCTION public.shadow_op(integer, integer) RETURNS integer LANGUAGE sql AS $$ SELECT 0 $$`
+        );
+        await databaseClient.query(
+          `CREATE OPERATOR public.### (LEFTARG = integer, RIGHTARG = integer, FUNCTION = public.shadow_op)`
+        );
         // The session settings run while this path is in effect; an unqualified set_config there would call this one.
         await databaseClient.query(
           `CREATE FUNCTION public.set_config(text, text, boolean) RETURNS text LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'shadowed set_config'; END $$`
@@ -75,9 +84,24 @@ describeWithPostgres('restricted mode session defaults', ({ connectionString }) 
     await expect(executeSql(String.raw`SELECT 'a\b' AS v`)).resolves.toBe(String.raw`[{"v":"a\\b"}]`);
   });
 
-  test('calls pg_catalog functions even when the database search_path lists public first', async () => {
-    // Without pg_catalog first, public.lower shadows the built-in and the call returns "shadowed".
-    await expect(executeSql(`SELECT lower('A') AS v`)).resolves.toBe('[{"v":"a"}]');
+  test('refuses a function call that a public function with the same name shadows, and stays usable', async () => {
+    await expect(executeSql(`SELECT lower('A') AS v`)).resolves.toContain('public.lower');
+    await expect(executeSql(`SELECT 1 AS v`)).resolves.toBe('[{"v":1}]');
+  });
+
+  test('refuses a call to an overload that pg_catalog first on the path does not shadow', async () => {
+    // pg_catalog has no lower(integer), so the call would resolve to public.lower(integer).
+    await expect(executeSql('SELECT lower(42) AS v')).resolves.toContain('public.lower');
+  });
+
+  test('refuses an unqualified operator that a public operator shadows', async () => {
+    await expect(executeSql('SELECT 1 ### 2 AS v')).resolves.toContain('public.###');
+  });
+
+  test('rejects an operator qualified with a schema other than pg_catalog', async () => {
+    await expect(executeSql('SELECT 1 OPERATOR(public.###) 2 AS v')).resolves.toContain(
+      'Operator public.### is not allowed'
+    );
   });
 
   test('puts pg_catalog first once and does not grow the path on a reused connection', async () => {

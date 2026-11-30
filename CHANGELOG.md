@@ -1,0 +1,62 @@
+# Changelog
+
+## 1.0.0 (2026-11-30)
+
+
+### ⚠ BREAKING CHANGES
+
+* **restricted:** analyze_workload_indexes and analyze_query_indexes no longer declare method; object_type and sort_by are enums; limit, max_index_size_mb and queries are bounded in the schema; explain_query, the advisors and the other read-only tools can no longer write in unrestricted mode.
+* **top-queries:** get_top_queries now sets isError when pg_stat_statements is installed but not preloaded.
+* POSTGRES_MCP_INCLUDE_LANGFUSE_TRACE and the _langfuse_trace field of the index advisor results are removed. PostgreSQL 15, 16 and 17 are the supported servers; code paths for servers older than 13 are gone.
+* **objects:** list_schemas, list_objects and get_object_details report full data types, privileges, CHECK and EXCLUDE constraint columns and no NOT NULL constraints, and get_object_details returns {} for an object that is not of the given object_type.
+* execute_sql renames a later duplicate column to the lowest free <name>_N instead of keeping only the last value, and returns arrays of enum, composite, domain, box, lseg, line, path and polygon types as JSON arrays instead of array-literal strings.
+* list_databases returns { cli?, config?, servers?: [{ server, prefix?, error?, databases }] } instead of { databases, servers }; an entry is a bare name or { database, state, idle_seconds_left?, error?, last_error? }, without source, and prefix is omitted when empty.
+* the advisor's cost and multiple fields are numbers instead of text, index_estimated_size is replaced by index_size_bytes and total_size_bytes is a number, no recommendations returns an empty recommendations array instead of a sentence, unbounded improvements are null instead of the infinity sign, and a statement Postgres rejects during analysis now sets isError.
+* get_top_queries without pg_stat_statements, and explain_query with hypothetical_indexes but without hypopg, now return the install guidance as an Error: result with isError instead of ordinary output.
+* --transport=sse, --sse-host and --sse-port are removed, and the /sse and /messages endpoints are gone. Use --transport=streamable-http with --streamable-http-host/--streamable-http-port and the /mcp endpoint.
+* execute_sql requires the sql argument; explain_query rejects hypothetical indexes that are not {table, columns: string[], using?} (a string columns value is no longer split into characters); analyze_query_indexes and analyze_workload_indexes omit _langfuse_trace unless POSTGRES_MCP_INCLUDE_LANGFUSE_TRACE=true.
+* execute_sql output changes: date and time values are Postgres text instead of UTC ISO instants (no host time-zone shift, microseconds and infinity kept); bytea is hex text instead of a Buffer object; interval, point and circle are Postgres text instead of objects; int8 above 2^53 and int8[] elements are exact JSON numbers instead of strings; numeric[] elements are strings; float NaN and infinities are the strings "NaN", "Infinity" and "-Infinity" instead of null.
+* without --access-mode or a config accessMode the server now runs in restricted (read-only) mode. Pass --access-mode=unrestricted to keep the previous behaviour.
+* harden SQL error handling and the HTTP transports ([#8](https://github.com/zaggino/postgres-mcp/issues/8))
+* DATABASE_URI and the positional database_url argument are removed, and every tool now requires a database argument.
+* rewrite the server in typescript ([#1](https://github.com/zaggino/postgres-mcp/issues/1))
+
+### Features
+
+* accept comments and trailing commas in the config file ([#9](https://github.com/zaggino/postgres-mcp/issues/9)) ([899ae7f](https://github.com/zaggino/postgres-mcp/commit/899ae7f8c019eb41e17b5175ecca6675df3cf88b))
+* cancel running statements and add a server-side statement timeout ([#14](https://github.com/zaggino/postgres-mcp/issues/14)) ([e98e876](https://github.com/zaggino/postgres-mcp/commit/e98e876fa5f30e4f01ca2e866ada30ba03d592db))
+* default to restricted access mode ([#10](https://github.com/zaggino/postgres-mcp/issues/10)) ([550f4ff](https://github.com/zaggino/postgres-mcp/commit/550f4ffe2ef70b873ac787cfb9cf125da18cd4d7))
+* drop the advisor trace and support PostgreSQL 15 to 17 ([#32](https://github.com/zaggino/postgres-mcp/issues/32)) ([a1e282c](https://github.com/zaggino/postgres-mcp/commit/a1e282cf7f6d8b3e88f397fb0cc031b60650b5a9))
+* flag health, top-queries and index advisor failures with isError ([#25](https://github.com/zaggino/postgres-mcp/issues/25)) ([b0872c2](https://github.com/zaggino/postgres-mcp/commit/b0872c2090d4570678a2c88272f22cd568c2f02e))
+* flag server-side errors and extend the server instructions ([#13](https://github.com/zaggino/postgres-mcp/issues/13)) ([23534eb](https://github.com/zaggino/postgres-mcp/commit/23534eb2e3246f01bd6550060e9d4860ca50d40b))
+* group list_databases output by source ([#27](https://github.com/zaggino/postgres-mcp/issues/27)) ([c64e35f](https://github.com/zaggino/postgres-mcp/commit/c64e35f03565c6cc1595e6f6a84e133fad8e6152))
+* harden SQL error handling and the HTTP transports ([#8](https://github.com/zaggino/postgres-mcp/issues/8)) ([c8f802b](https://github.com/zaggino/postgres-mcp/commit/c8f802b95d260b70c761e0d4376b0a6e18e8fa65))
+* keep every execute_sql column and decode arrays of any type ([#28](https://github.com/zaggino/postgres-mcp/issues/28)) ([2fa611e](https://github.com/zaggino/postgres-mcp/commit/2fa611eebca574e21a8045096a182b6b50515f19))
+* **objects:** list objects from pg_catalog with the role's privileges ([#29](https://github.com/zaggino/postgres-mcp/issues/29)) ([34b8f2e](https://github.com/zaggino/postgres-mcp/commit/34b8f2e75c65fbe4ac27e64b986ba53b59525e4d))
+* remove the SSE transport ([#24](https://github.com/zaggino/postgres-mcp/issues/24)) ([477f255](https://github.com/zaggino/postgres-mcp/commit/477f2551b8ff4afca55496cb79d5a8ffc53df63d))
+* require execute_sql sql, type hypothetical indexes and drop the advisor trace by default ([#23](https://github.com/zaggino/postgres-mcp/issues/23)) ([a211f44](https://github.com/zaggino/postgres-mcp/commit/a211f447a98ce7424b1e4e648c60d372100f7fca))
+* **restricted:** refuse shadowed functions and operators and tighten tool parameters ([#44](https://github.com/zaggino/postgres-mcp/issues/44)) ([cd564ba](https://github.com/zaggino/postgres-mcp/commit/cd564babdcdf274bbf313ac461e2227290295fc5))
+* return postgres values exactly as sent in tool output ([#22](https://github.com/zaggino/postgres-mcp/issues/22)) ([cbdc593](https://github.com/zaggino/postgres-mcp/commit/cbdc593deb0f239e96a250b261b9d6e158a5785e))
+* return typed structured results from the index advisor ([#26](https://github.com/zaggino/postgres-mcp/issues/26)) ([bb00ea1](https://github.com/zaggino/postgres-mcp/commit/bb00ea19c50f2c83fd56166128c87c5f69dfda50))
+* rewrite the server in typescript ([#1](https://github.com/zaggino/postgres-mcp/issues/1)) ([60191d0](https://github.com/zaggino/postgres-mcp/commit/60191d08e2000078f721f11c5f14c6f6b4899167))
+* serve multiple databases from one server ([#7](https://github.com/zaggino/postgres-mcp/issues/7)) ([b5ba64b](https://github.com/zaggino/postgres-mcp/commit/b5ba64b2ff6ea08377ab2f06d7607d3baf88e91a))
+* **top-queries:** report a pg_stat_statements missing from shared_preload_libraries as a missing prerequisite ([#33](https://github.com/zaggino/postgres-mcp/issues/33)) ([721dd96](https://github.com/zaggino/postgres-mcp/commit/721dd96f4ded0e44b5c736571b35664891170e70))
+
+
+### Bug Fixes
+
+* **advisor:** correct parameter binding and keep workload case ([#42](https://github.com/zaggino/postgres-mcp/issues/42)) ([8c91f0b](https://github.com/zaggino/postgres-mcp/commit/8c91f0bb05a8a17ff6b9babc5e0453e0d26f8936))
+* **advisor:** handle zero workload costs in the index search ([#35](https://github.com/zaggino/postgres-mcp/issues/35)) ([3302158](https://github.com/zaggino/postgres-mcp/commit/3302158e089c043b00a3de84fc163d55a973f50a))
+* **advisor:** resolve columns by scope and catalog ([#43](https://github.com/zaggino/postgres-mcp/issues/43)) ([9b2428d](https://github.com/zaggino/postgres-mcp/commit/9b2428d6c38b041d0a3e714be13d55baf9da153d))
+* **config:** default server uris to port 5432 and the postgres database ([#11](https://github.com/zaggino/postgres-mcp/issues/11)) ([0951408](https://github.com/zaggino/postgres-mcp/commit/095140884db57d1d6aa166fb9da77b1cbe20ffb9))
+* decode query rows with strict cell readers and isolate health checks ([#21](https://github.com/zaggino/postgres-mcp/issues/21)) ([cebe91a](https://github.com/zaggino/postgres-mcp/commit/cebe91a3105a11d69a72d985b591a9b80a02f2e2))
+* **execute_sql:** look up array types before the statement commits ([#36](https://github.com/zaggino/postgres-mcp/issues/36)) ([ee9a955](https://github.com/zaggino/postgres-mcp/commit/ee9a95536f096a39eae0874186b27e91e62a551a))
+* **execute_sql:** reset hypothetical indexes after each call ([#34](https://github.com/zaggino/postgres-mcp/issues/34)) ([ae3173e](https://github.com/zaggino/postgres-mcp/commit/ae3173e8d7d9c45cb9dd57bc06a3196452843cf5))
+* **explain:** reset hypothetical indexes on the connection that created them ([#31](https://github.com/zaggino/postgres-mcp/issues/31)) ([505aaf5](https://github.com/zaggino/postgres-mcp/commit/505aaf5b037dcd774f2e66d08a6951588f1ab579))
+* **explain:** validate hypothetical index definitions ([#30](https://github.com/zaggino/postgres-mcp/issues/30)) ([9a01aa6](https://github.com/zaggino/postgres-mcp/commit/9a01aa6cc7b1629669168715dc0fd4bfe179d20c))
+* **health:** repair table-size, version, replication and sequence checks ([#41](https://github.com/zaggino/postgres-mcp/issues/41)) ([85ee8f9](https://github.com/zaggino/postgres-mcp/commit/85ee8f9ce2bced2295b64746a9c325dcb08e68b0))
+* **restricted:** force standard_conforming_strings on for restricted calls ([#37](https://github.com/zaggino/postgres-mcp/issues/37)) ([7c0bf54](https://github.com/zaggino/postgres-mcp/commit/7c0bf54aaa85ab9cb833a97c92c26ec35d632dd4))
+* **restricted:** put pg_catalog first on search_path and reject empty queries ([#40](https://github.com/zaggino/postgres-mcp/issues/40)) ([2d3da6b](https://github.com/zaggino/postgres-mcp/commit/2d3da6b41b1504fdf7c42a34613a830e3c178e2a))
+* **restricted:** refuse attribute notation that calls a function off the allowlist ([#45](https://github.com/zaggino/postgres-mcp/issues/45)) ([599ce9e](https://github.com/zaggino/postgres-mcp/commit/599ce9efefbef8746bf337f83fb8dd15ec97f819))
+* **restricted:** reject ts_stat and ts_rewrite, which run unchecked query text ([#38](https://github.com/zaggino/postgres-mcp/issues/38)) ([4c35fc1](https://github.com/zaggino/postgres-mcp/commit/4c35fc1ebe8752b5c881d5394119b012fdfe7f8e))
+* **sql:** only invalidate the pool on connection-level errors ([#16](https://github.com/zaggino/postgres-mcp/issues/16)) ([6256bad](https://github.com/zaggino/postgres-mcp/commit/6256baded9c85cc7eeb81b1464276cda289fd75e))

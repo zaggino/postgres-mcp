@@ -24,6 +24,19 @@ export function addColumn(columns: Map<string, Set<string>>, table: string, colu
   set.add(column);
 }
 
+/** The union of column maps, by table. */
+export function mergeColumns(maps: readonly ReadonlyMap<string, ReadonlySet<string>>[]): Map<string, Set<string>> {
+  const merged = new Map<string, Set<string>>();
+  for (const columns of maps) {
+    for (const [table, cols] of columns) {
+      for (const col of cols) {
+        addColumn(merged, table, col);
+      }
+    }
+  }
+  return merged;
+}
+
 /** An unqualified column and the tables of the scope it appears in, one of which owns it; the catalog says which. */
 export interface UnresolvedColumn {
   readonly column: string;

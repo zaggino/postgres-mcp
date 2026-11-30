@@ -112,7 +112,7 @@ export interface ColumnUsage {
   readonly conditions: Map<string, Set<string>>;
   /** The columns its WHERE, JOIN and HAVING conditions read: the conditions without ORDER BY. */
   readonly filters: Map<string, Set<string>>;
-  /** The filter columns compared directly with `=`, `IN` or `= ANY`: those an index can lead with. */
+  /** The filter columns compared directly with `=`, `IN` or `= ANY` (`comparesForEquality`): an index can lead with them. */
   readonly equalities: Map<string, Set<string>>;
 }
 
@@ -172,10 +172,21 @@ const NESTED_ONLY_FIELDS: ReadonlySet<string> = new Set([
   'rarg',
 ]);
 
-/** Whether an A_Expr compares its operands for equality: `=`, `IN (...)` or `= ANY (...)`. */
-function isEquality(expr: AstNode): boolean {
-  const kind = expr.string('kind');
-  return (kind === 'AEXPR_OP' || kind === 'AEXPR_IN' || kind === 'AEXPR_OP_ANY') && expr.strings('name').at(-1) === '=';
+/**
+ * Whether a node compares its operands for equality: `=`, `IN` or `= ANY`, over a list, an array or a subquery. Every
+ * column operand counts, those of an IN list included (`a IN (b, c)` compares `b` and `c` with `a`).
+ */
+function comparesForEquality(node: AstNode): boolean {
+  if (node.is('SubLink')) {
+    const operator = node.strings('operName').at(-1);
+    return node.string('subLinkType') === 'ANY_SUBLINK' && (operator === undefined || operator === '=');
+  }
+  const kind = node.string('kind');
+  return (
+    node.is('A_Expr') &&
+    (kind === 'AEXPR_OP' || kind === 'AEXPR_IN' || kind === 'AEXPR_OP_ANY') &&
+    node.strings('name').at(-1) === '='
+  );
 }
 
 /** One step per node of `nodes`, skipping absent ones. */
@@ -191,9 +202,9 @@ function stepsAt(
 /**
  * One recursive walk over a statement. Each SelectStmt is walked once, with the scopes of the levels around it; its
  * WHERE, JOIN, HAVING and ORDER BY count as conditions (all but ORDER BY also as filters), and its select list, other
- * FROM content, GROUP BY, DISTINCT and WINDOW as used only. A column a filter compares for equality (`isEquality`) is
- * also an equality. Each clause is walked breadth-first. Target-list aliases are kept by name for the whole statement,
- * the latest one winning.
+ * FROM content, GROUP BY, DISTINCT and WINDOW as used only. A column a filter compares for equality
+ * (`comparesForEquality`) is also an equality. Each clause is walked breadth-first; the order matters only for
+ * target-list aliases, which are kept by name for the whole statement, the latest one winning.
  */
 class ColumnWalk {
   readonly used: Found = { columns: new Map(), unresolved: [] };
@@ -231,7 +242,7 @@ class ColumnWalk {
           ...stepsAt(step.level, [node.node('larg'), node.node('rarg')], sinks, step.used),
           ...stepsAt(step.level, [node.node('quals')], [...sinks, this.conditions, this.filters], step.used)
         );
-      } else if (node.is('A_Expr') && sinks.includes(this.filters) && isEquality(node)) {
+      } else if (sinks.includes(this.filters) && comparesForEquality(node)) {
         // Only a column that is itself an operand is compared for equality, not one inside an operand's expression.
         for (const child of node.children()) {
           queue.push({ ...step, node: child, sinks: child.is('ColumnRef') ? [...sinks, this.equalities] : sinks });

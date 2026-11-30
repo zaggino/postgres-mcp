@@ -1,4 +1,4 @@
-import { addColumn } from '../sql/catalog-columns.ts';
+import { mergeColumns } from '../sql/catalog-columns.ts';
 import * as cell from '../sql/cells.ts';
 import type { ColumnUsage } from '../sql/column-collector.ts';
 import { collectColumns } from '../sql/column-collector.ts';
@@ -88,17 +88,24 @@ function countColumnUsage(usages: readonly ColumnUsage[]): Map<string, Map<strin
   return tableColumnsUsage;
 }
 
-/** The union of per-query column maps, by table. */
-function mergeColumns(perQuery: readonly ReadonlyMap<string, ReadonlySet<string>>[]): Map<string, Set<string>> {
-  const merged = new Map<string, Set<string>>();
-  for (const columns of perQuery) {
-    for (const [table, cols] of columns) {
-      for (const col of cols) {
-        addColumn(merged, table, col);
-      }
+/**
+ * The column order of a table's index candidates; each column set is generated in this one order. The columns a filter
+ * compares for equality come first, because an index can lead with them, then the other filter columns (ranges, say),
+ * then the rest, which an index serves only after the filter columns (ORDER BY columns; columns used nowhere in a
+ * condition are dropped with their candidates later). Names order each group.
+ */
+function orderIndexColumns(
+  columns: readonly string[],
+  equalities: ReadonlySet<string>,
+  filters: ReadonlySet<string>
+): string[] {
+  const rank = (column: string): number => {
+    if (equalities.has(column)) {
+      return 0;
     }
-  }
-  return merged;
+    return filters.has(column) ? 1 : 2;
+  };
+  return columns.toSorted((a, b) => rank(a) - rank(b) || (a < b ? -1 : Number(a > b)));
 }
 
 /** A column of a candidate table; avgWidth is null when pg_stats has no statistics for it. */
@@ -228,25 +235,15 @@ export class DatabaseTuningAdvisor extends IndexTuningBase {
     const filterColumns = mergeColumns(usages.map((usage) => usage.filters));
     const equalityColumns = mergeColumns(usages.map((usage) => usage.equalities));
 
-    // Filter out columns that appear in fewer than minColumnUsage queries. Each combination below is generated in one
-    // column order only, so the order is fixed here: the columns a filter compares for equality, which an index can
-    // lead with, then the other filter columns (ranges, say), then those used only by ORDER BY, which an index serves
-    // only after the filter columns; by name within each group. A column counts as an equality when any query of the
-    // workload compares it for one.
+    // Filter out columns that appear in fewer than minColumnUsage queries, and order the rest. A column is an equality
+    // or a filter when any query of the workload uses it as one.
     const tableColumns = new Map<string, string[]>();
     for (const [tbl, usageMap] of tableColumnsUsage) {
-      const equal = equalityColumns.get(tbl) ?? new Set<string>();
-      const filtered = filterColumns.get(tbl) ?? new Set<string>();
-      const rank = (column: string): number => {
-        if (equal.has(column)) {
-          return 0;
-        }
-        return filtered.has(column) ? 1 : 2;
-      };
-      const keptCols = [...usageMap]
-        .filter(([, usage]) => usage >= this.minColumnUsage)
-        .map(([column]) => column)
-        .toSorted((a, b) => rank(a) - rank(b) || (a < b ? -1 : Number(a > b)));
+      const keptCols = orderIndexColumns(
+        [...usageMap].filter(([, usage]) => usage >= this.minColumnUsage).map(([column]) => column),
+        equalityColumns.get(tbl) ?? new Set(),
+        filterColumns.get(tbl) ?? new Set()
+      );
       if (keptCols.length > 0) {
         tableColumns.set(tbl, keptCols);
       }

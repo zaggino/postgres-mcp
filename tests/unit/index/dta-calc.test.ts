@@ -160,7 +160,8 @@ test('generate candidates creates single-column candidates', async () => {
   expect(tableColumns(candidates)).toContainEqual(['users', ['name']]);
 });
 
-test('generate candidates puts filter columns before ORDER BY-only columns', async () => {
+/** The candidates for `queries`, with every column of users a short integer column. */
+async function usersCandidates(...queries: string[]): Promise<(string | string[])[][]> {
   const column = (name: string): Row => ({
     table_name: 'users',
     column_name: name,
@@ -169,13 +170,14 @@ test('generate candidates puts filter columns before ORDER BY-only columns', asy
     avg_width: 4,
     potential_long_text: false,
   });
-  const dta = createAdvisor(createDriver(sequential([rows(column('age'), column('status'))])));
+  const dta = createAdvisor(createDriver(sequential([rows(...CATALOG.users.map(column))])));
+  const weights = await Promise.all(queries.map(queryWeight));
+  return tableColumns(await dta.generateCandidates(weights, new Set()));
+}
 
+test('generate candidates puts filter columns before ORDER BY-only columns', async () => {
   // The select list names age first, so the query walk meets it before status.
-  const queries = [await queryWeight("SELECT age FROM users WHERE status = 'active' ORDER BY age")];
-  const candidates = await dta.generateCandidates(queries, new Set());
-
-  expect(tableColumns(candidates)).toEqual([
+  await expect(usersCandidates("SELECT age FROM users WHERE status = 'active' ORDER BY age")).resolves.toEqual([
     ['users', ['status']],
     ['users', ['age']],
     ['users', ['status', 'age']],
@@ -183,22 +185,25 @@ test('generate candidates puts filter columns before ORDER BY-only columns', asy
 });
 
 test('generate candidates puts equality filter columns before range filter columns', async () => {
-  const column = (name: string): Row => ({
-    table_name: 'users',
-    column_name: name,
-    data_type: 'integer',
-    character_maximum_length: null,
-    avg_width: 4,
-    potential_long_text: false,
-  });
-  const dta = createAdvisor(createDriver(sequential([rows(column('age'), column('status'))])));
-
   // By name alone, age would lead.
-  const queries = [await queryWeight("SELECT * FROM users WHERE age > 30 AND status = 'active'")];
-  const candidates = await dta.generateCandidates(queries, new Set());
+  await expect(usersCandidates("SELECT * FROM users WHERE age > 30 AND status = 'active'")).resolves.toContainEqual([
+    'users',
+    ['status', 'age'],
+  ]);
+});
 
-  expect(tableColumns(candidates)).toContainEqual(['users', ['status', 'age']]);
-  expect(tableColumns(candidates)).not.toContainEqual(['users', ['age', 'status']]);
+test('generate candidates order columns of one kind by name, whatever the order of the queries', async () => {
+  const queries = ["SELECT * FROM users WHERE status = 'active'", 'SELECT * FROM users WHERE age = 30'];
+
+  await expect(usersCandidates(...queries)).resolves.toContainEqual(['users', ['age', 'status']]);
+  await expect(usersCandidates(...queries.toReversed())).resolves.toContainEqual(['users', ['age', 'status']]);
+});
+
+test('generate candidates treat a column as an equality when any query compares it for one', async () => {
+  // The first query alone would put status first.
+  await expect(
+    usersCandidates("SELECT * FROM users WHERE status = 'active' AND age > 30", 'SELECT * FROM users WHERE age = 5')
+  ).resolves.toContainEqual(['users', ['age', 'status']]);
 });
 
 test('analyze workload recommends indexes for the workload tables', async () => {

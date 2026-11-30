@@ -146,11 +146,21 @@ test('only columns a filter compares with =, IN or = ANY count as equalities', a
     SELECT o.total
     FROM orders o
     JOIN users u ON u.id = o.user_id
-    WHERE o.status IN ('a', 'b') AND o.region = ANY ('{x}') AND o.total > 10 AND lower(o.code) = 'x'
+    WHERE o.status IN ('a', 'b') AND o.region = ANY ('{x}') AND o.shop IN (SELECT s.id FROM shops s)
+      AND o.total > 10 AND lower(o.code) = 'x' AND o.kind <> 'x' AND o.tag NOT IN ('x')
     ORDER BY o.created = o.updated
   `);
 
-  expect(toRecord(equalities)).toEqual({ users: ['id'], orders: ['region', 'status', 'user_id'] });
+  expect(toRecord(equalities)).toEqual({ users: ['id'], orders: ['region', 'shop', 'status', 'user_id'] });
+});
+
+test('a column alias compared for equality counts its expression as a filter but not as an equality', async () => {
+  const { filters, equalities } = await usageOf(
+    'SELECT o.user_id, COUNT(o.id) AS order_count FROM orders o GROUP BY o.user_id HAVING order_count = 5'
+  );
+
+  expect(toRecord(filters)).toEqual({ orders: ['id'] });
+  expect(toRecord(equalities)).toEqual({});
 });
 
 test('a column alias in HAVING counts as a filter and one in ORDER BY does not', async () => {

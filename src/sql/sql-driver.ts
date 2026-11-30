@@ -120,7 +120,7 @@ export function isStatementError(error: unknown): error is pg.DatabaseError {
  * it is unclear whether the connection survived it is not reused.
  */
 function failureKind(error: unknown): 'answered' | 'cancelled' | 'connection' {
-  if (error instanceof PrecheckError) {
+  if (error instanceof CallRefusedError) {
     return 'answered';
   }
   if (error instanceof TransformError) {
@@ -152,13 +152,8 @@ export class TransformError extends Error {
   }
 }
 
-/** Raised when a call's precheck refused it; the precheck's own failure is the cause. The connection is fine. */
-export class PrecheckError extends Error {
-  constructor(cause: unknown) {
-    super(errorMessage(cause), { cause });
-    this.name = 'PrecheckError';
-  }
-}
+/** A refusal by our own checks before or instead of running the statement; the connection is fine. */
+export class CallRefusedError extends Error {}
 
 /** Raised when Postgres aborted the statement for exceeding statement_timeout. */
 export class QueryTimeoutError extends Error {
@@ -375,7 +370,7 @@ export interface QueryOptions {
   restrictedSession?: boolean;
   /**
    * A query run on the call's connection inside its transaction before the call's query. `check` gets its rows and
-   * throws to refuse the call; the refusal is reported as `PrecheckError` and the connection stays usable.
+   * throws to refuse the call; a refusal should be a `CallRefusedError`, which leaves the connection usable.
    */
   precheck?: { query: string; check: (rows: Row[]) => void };
 }
@@ -753,12 +748,12 @@ class ClientExecutor implements SqlExecutor {
     rejectCallOptions(options);
     const { precheck } = options;
     if (precheck) {
-      const rows = (await this.#remember(() => this.#client.query(precheck.query))).at(-1)?.rows ?? [];
-      try {
-        precheck.check(rows);
-      } catch (error) {
-        throw new PrecheckError(error);
+      const result = (await this.#remember(() => this.#client.query(precheck.query))).at(-1);
+      if (!result) {
+        // Failing closed: no rows is not the same as no shadowing.
+        throw new Error('The restricted-mode shadow check returned no result');
       }
+      precheck.check(result.rows);
     }
     return (await this.#remember(send)).at(-1);
   }
@@ -807,6 +802,11 @@ function rejectCallOptions(options: TableOptions): void {
   }
 }
 
+/** The options a call hands to its in-transaction executor: only the precheck, which runs there. */
+function forwardedOptions({ precheck }: QueryOptions): QueryOptions {
+  return precheck ? { precheck } : {};
+}
+
 /** Adapter that runs queries through a DbConnPool and returns row objects. */
 export class SqlDriver implements SqlExecutor {
   conn?: DbConnPool;
@@ -848,7 +848,7 @@ export class SqlDriver implements SqlExecutor {
     options: QueryOptions = {}
   ): Promise<ResultSet> {
     return await this.#execute(
-      (tx) => tx.executeResultSet(query, params, false, options.precheck ? { precheck: options.precheck } : {}),
+      (tx) => tx.executeResultSet(query, params, false, forwardedOptions(options)),
       forceReadonly,
       options
     );
@@ -862,7 +862,7 @@ export class SqlDriver implements SqlExecutor {
   ): Promise<Table> {
     return await this.#execute(
       async (tx) => {
-        const table = await tx.executeTable(query, false, options.precheck ? { precheck: options.precheck } : {});
+        const table = await tx.executeTable(query, false, forwardedOptions(options));
         if (!transform) {
           return table;
         }

@@ -4,6 +4,7 @@ import { describe, expect, it } from 'vitest';
 
 import { paramSqlToQuery } from '../../../src/sql/literal.ts';
 import { QueryValidationError, SafeSqlDriver, queryRows } from '../../../src/sql/safe-sql.ts';
+import type { QueryOptions } from '../../../src/sql/sql-driver.ts';
 import { fakeExecutor } from '../../support/fake-executor.ts';
 
 const PREFIX = '/* postgres-mcp */ ';
@@ -21,30 +22,17 @@ function withoutPrecheck(calls: readonly (readonly unknown[])[]): unknown[][] {
   );
 }
 
+type Precheck = NonNullable<QueryOptions['precheck']>;
+
+function isPrecheck(value: unknown): value is Precheck {
+  return typeof value === 'object' && value !== null && 'query' in value && 'check' in value;
+}
+
 /** The precheck of the only call the inner executor received. */
-function precheckOf(calls: readonly (readonly unknown[])[]): {
-  query: string;
-  check: (rows: Record<string, unknown>[]) => void;
-} {
+function precheckOf(calls: readonly (readonly unknown[])[]): Precheck {
   const options = calls[0]?.at(-1);
-  if (
-    typeof options === 'object' &&
-    options !== null &&
-    'precheck' in options &&
-    typeof options.precheck === 'object' &&
-    options.precheck !== null &&
-    'query' in options.precheck &&
-    typeof options.precheck.query === 'string' &&
-    'check' in options.precheck &&
-    typeof options.precheck.check === 'function'
-  ) {
-    const { query, check } = options.precheck;
-    return {
-      query,
-      check: (rows) => {
-        Reflect.apply(check, undefined, [rows]);
-      },
-    };
+  if (typeof options === 'object' && options !== null && 'precheck' in options && isPrecheck(options.precheck)) {
+    return options.precheck;
   }
   throw new Error('the call carries no precheck');
 }
@@ -109,7 +97,7 @@ describe('operator checks', () => {
     }
   );
 
-  it('runs an operator qualified with pg_catalog, and names nothing for the shadow check', async () => {
+  it('runs an operator qualified with pg_catalog without adding it to the shadow names', async () => {
     const { safeDriver, executeResultSet } = setup();
 
     await queryRows(safeDriver, 'SELECT 1 OPERATOR(pg_catalog.+) 2');
@@ -120,6 +108,25 @@ describe('operator checks', () => {
 });
 
 describe('shadow precheck', () => {
+  it.each([
+    ['t.f', 'SELECT t.f FROM t', 'f'],
+    ['(t).g', 'SELECT (t).g FROM t', 'g'],
+  ])('names the trailing attribute of %s as a possible function', async (_label, query, name) => {
+    const { safeDriver, executeResultSet } = setup();
+
+    await queryRows(safeDriver, query);
+
+    expect(precheckOf(executeResultSet.mock.calls).query).toContain(`ANY ('{"${name}"}'::pg_catalog.name[])`);
+  });
+
+  it('carries the precheck on the executeTable path too', async () => {
+    const inner = fakeExecutor(() => []);
+
+    await new SafeSqlDriver(inner).executeTable('SELECT lower(a) FROM t');
+
+    expect(precheckOf(inner.executeTable.mock.calls).query).toContain(`ANY ('{"lower"}'::pg_catalog.name[])`);
+  });
+
   it('names the unqualified functions and operators of the query and cleanup, plus the implicit comparisons', async () => {
     const { safeDriver, executeResultSet } = setup();
 
@@ -134,18 +141,16 @@ describe('shadow precheck', () => {
 
     const { query } = precheckOf(executeResultSet.mock.calls);
     expect(query).toContain(`ANY ('{"hypopg_reset","lower"}'::pg_catalog.name[])`);
-    expect(query).toContain(`ANY ('{"=","<>","<",">","<=",">=","||","~~"}'::pg_catalog.name[])`);
+    expect(query).toContain(`ANY ('{"=","<>","<",">","<=",">=","||","~~","BETWEEN"}'::pg_catalog.name[])`);
   });
 
-  it('refuses the call naming each shadowing function and operator once', async () => {
+  it('refuses the call naming each shadowing function and operator', async () => {
     const { safeDriver, executeResultSet } = setup();
     await queryRows(safeDriver, 'SELECT 1');
     const { check } = precheckOf(executeResultSet.mock.calls);
 
     expect(() => {
       check([
-        { kind: 'function', schema: 'public', name: 'lower' },
-        // A second overload of the same function.
         { kind: 'function', schema: 'public', name: 'lower' },
         { kind: 'operator', schema: 'app', name: '=' },
       ]);

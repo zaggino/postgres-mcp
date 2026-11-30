@@ -8,8 +8,8 @@ import type { PoolLike } from '../../../src/sql/sql-driver.ts';
 import {
   createPoolFactory,
   DbConnPool,
+  CallRefusedError,
   poolConfig,
-  PrecheckError,
   QueryCancelledError,
   SqlDriver,
 } from '../../../src/sql/sql-driver.ts';
@@ -122,11 +122,11 @@ test('a refused precheck rolls the call back before its query is sent and keeps 
   const precheck = {
     query: 'SELECT shadows',
     check: (rows: unknown[]) => {
-      throw new Error(`${rows.length} shadows`);
+      throw new CallRefusedError(`${rows.length} shadows`);
     },
   };
 
-  await expect(driver.executeResultSet('SELECT 1', null, true, { precheck })).rejects.toBeInstanceOf(PrecheckError);
+  await expect(driver.executeResultSet('SELECT 1', null, true, { precheck })).rejects.toThrow('2 shadows');
   await driver.executeResultSet('SELECT 1', null, true, { precheck: { ...precheck, check: () => {} } });
 
   expect(issued(fake)).toEqual([
@@ -140,6 +140,17 @@ test('a refused precheck rolls the call back before its query is sent and keeps 
   ]);
   expect(conn.isValid).toBe(true);
   expect(fake.releases).toEqual([undefined, false, false]);
+});
+
+test('a precheck that returns no result fails the call and the query is never sent', async () => {
+  const { fake, driver } = driverFor(({ text }) => (text === 'SELECT shadows' ? [] : [noRowsResult]));
+  const precheck = { query: 'SELECT shadows', check: () => {} };
+
+  await expect(driver.executeResultSet('SELECT 1', null, true, { precheck })).rejects.toThrow(
+    'The restricted-mode shadow check returned no result'
+  );
+
+  expect(issued(fake)).toEqual(['BEGIN TRANSACTION READ ONLY', 'SELECT shadows', 'ROLLBACK']);
 });
 
 test('a lost connection destroys the client and makes the next call reconnect', async () => {

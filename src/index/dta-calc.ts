@@ -137,6 +137,29 @@ function pairKey(table: string, column: string): string {
   return JSON.stringify([table, column]);
 }
 
+/**
+ * The greedy search's candidates by definition key: equal definitions are one candidate, a definition already
+ * chosen is none, and the map is in key order, so the search does not depend on the order of the workload's queries.
+ */
+function distinctCandidates(
+  chosen: Iterable<IndexRecommendation>,
+  candidates: Iterable<IndexRecommendation>
+): Map<string, IndexRecommendation> {
+  const chosenKeys = new Set([...chosen].map((idx) => idx.indexDefinition.key));
+  const byKey = new Map<string, IndexRecommendation>();
+  const ordered = [...candidates].toSorted((a, b) => {
+    const [keyA, keyB] = [a.indexDefinition.key, b.indexDefinition.key];
+    return keyA < keyB ? -1 : Number(keyA > keyB);
+  });
+  for (const candidate of ordered) {
+    const { key } = candidate.indexDefinition;
+    if (!chosenKeys.has(key) && !byKey.has(key)) {
+      byKey.set(key, candidate);
+    }
+  }
+  return byKey;
+}
+
 export class DatabaseTuningAdvisor extends IndexTuningBase {
   maxRuntimeSeconds: number;
   maxIndexWidth: number;
@@ -239,15 +262,7 @@ export class DatabaseTuningAdvisor extends IndexTuningBase {
     const alpha = this.paretoAlpha;
     const { minTimeImprovement } = this;
 
-    // Equal definitions are one candidate, and a definition already chosen is not a candidate again.
-    const chosenKeys = new Set([...currentIndexes].map((idx) => idx.indexDefinition.key));
-    const candidatesByKey = new Map<string, IndexRecommendation>();
-    for (const candidate of candidateIndexes) {
-      const { key } = candidate.indexDefinition;
-      if (!chosenKeys.has(key) && !candidatesByKey.has(key)) {
-        candidatesByKey.set(key, candidate);
-      }
-    }
+    const candidatesByKey = distinctCandidates(currentIndexes, candidateIndexes);
 
     // The tables involved in this analysis
     const tables = new Set<string>();
@@ -273,15 +288,9 @@ export class DatabaseTuningAdvisor extends IndexTuningBase {
     // No index can lower a zero cost (and the relative improvement divides by it), so the search stops there;
     // otherwise it exits through the stopping criteria inside the loop.
     while (currentTime > 0) {
-      let bestIndex: IndexRecommendation | undefined;
-      let bestTime = currentTime;
-      let bestSpace = currentSpace;
-      let bestObjective = currentObjective;
-      let bestTimeImprovement = 0;
+      let best: { index: IndexRecommendation; time: number; space: number; objective: number } | undefined;
 
-      // Visit candidates in a fixed order, so ties do not depend on the order of the workload's queries.
-      const ordered = [...candidatesByKey].toSorted(([a], [b]) => (a < b ? -1 : 1));
-      for (const [, candidate] of ordered) {
+      for (const candidate of candidatesByKey.values()) {
         // Additional size from this index
         const indexSize = await this.estimateIndexSize(candidate.table, candidate.columns);
         // Total space with this index = current space + new index size
@@ -301,8 +310,8 @@ export class DatabaseTuningAdvisor extends IndexTuningBase {
         // Relative time improvement
         const timeImprovement = pyDivide(currentTime - testTime, currentTime);
 
-        // Skip if time improvement is below threshold
-        if (timeImprovement < minTimeImprovement) {
+        // Skip an index that does not lower the cost, or lowers it less than the threshold
+        if (timeImprovement <= 0 || timeImprovement < minTimeImprovement) {
           continue;
         }
 
@@ -314,32 +323,25 @@ export class DatabaseTuningAdvisor extends IndexTuningBase {
           continue;
         }
 
-        // The largest time improvement wins. Candidates often tie on planner cost (trailing columns that do not
-        // change the plan); among those the lower objective, the smaller index, wins.
-        if (
-          timeImprovement > bestTimeImprovement ||
-          (bestIndex !== undefined && timeImprovement === bestTimeImprovement && testObjective < bestObjective)
-        ) {
-          bestIndex = candidate;
-          bestTime = testTime;
-          bestSpace = testSpace;
-          bestObjective = testObjective;
-          bestTimeImprovement = timeImprovement;
+        // The lowest cost wins. Candidates often tie on planner cost (trailing columns that do not change the
+        // plan); among those the smaller index wins, and among equal ones the first in key order.
+        if (best === undefined || testTime < best.time || (testTime === best.time && testSpace < best.space)) {
+          best = { index: candidate, time: testTime, space: testSpace, objective: testObjective };
         }
       }
 
       // If no improvement or no valid candidates, stop
-      if (bestIndex === undefined) {
+      if (best === undefined) {
         break;
       }
 
       // Add the best index and update metrics
-      currentIndexes.add(bestIndex);
-      candidatesByKey.delete(bestIndex.indexDefinition.key);
+      currentIndexes.add(best.index);
+      candidatesByKey.delete(best.index.indexDefinition.key);
 
-      currentTime = bestTime;
-      currentSpace = bestSpace;
-      currentObjective = bestObjective;
+      currentTime = best.time;
+      currentSpace = best.space;
+      currentObjective = best.objective;
 
       // Check the time limit after doing at least one iteration
       if (this.checkTime()) {

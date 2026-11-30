@@ -727,21 +727,8 @@ describeWithPostgres('database tuning advisor', (postgres) => {
 
       // ANALYZE samples 300 * statistics target rows; at the default target (100) that is 30000 of the 50000 rows,
       // so estimates and costs vary between runs. A target of 200 samples the whole table, which makes them fixed.
-      await queryRows(
-        sqlDriver,
-        `
-        ALTER TABLE large_table
-            ALTER COLUMN id SET STATISTICS 200,
-            ALTER COLUMN high_cardinality_col1 SET STATISTICS 200,
-            ALTER COLUMN high_cardinality_col2 SET STATISTICS 200,
-            ALTER COLUMN high_cardinality_col3 SET STATISTICS 200,
-            ALTER COLUMN medium_cardinality_col1 SET STATISTICS 200,
-            ALTER COLUMN medium_cardinality_col2 SET STATISTICS 200,
-            ALTER COLUMN low_cardinality_col1 SET STATISTICS 200,
-            ALTER COLUMN low_cardinality_col2 SET STATISTICS 200;
-        `
-      );
-      await queryRows(sqlDriver, 'ANALYZE VERBOSE large_table');
+      // One call, because the session settings do not outlive it.
+      await queryRows(sqlDriver, 'SET default_statistics_target = 200; ANALYZE VERBOSE large_table');
 
       // Create queries with different index benefits
       // Order them to show diminishing returns pattern

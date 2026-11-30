@@ -182,6 +182,25 @@ test('generate candidates puts filter columns before ORDER BY-only columns', asy
   ]);
 });
 
+test('generate candidates puts equality filter columns before range filter columns', async () => {
+  const column = (name: string): Row => ({
+    table_name: 'users',
+    column_name: name,
+    data_type: 'integer',
+    character_maximum_length: null,
+    avg_width: 4,
+    potential_long_text: false,
+  });
+  const dta = createAdvisor(createDriver(sequential([rows(column('age'), column('status'))])));
+
+  // By name alone, age would lead.
+  const queries = [await queryWeight("SELECT * FROM users WHERE age > 30 AND status = 'active'")];
+  const candidates = await dta.generateCandidates(queries, new Set());
+
+  expect(tableColumns(candidates)).toContainEqual(['users', ['status', 'age']]);
+  expect(tableColumns(candidates)).not.toContainEqual(['users', ['age', 'status']]);
+});
+
 test('analyze workload recommends indexes for the workload tables', async () => {
   const driver = createDriver((query) => {
     if (query.includes('pg_extension')) {

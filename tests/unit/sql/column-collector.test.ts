@@ -141,6 +141,18 @@ test('ORDER BY columns count as conditions but not as filters', async () => {
   expect(toRecord(filters)).toEqual({ users: ['id'], orders: ['status', 'user_id'] });
 });
 
+test('only columns a filter compares with =, IN or = ANY count as equalities', async () => {
+  const { equalities } = await usageOf(`
+    SELECT o.total
+    FROM orders o
+    JOIN users u ON u.id = o.user_id
+    WHERE o.status IN ('a', 'b') AND o.region = ANY ('{x}') AND o.total > 10 AND lower(o.code) = 'x'
+    ORDER BY o.created = o.updated
+  `);
+
+  expect(toRecord(equalities)).toEqual({ users: ['id'], orders: ['region', 'status', 'user_id'] });
+});
+
 test('a column alias in HAVING counts as a filter and one in ORDER BY does not', async () => {
   const { filters } = await usageOf(`
     SELECT o.user_id, COUNT(o.id) AS order_count, MAX(o.total) AS top

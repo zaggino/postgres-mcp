@@ -112,6 +112,8 @@ export interface ColumnUsage {
   readonly conditions: Map<string, Set<string>>;
   /** The columns its WHERE, JOIN and HAVING conditions read: the conditions without ORDER BY. */
   readonly filters: Map<string, Set<string>>;
+  /** The filter columns compared directly with `=`, `IN` or `= ANY`: those an index can lead with. */
+  readonly equalities: Map<string, Set<string>>;
 }
 
 /** The columns of one statement, collected in one walk and resolved through `catalog`. */
@@ -122,6 +124,7 @@ export async function collectColumns(stmt: AstNode, catalog: CatalogColumns): Pr
     used: await catalog.resolve(walk.used),
     conditions: await catalog.resolve(walk.conditions),
     filters: await catalog.resolve(walk.filters),
+    equalities: await catalog.resolve(walk.equalities),
   };
 }
 
@@ -169,6 +172,12 @@ const NESTED_ONLY_FIELDS: ReadonlySet<string> = new Set([
   'rarg',
 ]);
 
+/** Whether an A_Expr compares its operands for equality: `=`, `IN (...)` or `= ANY (...)`. */
+function isEquality(expr: AstNode): boolean {
+  const kind = expr.string('kind');
+  return (kind === 'AEXPR_OP' || kind === 'AEXPR_IN' || kind === 'AEXPR_OP_ANY') && expr.strings('name').at(-1) === '=';
+}
+
 /** One step per node of `nodes`, skipping absent ones. */
 function stepsAt(
   level: Level,
@@ -182,13 +191,15 @@ function stepsAt(
 /**
  * One recursive walk over a statement. Each SelectStmt is walked once, with the scopes of the levels around it; its
  * WHERE, JOIN, HAVING and ORDER BY count as conditions (all but ORDER BY also as filters), and its select list, other
- * FROM content, GROUP BY, DISTINCT and WINDOW as used only. Each clause is walked breadth-first. Target-list aliases
- * are kept by name for the whole statement, the latest one winning.
+ * FROM content, GROUP BY, DISTINCT and WINDOW as used only. A column a filter compares for equality (`isEquality`) is
+ * also an equality. Each clause is walked breadth-first. Target-list aliases are kept by name for the whole statement,
+ * the latest one winning.
  */
 class ColumnWalk {
   readonly used: Found = { columns: new Map(), unresolved: [] };
   readonly conditions: Found = { columns: new Map(), unresolved: [] };
   readonly filters: Found = { columns: new Map(), unresolved: [] };
+  readonly equalities: Found = { columns: new Map(), unresolved: [] };
   private readonly aliases = new Map<string, ColumnAlias>();
   /** The aliases being expanded, so an alias whose expression names itself is not expanded again. */
   private readonly expanding = new Set<ColumnAlias>();
@@ -220,6 +231,11 @@ class ColumnWalk {
           ...stepsAt(step.level, [node.node('larg'), node.node('rarg')], sinks, step.used),
           ...stepsAt(step.level, [node.node('quals')], [...sinks, this.conditions, this.filters], step.used)
         );
+      } else if (node.is('A_Expr') && sinks.includes(this.filters) && isEquality(node)) {
+        // Only a column that is itself an operand is compared for equality, not one inside an operand's expression.
+        for (const child of node.children()) {
+          queue.push({ ...step, node: child, sinks: child.is('ColumnRef') ? [...sinks, this.equalities] : sinks });
+        }
       } else if (node.is('WithClause')) {
         // A CTE body sees the levels around the WITH; in a non-recursive WITH, only the CTEs defined before it.
         const ctes = node.nodes('ctes');
@@ -304,7 +320,8 @@ class ColumnWalk {
       const alias = this.aliases.get(first);
       if (alias) {
         if (sinks.includes(this.conditions) && alias.depth === level.scopes.length) {
-          const conditionSinks = sinks.filter((found) => found !== this.used);
+          // The expression an alias names is no operand of the comparison around the alias.
+          const conditionSinks = sinks.filter((found) => found !== this.used && found !== this.equalities);
           this.expandAlias(alias, stepsAt(level, [alias.node], conditionSinks, false));
         }
         return;

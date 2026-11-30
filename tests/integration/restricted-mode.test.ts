@@ -6,6 +6,7 @@ import { DatabaseRegistry } from '../../src/database-registry.ts';
 import { createServer } from '../../src/server.ts';
 import { ALLOWED_FUNCTIONS } from '../../src/sql/allowlists.ts';
 import { AccessMode } from '../../src/sql/driver-factory.ts';
+import { ONE_ARGUMENT_FUNCTION } from '../../src/sql/shadow-check.ts';
 import { callToolText, connectClient } from '../support/mcp-client.ts';
 import { describeWithPostgres } from '../support/postgres.ts';
 
@@ -160,7 +161,7 @@ describeWithPostgres('restricted mode session defaults', ({ connectionString }) 
       const { rows } = await databaseClient.query<{ name: string }>(`
         SELECT DISTINCT o.proname AS name
         FROM pg_proc o JOIN pg_namespace n ON n.oid = o.pronamespace
-        WHERE o.prokind <> 'p' AND o.pronargs >= 1 AND o.pronargs - o.pronargdefaults <= 1
+        WHERE ${ONE_ARGUMENT_FUNCTION}
           AND n.nspname = ANY (current_schemas(true))
           AND EXISTS (
             SELECT FROM pg_attribute a
@@ -171,6 +172,20 @@ describeWithPostgres('restricted mode session defaults', ({ connectionString }) 
       expect(exempt.filter((name) => !HARMLESS_COLUMN_EXEMPT_FUNCTIONS.has(name))).toEqual([]);
     } finally {
       await databaseClient.end();
+    }
+  });
+
+  test('refuses attribute notation whose name only a temporary table of another session carries', async () => {
+    // Any role with TEMP can create this, so it must not reopen the call the way a permanent column does.
+    const otherSession = new pg.Client({ connectionString: databaseUri });
+    await otherSession.connect();
+    try {
+      await otherSession.query('CREATE TEMP TABLE temp_cols(pg_cancel_backend int)');
+      await expect(executeSql('SELECT (pg_backend_pid()).pg_cancel_backend AS v')).resolves.toContain(
+        'attribute pg_cancel_backend could call function pg_catalog.pg_cancel_backend, which is not allowed (no column has that name)'
+      );
+    } finally {
+      await otherSession.end();
     }
   });
 

@@ -3,7 +3,7 @@ import { afterEach, expect, test, vi } from 'vitest';
 
 import { AccessMode, getSqlDriver } from '../../../src/sql/driver-factory.ts';
 import { queryRows } from '../../../src/sql/safe-sql.ts';
-import { DbConnPool } from '../../../src/sql/sql-driver.ts';
+import { DbConnPool, SESSION_RESET } from '../../../src/sql/sql-driver.ts';
 import { createFakePool, databaseError, noRowsResult } from '../../support/fake-pool.ts';
 import type { QueryHandler } from '../../support/fake-pool.ts';
 
@@ -61,7 +61,7 @@ test('unrestricted mode sets no session settings by default', async () => {
 
   await queryRows(getSqlDriver(AccessMode.UNRESTRICTED, conn, { statementTimeoutSeconds: 0 }), 'SELECT 1');
 
-  expect(issued(fake)).toEqual(['BEGIN', 'SELECT 1', 'COMMIT']);
+  expect(issued(fake)).toEqual(['BEGIN', 'SELECT 1', 'COMMIT', ...SESSION_RESET]);
 });
 
 test('an explicit statementTimeoutSeconds is applied in milliseconds', async () => {

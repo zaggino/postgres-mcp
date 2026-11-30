@@ -366,14 +366,6 @@ export interface Precheck {
 /** Per-call options of the `SqlExecutor` execute methods and `queryRows`. */
 export interface QueryOptions {
   /**
-   * A statement run on the same connection once the call's transaction has ended, if the call's query was sent, whether
-   * it succeeded or failed, to undo session state the call left behind (such as hypopg's hypothetical indexes). If it
-   * fails, the connection is closed instead of returned to the pool; its failure never replaces the call's own result
-   * or error. It is not cancelled with the call, so it must be instant; the session's statement timeout still bounds it. Restricted mode validates and prefixes it like
-   * the query.
-   */
-  cleanup?: string;
-  /**
    * Sets `standard_conforming_strings = on` and puts `pg_catalog` first on `search_path` in the session before the
    * call's transaction, so the server reads literals and resolves bare function names the way the restricted-mode
    * validator assumes; restricted mode sets it.
@@ -422,7 +414,7 @@ export function poolCacheKey(executor: SqlExecutor): DbConnPool | SqlExecutor {
 }
 
 /** What executeWithClient needs; the precheck goes to the call's ClientExecutor instead. */
-interface ExecutionOptions extends Pick<QueryOptions, 'cleanup' | 'restrictedSession'> {
+interface ExecutionOptions extends Pick<QueryOptions, 'restrictedSession'> {
   forceReadonly: boolean;
   statementTimeoutSeconds: number;
   signal: AbortSignal | undefined;
@@ -498,14 +490,13 @@ const PG_CATALOG_FIRST =
  * The session settings a call applies, in order, sent before BEGIN in their own message.
  *
  * Before BEGIN so they are session-level: SET LOCAL ends with the transaction, so unrestricted SQL such as
- * `COMMIT; SELECT pg_sleep(100)` escaped the limit, and a SET inside the transaction reverts with its ROLLBACK, leaving
- * the cleanup without it. In their own message because Postgres lexes a whole message before running any of it.
+ * `COMMIT; SELECT pg_sleep(100)` escaped the limit, and a SET inside the transaction reverts with its ROLLBACK. In
+ * their own message because Postgres lexes a whole message before running any of it.
  *
  * The search_path statement has no backslashes because the whole message is lexed before any SET in it runs; it is
  * idempotent, so a pooled connection's path never grows.
  *
- * They are only ever set, never reset, so a pooled connection keeps them after the call. That is safe because the
- * values are the same for every call in a process: one access mode, one statement timeout.
+ * The session reset discards them after each call, and they are applied again before every call.
  */
 function sessionSettings({
   statementTimeoutSeconds,
@@ -518,36 +509,51 @@ function sessionSettings({
 }
 
 /**
- * Runs the cleanup statement in a transaction of the call's kind, as one round trip; false if it failed. A failure
- * mid-batch leaves the transaction open, which is harmless because the connection is then closed. The line breaks end
- * a trailing `--` comment in the cleanup, which would otherwise swallow the closing statement.
+ * Undoes everything a call can leave in its session; DISCARD ALL cannot share a message, so it is sent alone.
+ * DISCARD ALL undoes settings (role and search_path included), temporary tables, prepared statements, LISTEN, advisory
+ * locks and cursors. The DO block drops hypopg's hypothetical indexes and unhides hidden indexes, schema-qualified via
+ * the extension's schema so the search_path does not matter, and does nothing when hypopg is not installed.
  */
-async function runCleanup(
-  client: ClientLike,
-  cleanup: string,
-  { begin, end }: { begin: string; end: string }
-): Promise<boolean> {
+export const SESSION_RESET = [
+  'DISCARD ALL',
+  `DO $$
+DECLARE s pg_catalog.text;
+BEGIN
+  SELECT n.nspname INTO s FROM pg_catalog.pg_extension e JOIN pg_catalog.pg_namespace n ON n.oid OPERATOR(pg_catalog.=) e.extnamespace WHERE e.extname OPERATOR(pg_catalog.=) 'hypopg';
+  IF s IS NOT NULL THEN
+    EXECUTE pg_catalog.format('SELECT %I.hypopg_reset()', s);
+    IF pg_catalog.to_regprocedure(pg_catalog.format('%I.hypopg_unhide_all_indexes()', s)) IS NOT NULL THEN
+      EXECUTE pg_catalog.format('SELECT %I.hypopg_unhide_all_indexes()', s);
+    END IF;
+  END IF;
+END $$`,
+] as const;
+
+/** Sends the `SESSION_RESET` statements in order; false if one failed, so the connection must be closed. */
+async function resetSession(client: ClientLike): Promise<boolean> {
   try {
-    await client.query(`${begin};\n${cleanup}\n;${end}`);
+    for (const statement of SESSION_RESET) {
+      await client.query(statement);
+    }
     return true;
   } catch (error) {
-    log('ERROR', `Error running cleanup, closing the connection: ${errorMessage(error)}`);
+    log('ERROR', `Error resetting the session, closing the connection: ${errorMessage(error)}`);
     return false;
   }
 }
 
 /**
  * Runs `run` (the query and, for executeTable, its transform) in its own transaction on a checked-out client, then
- * the cleanup statement if any, and releases the client. The client goes back to the pool unless the connection may be
- * unusable or still holds the call's session state: a connection-level failure, a failed ROLLBACK, a failed cleanup,
- * or a cancel after the statement was sent (a late cancel request could hit the backend's next statement).
+ * resets the session and releases the client. The client goes back to the pool unless the connection may be unusable
+ * or still holds the call's session state: a connection-level failure, a failed ROLLBACK, a failed session reset, or a
+ * cancel after the statement was sent (a late cancel request could hit the backend's next statement).
  */
 async function executeWithClient<R>(
   client: ClientLike,
   run: (client: ClientLike) => Promise<R>,
   options: ExecutionOptions
 ): Promise<R> {
-  const { forceReadonly, statementTimeoutSeconds, signal, cleanup } = options;
+  const { forceReadonly, statementTimeoutSeconds, signal } = options;
   const settings = sessionSettings(options);
   const { begin, end } = transactionStatements(forceReadonly);
   // node-postgres runs in autocommit, so a transaction is opened explicitly
@@ -592,10 +598,10 @@ async function executeWithClient<R>(
     }
     throw mapped;
   } finally {
-    // A destroyed connection takes its session state with it, and a call whose query was never sent left none, so the
-    // cleanup runs only after a sent query on a connection going back to the pool.
-    if (reusable && cleanup !== undefined && queryStartedAt !== null) {
-      reusable = await runCleanup(client, cleanup, { begin, end });
+    // A destroyed connection takes its session state with it, and a call whose query was never sent left none beyond
+    // the server's own settings, so the reset runs only after a sent query on a connection going back to the pool.
+    if (reusable && queryStartedAt !== null) {
+      reusable = await resetSession(client);
     }
     client.release(!reusable);
   }
@@ -738,7 +744,7 @@ export interface SqlDriverOptions {
 /**
  * An executor bound to one checked-out client, so its queries run inside the call's transaction, and the one place a
  * query's last result is shaped. The transaction already decides read-only and the call already set the session, so
- * `forceReadonly` and `restrictedSession` are ignored; `cleanup` and `transform` have no meaning inside it and throw, and
+ * `forceReadonly` and `restrictedSession` are ignored; `transform` has no meaning inside it and throws, and
  * `precheck` runs before the query.
  */
 class ClientExecutor implements SqlExecutor {
@@ -808,9 +814,6 @@ class ClientExecutor implements SqlExecutor {
 }
 
 function rejectCallOptions(options: TableOptions): void {
-  if (options.cleanup !== undefined) {
-    throw new Error('cleanup is not supported inside a transaction');
-  }
   if (options.transform !== undefined) {
     throw new Error('transform is not supported inside a transaction');
   }
@@ -904,7 +907,6 @@ export class SqlDriver implements SqlExecutor {
     const client = await this.#checkout(conn);
     try {
       const result = await executeWithClient(client, (c) => run(new ClientExecutor(c, conn)), {
-        cleanup: options.cleanup,
         restrictedSession: options.restrictedSession,
         forceReadonly: forceReadonly || this.readOnly,
         statementTimeoutSeconds: this.statementTimeoutSeconds,

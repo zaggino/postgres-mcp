@@ -287,10 +287,8 @@ describe(ExplainPlanTool, () => {
     expect(result).toBeInstanceOf(ExplainPlanArtifact);
     const explainCalls = sentQueries(executeResultSet).filter((q) => q.includes('EXPLAIN'));
     expect(explainCalls).toHaveLength(1);
-    const explainOptions = executeResultSet.mock.calls.find(([query]) => query.includes('EXPLAIN'))?.[3];
-    expect(explainOptions).toEqual({ cleanup: 'SELECT hypopg_reset()' });
     const [explainCall] = explainCalls;
-    expect(explainCall).toContain('SELECT hypopg_reset();');
+    expect(explainCall).not.toContain('hypopg_reset');
     expect(explainCall).toContain('hypopg_create_index');
     expect(explainCall).toContain('LOWER(primary_title)');
     expect(explainCall).toContain('LOWER(original_title)');

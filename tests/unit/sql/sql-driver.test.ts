@@ -11,6 +11,7 @@ import {
   CallRefusedError,
   poolConfig,
   QueryCancelledError,
+  SESSION_RESET,
   SqlDriver,
 } from '../../../src/sql/sql-driver.ts';
 import type { QueryHandler } from '../../support/fake-pool.ts';
@@ -39,7 +40,7 @@ test('executeResultSet with forceReadonly wraps the query in a read-only transac
 
   const result = (await driver.executeResultSet('SELECT * FROM test', null, true)).rows;
 
-  expect(issued(fake)).toEqual(['BEGIN TRANSACTION READ ONLY', 'SELECT * FROM test', 'ROLLBACK']);
+  expect(issued(fake)).toEqual(['BEGIN TRANSACTION READ ONLY', 'SELECT * FROM test', 'ROLLBACK', ...SESSION_RESET]);
   expect(result).toHaveLength(2);
   expect(result[0]?.id).toBe(1);
   expect(result[1]?.name).toBe('test2');
@@ -52,7 +53,7 @@ test('executeResultSet without forceReadonly commits the transaction', async () 
 
   const result = await queryRows(driver, "UPDATE test SET name = 'updated'");
 
-  expect(issued(fake)).toEqual(['BEGIN', "UPDATE test SET name = 'updated'", 'COMMIT']);
+  expect(issued(fake)).toEqual(['BEGIN', "UPDATE test SET name = 'updated'", 'COMMIT', ...SESSION_RESET]);
   expect(result).toEqual(TWO_ROWS);
 });
 
@@ -67,49 +68,57 @@ test('a statement Postgres rejects is rolled back and keeps the pool and its con
   await expect(driver.executeResultSet('SELEC 1', null, true)).rejects.toThrow('syntax error');
   await queryRows(driver, 'SELECT 2');
 
-  expect(issued(fake)).toEqual(['BEGIN TRANSACTION READ ONLY', 'SELEC 1', 'ROLLBACK', 'BEGIN', 'SELECT 2', 'COMMIT']);
+  expect(issued(fake)).toEqual([
+    'BEGIN TRANSACTION READ ONLY',
+    'SELEC 1',
+    'ROLLBACK',
+    ...SESSION_RESET,
+    'BEGIN',
+    'SELECT 2',
+    'COMMIT',
+    ...SESSION_RESET,
+  ]);
   expect(conn.isValid).toBe(true);
   expect(conn.lastError).toBeNull();
   expect(fake.releases).toEqual([undefined, false, false]);
 });
 
-test('a cleanup statement runs on the same connection after the call commits and after it fails', async () => {
+test('the session is reset on the same connection after a committed call and after a rejected one', async () => {
   const { fake, driver } = driverFor(({ text }) => {
     if (text === 'SELEC 1') {
       throw databaseError('syntax error at or near "SELEC"', '42601');
     }
     return [noRowsResult];
   });
-  const cleanup = { cleanup: 'SELECT reset()' };
 
-  await driver.executeResultSet('SELECT 2', null, false, cleanup);
-  await expect(driver.executeResultSet('SELEC 1', null, true, cleanup)).rejects.toThrow('syntax error');
+  await driver.executeResultSet('SELECT 2', null, false);
+  await expect(driver.executeResultSet('SELEC 1', null, true)).rejects.toThrow('syntax error');
 
   expect(issued(fake)).toEqual([
     'BEGIN',
     'SELECT 2',
     'COMMIT',
-    'BEGIN;\nSELECT reset()\n;COMMIT',
+    ...SESSION_RESET,
     'BEGIN TRANSACTION READ ONLY',
     'SELEC 1',
     'ROLLBACK',
-    'BEGIN TRANSACTION READ ONLY;\nSELECT reset()\n;ROLLBACK',
+    ...SESSION_RESET,
   ]);
   expect(fake.releases).toEqual([undefined, false, false]);
 });
 
-test('a failed cleanup statement destroys the connection and keeps the call result', async () => {
+test('a failed session reset destroys the connection and keeps the call result', async () => {
   const { fake, driver } = driverFor(({ text }) => {
     if (text === 'SELECT 2') {
       return [rowsResult(TWO_ROWS)];
     }
-    if (text.includes('SELECT reset()')) {
-      throw databaseError('function reset() does not exist', '42883');
+    if (text === 'DISCARD ALL') {
+      throw databaseError('DISCARD ALL cannot run inside a transaction block', '25001');
     }
     return [noRowsResult];
   });
 
-  const result = await driver.executeResultSet('SELECT 2', null, true, { cleanup: 'SELECT reset()' });
+  const result = await driver.executeResultSet('SELECT 2', null, true);
 
   expect(result.rows).toEqual(TWO_ROWS);
   expect(fake.releases).toEqual([undefined, true]);
@@ -133,10 +142,12 @@ test('a refused precheck rolls the call back before its query is sent and keeps 
     'BEGIN TRANSACTION READ ONLY',
     'SELECT shadows',
     'ROLLBACK',
+    ...SESSION_RESET,
     'BEGIN TRANSACTION READ ONLY',
     'SELECT shadows',
     'SELECT 1',
     'ROLLBACK',
+    ...SESSION_RESET,
   ]);
   expect(conn.isValid).toBe(true);
   expect(fake.releases).toEqual([undefined, false, false]);
@@ -150,7 +161,7 @@ test('a precheck that returns no result refuses the call, never sends the query 
     new CallRefusedError('The precheck query returned no result')
   );
 
-  expect(issued(fake)).toEqual(['BEGIN TRANSACTION READ ONLY', 'SELECT shadows', 'ROLLBACK']);
+  expect(issued(fake)).toEqual(['BEGIN TRANSACTION READ ONLY', 'SELECT shadows', 'ROLLBACK', ...SESSION_RESET]);
   expect(fake.releases).toEqual([undefined, false]);
 });
 
@@ -332,7 +343,7 @@ test('executeResultSet reports no columns for statements that produce no result 
   const result = await driver.executeResultSet('DELETE FROM test');
 
   expect(result).toEqual({ columns: [], rows: [] });
-  expect(issued(fake)).toEqual(['BEGIN', 'DELETE FROM test', 'COMMIT']);
+  expect(issued(fake)).toEqual(['BEGIN', 'DELETE FROM test', 'COMMIT', ...SESSION_RESET]);
 });
 
 test('executeResultSet returns the rows of the last statement of a multi-statement query', async () => {

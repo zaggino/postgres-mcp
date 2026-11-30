@@ -5,7 +5,7 @@ import { createServer } from '../../src/server.ts';
 import { decodeArrayColumns } from '../../src/sql/array-types.ts';
 import { AccessMode } from '../../src/sql/driver-factory.ts';
 import { SafeSqlDriver } from '../../src/sql/safe-sql.ts';
-import { QueryCancelledError } from '../../src/sql/sql-driver.ts';
+import { QueryCancelledError, SESSION_RESET } from '../../src/sql/sql-driver.ts';
 import { fakeExecutor } from '../support/fake-executor.ts';
 import { arrayRowsResult, databaseError, noRowsResult, rowsResult } from '../support/fake-pool.ts';
 import type { QueryHandler } from '../support/fake-pool.ts';
@@ -67,7 +67,7 @@ test('a failed array-type lookup rolls back the execute_sql statement', async ()
   const lookup = sent.findIndex(isLookup);
   expect(statement).toBeGreaterThan(sent.indexOf('BEGIN'));
   expect(lookup).toBeGreaterThan(statement);
-  expect(sent.at(-1)).toBe('ROLLBACK');
+  expect(sent.slice(-(SESSION_RESET.length + 1))).toEqual(['ROLLBACK', ...SESSION_RESET]);
   expect(sent).not.toContain('COMMIT');
   expect(fakes.get('a')?.releases.at(-1)).toBe(false);
 });
@@ -82,7 +82,7 @@ test('a malformed array-type lookup row rolls back the statement and keeps the c
   expect(result.isError).toBe(true);
   expect(JSON.stringify(result.content)).toContain('The statement was rolled back');
   const sent = fakes.get('a')?.queries.map((query) => query.text) ?? [];
-  expect(sent.at(-1)).toBe('ROLLBACK');
+  expect(sent.slice(-(SESSION_RESET.length + 1))).toEqual(['ROLLBACK', ...SESSION_RESET]);
   expect(sent).not.toContain('COMMIT');
   expect(fakes.get('a')?.releases.at(-1)).toBe(false);
 });

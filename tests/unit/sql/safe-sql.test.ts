@@ -60,24 +60,6 @@ async function blockedWith(message: string, ...queries: string[]): Promise<true 
   return executeResultSet.mock.calls.length === 0 || 'driver was called';
 }
 
-it('validates and prefixes a cleanup statement like the query', async () => {
-  const { safeDriver, executeResultSet } = setup();
-
-  await safeDriver.executeResultSet('SELECT 1', null, true, { cleanup: 'SELECT hypopg_reset()' });
-  await expect(
-    safeDriver.executeResultSet('SELECT 1', null, true, { cleanup: "SELECT pg_read_file('x')" })
-  ).rejects.toThrow('Function pg_read_file is not allowed');
-
-  expect(executeResultSet.mock.calls).toEqual([
-    [
-      `${PREFIX}SELECT 1`,
-      null,
-      true,
-      { restrictedSession: true, cleanup: `${PREFIX}SELECT hypopg_reset()`, precheck: expect.any(Object) as unknown },
-    ],
-  ]);
-});
-
 describe('name checks', () => {
   it.each([
     'SELECT 1 OPERATOR(public.+) 2',
@@ -145,20 +127,17 @@ describe('shadow precheck', () => {
     expect(precheckOf(inner.executeTable.mock.calls[0]?.[2]).query).toContain(`ANY ('{"lower"}'::pg_catalog.name[])`);
   });
 
-  it('names the unqualified functions and operators of the query and cleanup, plus the implicit comparisons', async () => {
+  it('names the unqualified functions and operators of the query, plus the implicit comparisons', async () => {
     const { safeDriver, executeResultSet } = setup();
 
     await safeDriver.executeResultSet(
       "SELECT lower(a) || pg_catalog.upper(b) FROM t WHERE a ~~ 'x%' AND b BETWEEN 1 AND 2",
       null,
-      true,
-      {
-        cleanup: 'SELECT hypopg_reset()',
-      }
+      true
     );
 
     const { query } = precheckOf(executeResultSet.mock.calls[0]?.[3]);
-    expect(query).toContain(`ANY ('{"hypopg_reset","lower"}'::pg_catalog.name[])`);
+    expect(query).toContain(`ANY ('{"lower"}'::pg_catalog.name[])`);
     expect(query).toContain(`ANY ('{"=","<>","<",">","<=",">=","||","~~","BETWEEN"}'::pg_catalog.name[])`);
   });
 
@@ -858,29 +837,5 @@ describe('SafeSqlDriver.executeTable', () => {
     expect(inner.executeTable.mock.calls).toEqual([
       [`${PREFIX}SELECT 1`, true, { restrictedSession: true, precheck: expect.any(Object) as unknown }],
     ]);
-  });
-
-  it('passes an allowed cleanup statement on with the comment prefix', async () => {
-    const inner = fakeExecutor(() => []);
-
-    await new SafeSqlDriver(inner).executeTable('SELECT 1', true, { cleanup: 'SELECT hypopg_reset()' });
-
-    expect(inner.executeTable.mock.calls).toEqual([
-      [
-        `${PREFIX}SELECT 1`,
-        true,
-        { restrictedSession: true, cleanup: `${PREFIX}SELECT hypopg_reset()`, precheck: expect.any(Object) as unknown },
-      ],
-    ]);
-  });
-
-  it('rejects a cleanup statement the allowlist refuses without sending the query', async () => {
-    const inner = fakeExecutor(() => []);
-
-    await expect(
-      new SafeSqlDriver(inner).executeTable('SELECT 1', true, { cleanup: "SELECT pg_read_file('x')" })
-    ).rejects.toThrow('Function pg_read_file is not allowed');
-
-    expect(inner.executeTable).not.toHaveBeenCalled();
   });
 });

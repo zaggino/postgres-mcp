@@ -6,7 +6,7 @@ import { pyTypeName } from '../py-format.ts';
 import { SqlBindParams } from '../sql/bind-params.ts';
 import { CatalogColumns } from '../sql/catalog-columns.ts';
 import * as cell from '../sql/cells.ts';
-import { HYPOPG_RESET, checkPostgresVersionRequirement } from '../sql/extension-utils.ts';
+import { checkPostgresVersionRequirement } from '../sql/extension-utils.ts';
 import type { IndexDefinition } from '../sql/index-definition.ts';
 import type { SqlExecutor } from '../sql/safe-sql.ts';
 import { SafeSqlDriver, queryRows } from '../sql/safe-sql.ts';
@@ -181,9 +181,7 @@ export class ExplainPlanTool {
   ): Promise<unknown> {
     try {
       const hypothetical = indexes.length > 0;
-      // The leading reset is a backstop for indexes an execute_sql call left despite its own reset (see
-      // hypopgResetOptions); the cleanup below clears ours.
-      let createIndexesQuery = `${HYPOPG_RESET};`;
+      let createIndexesQuery = '';
       if (hypothetical) {
         createIndexesQuery += SafeSqlDriver.paramSqlToQuery(
           'SELECT hypopg_create_index({});'.repeat(indexes.length),
@@ -201,12 +199,8 @@ export class ExplainPlanTool {
       }
 
       const explainPlanQuery = `${createIndexesQuery}EXPLAIN (${explainOptions.join(', ')}) ${queryText}`;
-      // hypopg's indexes live in the backend, not the transaction: reset them on the same connection afterwards.
-      const planResult = await queryRows(
-        this.sqlDriver,
-        explainPlanQuery,
-        hypothetical ? { cleanup: HYPOPG_RESET } : {}
-      );
+      // The driver resets the session after the call, which drops these hypothetical indexes.
+      const planResult = await queryRows(this.sqlDriver, explainPlanQuery);
 
       // Extract the plan
       const planData = queryPlan(planResult);

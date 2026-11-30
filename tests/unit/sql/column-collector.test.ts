@@ -170,3 +170,27 @@ test('a subquery select list is no condition of the outer table', async () => {
 test('an alias whose expression names the alias is not expanded forever', async () => {
   await expect(columnsOf('SELECT x + 1 AS x FROM t WHERE x > 0', { t: ['x'] })).resolves.toBeDefined();
 });
+
+test('columns are found in breadth-first order, which is the column order of index candidates', async () => {
+  const { stmts } = await parseSql(`
+    SELECT t.a FROM t WHERE (t.b + (t.c * t.d)) > t.e AND t.f IN (t.g, t.h, t.i)
+  `);
+  const stmt = AstNode.from(stmts[0]?.stmt);
+  if (!stmt) {
+    throw new Error('no statement');
+  }
+  const { used } = await collectColumns(stmt, new CatalogColumns(catalogExecutor({})));
+
+  expect([...(used.get('t') ?? [])]).toEqual(['a', 'e', 'f', 'b', 'g', 'h', 'i', 'c', 'd']);
+});
+
+test('the arms of nested set operations are reached in breadth-first order', async () => {
+  const { stmts } = await parseSql('(SELECT a.x FROM a) UNION (SELECT b.y FROM b) UNION (SELECT c.z FROM c)');
+  const stmt = AstNode.from(stmts[0]?.stmt);
+  if (!stmt) {
+    throw new Error('no statement');
+  }
+  const { used } = await collectColumns(stmt, new CatalogColumns(catalogExecutor({})));
+
+  expect([...used.keys()]).toEqual(['c', 'a', 'b']);
+});

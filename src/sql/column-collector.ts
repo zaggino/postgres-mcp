@@ -1,4 +1,5 @@
-import type { CatalogColumns } from './catalog-columns.ts';
+import type { CatalogColumns, UnresolvedColumn } from './catalog-columns.ts';
+import { addColumn } from './catalog-columns.ts';
 import type { AstNode } from './pg-ast.ts';
 import { Visitor } from './pg-ast.ts';
 
@@ -58,7 +59,7 @@ export class TableAliasVisitor extends Visitor {
 }
 
 /** The tables a query level reads, and its table aliases resolved to table names. */
-export interface Scope {
+interface Scope {
   readonly aliases: ReadonlyMap<string, string>;
   /** Derived-table aliases and CTE names (and aliases of CTEs) in this scope. */
   readonly derived: ReadonlySet<string>;
@@ -108,22 +109,6 @@ function tableForQualifier(scopes: readonly Scope[], qualifier: string): string 
   return undefined;
 }
 
-/** Adds `column` to the set of `table` in a by-table column map. */
-export function addColumn(columns: Map<string, Set<string>>, table: string, column: string): void {
-  let set = columns.get(table);
-  if (!set) {
-    set = new Set<string>();
-    columns.set(table, set);
-  }
-  set.add(column);
-}
-
-/** An unqualified column and the tables of the scope it appears in, one of which owns it; the catalog says which. */
-export interface UnresolvedColumn {
-  readonly column: string;
-  readonly tables: readonly string[];
-}
-
 /** The columns a statement uses, by table, with unqualified ones placed by the catalog. */
 export interface ColumnUsage {
   /** Every column the statement reads. */
@@ -136,21 +121,18 @@ export interface ColumnUsage {
 export async function collectColumns(stmt: AstNode, catalog: CatalogColumns): Promise<ColumnUsage> {
   const walk = new ColumnWalk();
   walk.statement(stmt);
-  return {
-    used: await catalog.resolve(walk.used.columns, walk.used.unresolved),
-    conditions: await catalog.resolve(walk.conditions.columns, walk.conditions.unresolved),
-  };
+  return { used: await catalog.resolve(walk.used), conditions: await catalog.resolve(walk.conditions) };
 }
 
 /** Columns a walk found, before the catalog places the unqualified ones. */
-interface FoundColumns {
+interface Found {
   readonly columns: Map<string, Set<string>>;
   readonly unresolved: UnresolvedColumn[];
 }
 
-/** A target-list alias: the aliased expression and the query level (its count of scopes) that defines it. */
+/** A target-list alias: the aliased expression and the depth (count of scopes) of the query level that defines it. */
 interface ColumnAlias {
-  readonly level: number;
+  readonly depth: number;
   readonly node: AstNode | undefined;
 }
 
@@ -160,9 +142,14 @@ interface Level {
   readonly scopes: readonly Scope[];
 }
 
-/** What a column reference found at the current point counts toward. */
-interface Recording {
-  readonly condition: boolean;
+/**
+ * A node to walk: its level, where the column references in it are recorded, and whether the SelectStmts in it record
+ * their used columns.
+ */
+interface Step {
+  readonly level: Level;
+  readonly node: AstNode;
+  readonly sinks: readonly Found[];
   readonly used: boolean;
 }
 
@@ -171,126 +158,119 @@ const OUTSIDE: Level = { scopes: [], ctes: new Set() };
 /**
  * One recursive walk over a statement. Each SelectStmt is walked once, with the scopes of the levels around it; its
  * WHERE, JOIN, HAVING and ORDER BY count as conditions, and its select list, other FROM content, GROUP BY, DISTINCT and
- * WINDOW as used only. Target-list aliases are kept by name for the whole statement, the latest one winning.
+ * WINDOW as used only. Each clause is walked breadth-first, which decides the order columns are found in (and so the
+ * column order of index candidates). Target-list aliases are kept by name for the whole statement, the latest one
+ * winning.
  */
 class ColumnWalk {
-  readonly used: FoundColumns = { columns: new Map(), unresolved: [] };
-  readonly conditions: FoundColumns = { columns: new Map(), unresolved: [] };
+  readonly used: Found = { columns: new Map(), unresolved: [] };
+  readonly conditions: Found = { columns: new Map(), unresolved: [] };
   private readonly aliases = new Map<string, ColumnAlias>();
   /** The aliases being expanded, so an alias whose expression names itself is not expanded again. */
   private readonly expanding = new Set<ColumnAlias>();
 
   /** Walks a statement; one that is no SelectStmt contributes the SelectStmts inside it. */
   statement(stmt: AstNode): void {
-    this.selectsIn(stmt, OUTSIDE, true);
+    this.walk([{ node: stmt, level: OUTSIDE, sinks: [], used: true }]);
   }
 
-  /** Walks the SelectStmts under `node` (itself included), each as a query level inside `outer`. */
-  private selectsIn(node: AstNode | undefined, outer: Level, used: boolean): void {
-    if (!node) {
-      return;
-    }
-    if (node.is('SelectStmt')) {
-      this.select(node, outer, used);
-      return;
-    }
-    for (const child of node.children()) {
-      this.selectsIn(child, outer, used);
+  /**
+   * Walks `steps` breadth-first, walking each SelectStmt reached as a query level inside the step's level. The parts of
+   * a SelectStmt that hold only further SelectStmts join the queue, so a set operation's arms are reached in
+   * breadth-first order.
+   */
+  private walk(steps: readonly Step[]): void {
+    const queue = [...steps];
+    // for-of over an array also visits elements appended during iteration.
+    for (const step of queue) {
+      const { node, sinks } = step;
+      if (node.is('SelectStmt')) {
+        queue.push(...this.select(node, step.level, step.used));
+      } else if (node.is('ColumnRef')) {
+        this.columnRef(node, step.level, sinks);
+      } else if (node.is('JoinExpr')) {
+        // The ON condition of a join is a condition; the joined items are not.
+        for (const [child, childSinks] of [
+          [node.node('larg'), sinks],
+          [node.node('rarg'), sinks],
+          [node.node('quals'), [...sinks, this.conditions]],
+        ] as const) {
+          if (child) {
+            queue.push({ ...step, node: child, sinks: childSinks });
+          }
+        }
+      } else {
+        for (const child of node.children()) {
+          queue.push({ ...step, node: child });
+        }
+      }
     }
   }
 
-  private select(select: AstNode, outer: Level, used: boolean): void {
+  /** Walks the clauses of a SelectStmt and returns the steps of the rest of it, which only subqueries can be in. */
+  private select(select: AstNode, outer: Level, used: boolean): Step[] {
     const own = cteNamesOf(select);
     const ctes = own.length === 0 ? outer.ctes : new Set([...outer.ctes, ...own]);
     const level: Level = { scopes: [...outer.scopes, scopeOf(select.nodes('fromClause'), ctes)], ctes };
     const depth = level.scopes.length;
-    const plain: Recording = { used, condition: false };
-    const condition: Recording = { used, condition: true };
+    const plain = used ? [this.used] : [];
+    const condition = [...plain, this.conditions];
+    const steps = (nodes: readonly (AstNode | undefined)[], sinks: readonly Found[]): Step[] =>
+      nodes.flatMap((node) => (node ? [{ node, level, sinks, used }] : []));
 
     for (const target of select.nodes('targetList')) {
       const name = target.string('name');
       if (name) {
-        this.aliases.set(name, { node: target.node('val'), level: depth });
+        this.aliases.set(name, { node: target.node('val'), depth });
       }
     }
 
     for (const target of select.nodes('targetList')) {
-      this.expression(target.node('val'), level, plain);
+      this.walk(steps([target.node('val')], plain));
     }
-    this.expression(select.node('whereClause'), level, condition);
+    this.walk(steps([select.node('whereClause')], condition));
     for (const item of select.nodes('fromClause')) {
-      this.fromItem(item, level, used);
+      this.walk(steps([item], plain));
     }
     for (const clause of ['groupClause', 'distinctClause', 'windowClause']) {
-      for (const node of select.nodes(clause)) {
-        this.expression(node, level, plain);
-      }
+      this.walk(steps(select.nodes(clause), plain));
     }
-    this.expression(select.node('havingClause'), level, condition);
+    this.walk(steps([select.node('havingClause')], condition));
     for (const sortItem of select.nodes('sortClause')) {
       const node = sortItem.node('node');
-      const alias = node && this.aliasNamed(node);
-      if (alias?.level === depth) {
-        this.expandAlias(alias, level, condition);
+      const alias = node?.is('ColumnRef') ? this.aliasNamed(node) : undefined;
+      if (alias?.depth === depth) {
+        this.expandAlias(alias, steps([alias.node], condition));
       } else {
-        this.expression(node, level, condition);
+        this.walk(steps([node], condition));
       }
     }
 
-    // A CTE body sees the levels around the WITH, not its FROM; a non-recursive one only the CTEs defined before it.
+    // The rest of a SelectStmt that can hold a subquery: the arms of a set operation (levels beside it, seeing its CTEs),
+    // VALUES and LIMIT (whose own columns are not collected), and the CTE bodies, which see the levels around the WITH
+    // but not its FROM, and in a non-recursive WITH only the CTEs defined before them.
+    const beside: Level = { scopes: outer.scopes, ctes };
     const withClause = select.node('withClause');
     const recursive = withClause?.fields.recursive === true;
-    for (const [index, cte] of (withClause?.nodes('ctes') ?? []).entries()) {
-      const visible = recursive ? ctes : new Set([...outer.ctes, ...own.slice(0, index)]);
-      this.selectsIn(cte.node('ctequery'), { scopes: outer.scopes, ctes: visible }, used);
-    }
-    // The arms of a set operation are query levels beside it, seeing its CTEs.
-    for (const arm of ['larg', 'rarg']) {
-      this.selectsIn(select.node(arm), { scopes: outer.scopes, ctes }, used);
-    }
-    // Columns elsewhere (VALUES, LIMIT) are not collected; subqueries there are.
-    for (const node of [...select.nodes('valuesLists'), select.node('limitCount'), select.node('limitOffset')]) {
-      this.selectsIn(node, level, used);
-    }
-  }
-
-  /** A FROM item: the ON conditions of its joins are conditions, the rest (function arguments, say) is used only. */
-  private fromItem(item: AstNode, level: Level, used: boolean): void {
-    if (item.is('JoinExpr')) {
-      for (const side of ['larg', 'rarg']) {
-        const node = item.node(side);
-        if (node) {
-          this.fromItem(node, level, used);
-        }
-      }
-      this.expression(item.node('quals'), level, { used, condition: true });
-      return;
-    }
-    this.expression(item, level, { used, condition: false });
-  }
-
-  private expression(node: AstNode | undefined, level: Level, recording: Recording): void {
-    if (!node) {
-      return;
-    }
-    if (node.is('SelectStmt')) {
-      this.select(node, level, recording.used);
-      return;
-    }
-    if (node.is('ColumnRef')) {
-      this.columnRef(node, level, recording);
-      return;
-    }
-    for (const child of node.children()) {
-      this.expression(child, level, recording);
-    }
+    return [
+      ...[select.node('larg'), select.node('rarg')].flatMap((node) =>
+        node ? [{ node, level: beside, sinks: [], used }] : []
+      ),
+      ...steps([...select.nodes('valuesLists'), select.node('limitCount'), select.node('limitOffset')], []),
+      ...(withClause?.nodes('ctes') ?? []).flatMap((cte, index) => {
+        const node = cte.node('ctequery');
+        const visible = recursive ? ctes : new Set([...outer.ctes, ...own.slice(0, index)]);
+        return node ? [{ node, level: { scopes: outer.scopes, ctes: visible }, sinks: [], used }] : [];
+      }),
+    ];
   }
 
   /**
    * A column reference. A single name that is a target-list alias is no column: in a condition of the level that
    * defines it, its expression counts as a condition instead.
    */
-  private columnRef(node: AstNode, level: Level, recording: Recording): void {
+  private columnRef(node: AstNode, level: Level, sinks: readonly Found[]): void {
+    // A column outside every SelectStmt (in an UPDATE, say) is not collected.
     const scope = level.scopes.at(-1);
     const fields = node.nodes('fields').map((field) => (field.is('String') ? (field.string('sval') ?? '') : '*'));
     const [first, second] = fields;
@@ -300,51 +280,42 @@ class ColumnWalk {
     if (fields.length === 1) {
       const alias = this.aliases.get(first);
       if (alias) {
-        if (recording.condition && alias.level === level.scopes.length) {
-          this.expandAlias(alias, level, { used: false, condition: true });
+        if (sinks.includes(this.conditions) && alias.depth === level.scopes.length) {
+          this.expandAlias(
+            alias,
+            alias.node ? [{ node: alias.node, level, sinks: [this.conditions], used: false }] : []
+          );
         }
         return;
       }
       const tables = [...scope.tables];
-      this.record(recording, (found) => {
+      for (const found of sinks) {
         found.unresolved.push({ column: first, tables });
-      });
+      }
     } else if (fields.length === 2 && second !== undefined && second !== '*') {
       // Qualified column (e.g., u.name), possibly of an enclosing query (a correlated reference).
       const table = tableForQualifier(level.scopes, first);
       if (table !== undefined) {
-        this.record(recording, (found) => {
+        for (const found of sinks) {
           addColumn(found.columns, table, second);
-        });
+        }
       }
     }
   }
 
-  private expandAlias(alias: ColumnAlias, level: Level, recording: Recording): void {
+  private expandAlias(alias: ColumnAlias, steps: readonly Step[]): void {
     if (this.expanding.has(alias)) {
       return;
     }
     this.expanding.add(alias);
-    this.expression(alias.node, level, recording);
+    this.walk(steps);
     this.expanding.delete(alias);
   }
 
   /** The target-list alias a ColumnRef names, when it is a single name that is one. */
   private aliasNamed(ref: AstNode): ColumnAlias | undefined {
-    if (!ref.is('ColumnRef')) {
-      return undefined;
-    }
     const fields = ref.strings('fields');
     const [name] = fields;
     return fields.length === 1 && name !== undefined ? this.aliases.get(name) : undefined;
-  }
-
-  private record(recording: Recording, add: (found: FoundColumns) => void): void {
-    if (recording.used) {
-      add(this.used);
-    }
-    if (recording.condition) {
-      add(this.conditions);
-    }
   }
 }

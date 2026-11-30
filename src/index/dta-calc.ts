@@ -1,3 +1,4 @@
+import { addColumn } from '../sql/catalog-columns.ts';
 import * as cell from '../sql/cells.ts';
 import type { ColumnUsage } from '../sql/column-collector.ts';
 import { collectColumns } from '../sql/column-collector.ts';
@@ -364,13 +365,8 @@ export class DatabaseTuningAdvisor extends IndexTuningBase {
 
     for (const { conditions } of usages) {
       for (const [table, cols] of conditions) {
-        let merged = conditionColumns.get(table);
-        if (!merged) {
-          merged = new Set();
-          conditionColumns.set(table, merged);
-        }
         for (const col of cols) {
-          merged.add(col);
+          addColumn(conditionColumns, table, col);
         }
       }
     }

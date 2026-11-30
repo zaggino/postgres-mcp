@@ -1,8 +1,8 @@
 import * as cell from './cells.ts';
 import { paramSqlToQuery } from './literal.ts';
 import type { UsedNames } from './query-validator.ts';
-import { QueryValidationError } from './query-validator.ts';
-import type { QueryOptions } from './sql-driver.ts';
+import { validationError } from './query-validator.ts';
+import type { Precheck } from './sql-driver.ts';
 
 /** Operators Postgres looks up by name without the query naming one (simple CASE, JOIN USING, IN (subquery), DISTINCT). */
 const IMPLICIT_OPERATORS = ['=', '<>', '<', '>', '<=', '>='];
@@ -31,7 +31,7 @@ const SHADOW_QUERY = [
  * The precheck that refuses a call when a function or operator outside `pg_catalog` shares a name with one the call
  * uses, in a schema the session searches, so the server would run it in place of the catalog's.
  */
-export function shadowPrecheck(names: UsedNames): NonNullable<QueryOptions['precheck']> {
+export function shadowPrecheck(names: UsedNames): Precheck {
   const operators = new Set([...IMPLICIT_OPERATORS, ...names.operators]);
   return {
     query: paramSqlToQuery(SHADOW_QUERY, [[...names.functions], [...operators]]),
@@ -39,9 +39,9 @@ export function shadowPrecheck(names: UsedNames): NonNullable<QueryOptions['prec
       if (rows.length > 0) {
         const found = rows.map(
           (row) =>
-            `${cell.text(row, 'kind')} ${cell.text(row, 'schema')}.${cell.text(row, 'name')} outside pg_catalog shadows a name this query uses`
+            `${cell.text(row, 'kind')} ${cell.text(row, 'schema')}.${cell.text(row, 'name')} outside pg_catalog shadows a name Postgres looks up for this query`
         );
-        throw new QueryValidationError(`Error validating query: ${found.join('; ')}`);
+        throw validationError(found.join('; '));
       }
     },
   };

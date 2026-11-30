@@ -16,7 +16,6 @@ export class RestrictedQueryTimeoutError extends QueryTimeoutError {
   }
 }
 
-export { QueryValidationError } from './query-validator.ts';
 export type { SqlExecutor } from './sql-driver.ts';
 export { poolCacheKey } from './sql-driver.ts';
 

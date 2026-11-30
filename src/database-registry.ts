@@ -346,7 +346,7 @@ export class DatabaseRegistry {
       pool = new IdlePool(uri, this.#poolFactory, this.#idleMinutes);
       this.#pools.set(name, pool);
     }
-    return await pool.use((conn) => fn(this.#createDriver(conn, uri, signal, readOnly)));
+    return await pool.use((conn) => fn(this.#createDriver(conn, uri, { signal, readOnly })));
   }
 
   /** Why discovery may have missed a name: the servers whose last run failed. */
@@ -357,7 +357,11 @@ export class DatabaseRegistry {
     return failures.length > 0 ? ` Discovery failed on ${failures.join('; ')}.` : '';
   }
 
-  #createDriver(conn: DbConnPool, uri: string, signal?: AbortSignal, readOnly?: boolean): SqlExecutor {
+  #createDriver(
+    conn: DbConnPool,
+    uri: string,
+    { signal, readOnly }: { signal?: AbortSignal; readOnly?: boolean } = {}
+  ): SqlExecutor {
     try {
       return this.#getSqlDriver(this.accessMode, conn, {
         signal,

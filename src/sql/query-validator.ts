@@ -18,6 +18,11 @@ export class QueryValidationError extends CallRefusedError {
   }
 }
 
+/** The refusal for a statement that failed validation, with what was wrong. */
+export function validationError(detail: string, options?: { cause?: unknown }): QueryValidationError {
+  return new QueryValidationError(`Error validating query: ${detail}`, options);
+}
+
 /** The unqualified function and operator names the validated statements use. */
 export interface UsedNames {
   readonly functions: ReadonlySet<string>;
@@ -130,9 +135,7 @@ export class QueryValidator {
         this.#validateStatement(stmt);
       }
     } catch (error) {
-      throw new QueryValidationError(`Error validating query: ${errorMessage(error)}`, {
-        cause: error,
-      });
+      throw validationError(errorMessage(error), { cause: error });
     }
   }
 
@@ -192,7 +195,13 @@ export class QueryValidator {
    * here, because a column is the common case.
    */
   #recordAttributeNames(list: unknown): void {
-    for (const name of stringParts(list)) {
+    const names = stringParts(list);
+    // Postgres runs `(x).f` as `f(x)` for any one-argument function, which would skip the CREATE INDEX check that
+    // runs only for a FuncCall.
+    if (names.includes('hypopg_create_index')) {
+      throw new Error('hypopg_create_index must be called as a function');
+    }
+    for (const name of names) {
       this.#functions.add(name);
     }
   }
@@ -218,10 +227,7 @@ export class QueryValidator {
       }
       case 'ColumnRef': {
         const refFields: readonly unknown[] = Array.isArray(fields.fields) ? fields.fields : [];
-        const last = refFields.at(-1);
-        if (refFields.length >= 2 && asWrappedNode(last)?.type === 'String') {
-          this.#recordAttributeNames([last]);
-        }
+        this.#recordAttributeNames(refFields.length >= 2 ? refFields.slice(-1) : []);
         break;
       }
       case 'A_Indirection': {

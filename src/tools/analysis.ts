@@ -118,8 +118,19 @@ export async function getTopQueries(
 ): Promise<CallToolResult> {
   const topQueriesTool = new TopQueriesCalc(sqlDriver);
 
-  if (sortBy === 'resources') {
-    return formatTextResponse(await topQueriesTool.getTopResourceQueries());
+  switch (sortBy) {
+    case 'resources': {
+      return formatTextResponse(await topQueriesTool.getTopResourceQueries());
+    }
+    case 'total_time': {
+      return formatTextResponse(await topQueriesTool.getTopQueriesByTime(limit, 'total'));
+    }
+    case 'mean_time': {
+      return formatTextResponse(await topQueriesTool.getTopQueriesByTime(limit, 'mean'));
+    }
+    default: {
+      const unreachable: never = sortBy;
+      throw new Error(`Unknown sort_by: ${String(unreachable)}`);
+    }
   }
-  return formatTextResponse(await topQueriesTool.getTopQueriesByTime(limit, sortBy === 'mean_time' ? 'mean' : 'total'));
 }

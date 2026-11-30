@@ -3,8 +3,9 @@ import { isDeepStrictEqual } from 'node:util';
 import { describe, expect, it } from 'vitest';
 
 import { paramSqlToQuery } from '../../../src/sql/literal.ts';
-import { QueryValidationError, SafeSqlDriver, queryRows } from '../../../src/sql/safe-sql.ts';
-import type { QueryOptions } from '../../../src/sql/sql-driver.ts';
+import { QueryValidationError } from '../../../src/sql/query-validator.ts';
+import { SafeSqlDriver, queryRows } from '../../../src/sql/safe-sql.ts';
+import type { Precheck, QueryOptions } from '../../../src/sql/sql-driver.ts';
 import { fakeExecutor } from '../../support/fake-executor.ts';
 
 const PREFIX = '/* postgres-mcp */ ';
@@ -22,19 +23,12 @@ function withoutPrecheck(calls: readonly (readonly unknown[])[]): unknown[][] {
   );
 }
 
-type Precheck = NonNullable<QueryOptions['precheck']>;
-
-function isPrecheck(value: unknown): value is Precheck {
-  return typeof value === 'object' && value !== null && 'query' in value && 'check' in value;
-}
-
-/** The precheck of the only call the inner executor received. */
-function precheckOf(calls: readonly (readonly unknown[])[]): Precheck {
-  const options = calls[0]?.at(-1);
-  if (typeof options === 'object' && options !== null && 'precheck' in options && isPrecheck(options.precheck)) {
-    return options.precheck;
+/** The precheck among the options of a call to the inner executor. */
+function precheckOf(options: QueryOptions | undefined): Precheck {
+  if (!options?.precheck) {
+    throw new Error('the call carries no precheck');
   }
-  throw new Error('the call carries no precheck');
+  return options.precheck;
 }
 
 function setup() {
@@ -74,12 +68,17 @@ it('validates and prefixes a cleanup statement like the query', async () => {
     safeDriver.executeResultSet('SELECT 1', null, true, { cleanup: "SELECT pg_read_file('x')" })
   ).rejects.toThrow('Function pg_read_file is not allowed');
 
-  expect(withoutPrecheck(executeResultSet.mock.calls)).toEqual([
-    [`${PREFIX}SELECT 1`, null, true, { restrictedSession: true, cleanup: `${PREFIX}SELECT hypopg_reset()` }],
+  expect(executeResultSet.mock.calls).toEqual([
+    [
+      `${PREFIX}SELECT 1`,
+      null,
+      true,
+      { restrictedSession: true, cleanup: `${PREFIX}SELECT hypopg_reset()`, precheck: expect.any(Object) as unknown },
+    ],
   ]);
 });
 
-describe('operator checks', () => {
+describe('name checks', () => {
   it.each([
     'SELECT 1 OPERATOR(public.+) 2',
     'SELECT 1 FROM t ORDER BY a USING OPERATOR(public.<)',
@@ -97,13 +96,22 @@ describe('operator checks', () => {
     }
   );
 
+  it('rejects attribute notation that would call hypopg_create_index without its CREATE INDEX check', async () => {
+    await expect(
+      blockedWith(
+        'hypopg_create_index must be called as a function',
+        `SELECT ('CREATE INDEX ON t (a)').hypopg_create_index`
+      )
+    ).resolves.toBe(true);
+  });
+
   it('runs an operator qualified with pg_catalog without adding it to the shadow names', async () => {
     const { safeDriver, executeResultSet } = setup();
 
     await queryRows(safeDriver, 'SELECT 1 OPERATOR(pg_catalog.+) 2');
 
     expect(executeResultSet).toHaveBeenCalledOnce();
-    expect(precheckOf(executeResultSet.mock.calls).query).toContain(`ANY ('{"=","<>","<",">","<=",">="}'::`);
+    expect(precheckOf(executeResultSet.mock.calls[0]?.[3]).query).toContain(`ANY ('{"=","<>","<",">","<=",">="}'::`);
   });
 });
 
@@ -116,7 +124,7 @@ describe('shadow precheck', () => {
 
     await queryRows(safeDriver, query);
 
-    expect(precheckOf(executeResultSet.mock.calls).query).toContain(`ANY ('{"${name}"}'::pg_catalog.name[])`);
+    expect(precheckOf(executeResultSet.mock.calls[0]?.[3]).query).toContain(`ANY ('{"${name}"}'::pg_catalog.name[])`);
   });
 
   it('carries the precheck on the executeTable path too', async () => {
@@ -124,7 +132,7 @@ describe('shadow precheck', () => {
 
     await new SafeSqlDriver(inner).executeTable('SELECT lower(a) FROM t');
 
-    expect(precheckOf(inner.executeTable.mock.calls).query).toContain(`ANY ('{"lower"}'::pg_catalog.name[])`);
+    expect(precheckOf(inner.executeTable.mock.calls[0]?.[2]).query).toContain(`ANY ('{"lower"}'::pg_catalog.name[])`);
   });
 
   it('names the unqualified functions and operators of the query and cleanup, plus the implicit comparisons', async () => {
@@ -139,7 +147,7 @@ describe('shadow precheck', () => {
       }
     );
 
-    const { query } = precheckOf(executeResultSet.mock.calls);
+    const { query } = precheckOf(executeResultSet.mock.calls[0]?.[3]);
     expect(query).toContain(`ANY ('{"hypopg_reset","lower"}'::pg_catalog.name[])`);
     expect(query).toContain(`ANY ('{"=","<>","<",">","<=",">=","||","~~","BETWEEN"}'::pg_catalog.name[])`);
   });
@@ -147,7 +155,7 @@ describe('shadow precheck', () => {
   it('refuses the call naming each shadowing function and operator', async () => {
     const { safeDriver, executeResultSet } = setup();
     await queryRows(safeDriver, 'SELECT 1');
-    const { check } = precheckOf(executeResultSet.mock.calls);
+    const { check } = precheckOf(executeResultSet.mock.calls[0]?.[3]);
 
     expect(() => {
       check([
@@ -156,7 +164,7 @@ describe('shadow precheck', () => {
       ]);
     }).toThrow(
       new QueryValidationError(
-        'Error validating query: function public.lower outside pg_catalog shadows a name this query uses; operator app.= outside pg_catalog shadows a name this query uses'
+        'Error validating query: function public.lower outside pg_catalog shadows a name Postgres looks up for this query; operator app.= outside pg_catalog shadows a name Postgres looks up for this query'
       )
     );
     expect(() => {
@@ -836,8 +844,8 @@ describe('SafeSqlDriver.executeTable', () => {
 
     await new SafeSqlDriver(inner).executeTable('SELECT 1');
 
-    expect(withoutPrecheck(inner.executeTable.mock.calls)).toEqual([
-      [`${PREFIX}SELECT 1`, true, { restrictedSession: true }],
+    expect(inner.executeTable.mock.calls).toEqual([
+      [`${PREFIX}SELECT 1`, true, { restrictedSession: true, precheck: expect.any(Object) as unknown }],
     ]);
   });
 
@@ -846,8 +854,12 @@ describe('SafeSqlDriver.executeTable', () => {
 
     await new SafeSqlDriver(inner).executeTable('SELECT 1', true, { cleanup: 'SELECT hypopg_reset()' });
 
-    expect(withoutPrecheck(inner.executeTable.mock.calls)).toEqual([
-      [`${PREFIX}SELECT 1`, true, { restrictedSession: true, cleanup: `${PREFIX}SELECT hypopg_reset()` }],
+    expect(inner.executeTable.mock.calls).toEqual([
+      [
+        `${PREFIX}SELECT 1`,
+        true,
+        { restrictedSession: true, cleanup: `${PREFIX}SELECT hypopg_reset()`, precheck: expect.any(Object) as unknown },
+      ],
     ]);
   });
 

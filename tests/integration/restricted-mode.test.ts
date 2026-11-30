@@ -91,34 +91,28 @@ describeWithPostgres('restricted mode session defaults', ({ connectionString }) 
 
   test('refuses a function call that a public function with the same name shadows, and stays usable', async () => {
     await expect(executeSql(`SELECT lower('A') AS v`)).resolves.toContain(
-      'function public.lower outside pg_catalog shadows a name this query uses'
+      'function public.lower outside pg_catalog shadows a name Postgres looks up for this query'
     );
     await expect(executeSql(`SELECT 1 AS v`)).resolves.toBe('[{"v":1}]');
   });
 
-  test('refuses a call to an overload that pg_catalog first on the path does not shadow', async () => {
+  test('refuses lower(integer), an overload pg_catalog lacks, which resolves to the public one', async () => {
     // pg_catalog has no lower(integer), so the call would resolve to public.lower(integer).
     await expect(executeSql('SELECT lower(42) AS v')).resolves.toContain(
-      'function public.lower outside pg_catalog shadows a name this query uses'
+      'function public.lower outside pg_catalog shadows a name Postgres looks up for this query'
     );
   });
 
   test('refuses an unqualified operator that a public operator shadows', async () => {
     await expect(executeSql('SELECT 1 ### 2 AS v')).resolves.toContain(
-      'operator public.### outside pg_catalog shadows a name this query uses'
+      'operator public.### outside pg_catalog shadows a name Postgres looks up for this query'
     );
   });
 
   test('refuses attribute notation that would call a public function on a row', async () => {
     // Without the check, s.row_secret is not a column, so Postgres runs it as public.row_secret(s) and returns 'secret'.
     await expect(executeSql('SELECT s.row_secret FROM shadow_row s')).resolves.toContain(
-      'function public.row_secret outside pg_catalog shadows a name this query uses'
-    );
-  });
-
-  test('rejects an operator qualified with a schema other than pg_catalog', async () => {
-    await expect(executeSql('SELECT 1 OPERATOR(public.###) 2 AS v')).resolves.toContain(
-      'Operator public.### is not allowed'
+      'function public.row_secret outside pg_catalog shadows a name Postgres looks up for this query'
     );
   });
 

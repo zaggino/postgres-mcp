@@ -142,15 +142,16 @@ test('a refused precheck rolls the call back before its query is sent and keeps 
   expect(fake.releases).toEqual([undefined, false, false]);
 });
 
-test('a precheck that returns no result fails the call and the query is never sent', async () => {
+test('a precheck that returns no result refuses the call, never sends the query and keeps the connection', async () => {
   const { fake, driver } = driverFor(({ text }) => (text === 'SELECT shadows' ? [] : [noRowsResult]));
   const precheck = { query: 'SELECT shadows', check: () => {} };
 
   await expect(driver.executeResultSet('SELECT 1', null, true, { precheck })).rejects.toThrow(
-    'The restricted-mode shadow check returned no result'
+    new CallRefusedError('The precheck query returned no result')
   );
 
   expect(issued(fake)).toEqual(['BEGIN TRANSACTION READ ONLY', 'SELECT shadows', 'ROLLBACK']);
+  expect(fake.releases).toEqual([undefined, false]);
 });
 
 test('a lost connection destroys the client and makes the next call reconnect', async () => {

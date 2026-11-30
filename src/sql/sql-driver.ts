@@ -153,7 +153,12 @@ export class TransformError extends Error {
 }
 
 /** A refusal by our own checks before or instead of running the statement; the connection is fine. */
-export class CallRefusedError extends Error {}
+export class CallRefusedError extends Error {
+  constructor(message: string, options?: { cause?: unknown }) {
+    super(message, options);
+    this.name = 'CallRefusedError';
+  }
+}
 
 /** Raised when Postgres aborted the statement for exceeding statement_timeout. */
 export class QueryTimeoutError extends Error {
@@ -352,6 +357,12 @@ export function createPoolFactory(connectTimeoutMs = CONNECT_TIMEOUT_MS): PoolFa
 
 export const defaultPoolFactory: PoolFactory = createPoolFactory();
 
+/** A query run before a call's own, and the check of its rows that refuses the call by throwing. */
+export interface Precheck {
+  query: string;
+  check: (rows: Row[]) => void;
+}
+
 /** Per-call options of the `SqlExecutor` execute methods and `queryRows`. */
 export interface QueryOptions {
   /**
@@ -372,7 +383,7 @@ export interface QueryOptions {
    * A query run on the call's connection inside its transaction before the call's query. `check` gets its rows and
    * throws to refuse the call; a refusal should be a `CallRefusedError`, which leaves the connection usable.
    */
-  precheck?: { query: string; check: (rows: Row[]) => void };
+  precheck?: Precheck;
 }
 
 /** Options of `executeTable`. */
@@ -752,8 +763,8 @@ class ClientExecutor implements SqlExecutor {
     if (precheck) {
       const result = (await this.#remember(() => this.#client.query(precheck.query))).at(-1);
       if (!result) {
-        // Failing closed: no rows is not the same as no shadowing.
-        throw new Error('The restricted-mode shadow check returned no result');
+        // Failing closed: no result is not the same as a passed check.
+        throw new CallRefusedError('The precheck query returned no result');
       }
       precheck.check(result.rows);
     }
@@ -853,7 +864,7 @@ export class SqlDriver implements SqlExecutor {
   ): Promise<ResultSet> {
     return await this.#execute(
       (tx) => tx.executeResultSet(query, params, false, forwardedOptions(options)),
-      forceReadonly || this.readOnly,
+      forceReadonly,
       options
     );
   }
@@ -876,7 +887,7 @@ export class SqlDriver implements SqlExecutor {
           throw new TransformError(error, tx.threw(error));
         }
       },
-      forceReadonly || this.readOnly,
+      forceReadonly,
       options
     );
   }
@@ -893,7 +904,7 @@ export class SqlDriver implements SqlExecutor {
     try {
       const result = await executeWithClient(client, (c) => run(new ClientExecutor(c, conn)), {
         ...options,
-        forceReadonly,
+        forceReadonly: forceReadonly || this.readOnly,
         statementTimeoutSeconds: this.statementTimeoutSeconds,
         signal: this.signal,
       });

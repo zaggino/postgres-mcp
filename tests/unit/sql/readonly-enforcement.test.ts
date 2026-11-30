@@ -49,8 +49,11 @@ async function statementsSentBy(name: string, args: Record<string, unknown>): Pr
     handler: () => [noRowsResult],
   });
   const client = await connectClient(createServer(registry));
-
-  await client.callTool({ name, arguments: { database: 'app', ...args } });
+  try {
+    await client.callTool({ name, arguments: { database: 'app', ...args } });
+  } finally {
+    await client.close();
+  }
 
   return (fakes.get('app')?.queries ?? []).map((query) => query.text);
 }

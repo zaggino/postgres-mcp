@@ -249,8 +249,7 @@ export function createServer(registry: DatabaseRegistry): McpServer {
           .enum(TOP_QUERIES_SORTS)
           .default('resources')
           .describe(
-            `Ranking criteria, one of ${TOP_QUERIES_SORTS.map((sort) => `'${sort}'`).join(', ')}: ` +
-              "'total_time' ranks by total execution time, 'mean_time' by mean execution time per call, " +
+            "Ranking criteria: 'total_time' ranks by total execution time, 'mean_time' by mean execution time per call, " +
               "'resources' by resource use"
           ),
         limit: z

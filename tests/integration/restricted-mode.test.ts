@@ -92,6 +92,14 @@ describeWithPostgres('restricted mode session defaults', ({ connectionString }) 
 
   afterAll(cleanUp);
 
+  /** A client of the test database, outside the server. */
+  function databaseClientOf(): pg.Client {
+    if (databaseUri === undefined) {
+      throw new Error('The test database was not set up');
+    }
+    return new pg.Client({ connectionString: databaseUri });
+  }
+
   async function executeSql(sql: string): Promise<string> {
     if (!client) {
       throw new Error('Client was not set up');
@@ -154,7 +162,7 @@ describeWithPostgres('restricted mode session defaults', ({ connectionString }) 
   });
 
   test('exempts only harmless functions through the columns of stock catalogs and allowed extensions', async () => {
-    const databaseClient = new pg.Client({ connectionString: databaseUri });
+    const databaseClient = databaseClientOf();
     await databaseClient.connect();
     try {
       // The attribute arm's candidates whose name a column outside this test's own tables carries.
@@ -164,8 +172,8 @@ describeWithPostgres('restricted mode session defaults', ({ connectionString }) 
         WHERE ${ONE_ARGUMENT_FUNCTION}
           AND n.nspname = ANY (current_schemas(true))
           AND EXISTS (
-            SELECT FROM pg_attribute a
-            WHERE a.attname = o.proname AND NOT a.attisdropped
+            SELECT FROM pg_attribute a JOIN pg_class c ON c.oid = a.attrelid
+            WHERE a.attname = o.proname AND NOT a.attisdropped AND c.relpersistence <> 't'
               AND a.attrelid NOT IN ('public.shadow_row'::regclass, 'public.attr_cols'::regclass)
           )`);
       const exempt = rows.map((row) => row.name).filter((name) => !ALLOWED_FUNCTIONS.has(name));
@@ -177,7 +185,7 @@ describeWithPostgres('restricted mode session defaults', ({ connectionString }) 
 
   test('refuses attribute notation whose name only a temporary table of another session carries', async () => {
     // Any role with TEMP can create this, so it must not reopen the call the way a permanent column does.
-    const otherSession = new pg.Client({ connectionString: databaseUri });
+    const otherSession = databaseClientOf();
     await otherSession.connect();
     try {
       await otherSession.query('CREATE TEMP TABLE temp_cols(pg_cancel_backend int)');

@@ -3,6 +3,7 @@ import { literal } from './literal.ts';
 import type { UsedNames } from './query-validator.ts';
 import { validationError } from './query-validator.ts';
 import type { Precheck } from './sql-driver.ts';
+import { CallRefusedError } from './sql-driver.ts';
 
 /*
  * The catalog checks a restricted call runs before its query: a function or operator outside `pg_catalog` that
@@ -22,7 +23,8 @@ type Kind = keyof typeof CATALOGS;
 /**
  * Which functions attribute notation could call: Postgres runs `x.f` and `(x).f` as `f(x)` when `x` has no column
  * `f`, for any function on the path that takes one argument. Parameters with defaults count as optional; a VARIADIC
- * parameter needs an argument. Exported so the test of the column exemption asks about the same functions.
+ * parameter needs an argument. It reads `pg_proc` as `o`. Exported so the test of the column exemption asks about
+ * the same functions.
  */
 export const ONE_ARGUMENT_FUNCTION = `o.prokind OPERATOR(pg_catalog.<>) 'p'
   AND o.pronargs OPERATOR(pg_catalog.>=) 1
@@ -101,7 +103,7 @@ export function shadowPrecheck(names: UsedNames): Precheck {
       const found = rows.map((row) => {
         const arm = arms[cell.integer(row, 'arm')];
         if (arm === undefined) {
-          throw new Error('The precheck returned an unknown arm');
+          throw new CallRefusedError('The precheck returned an unknown arm');
         }
         return arm.refusal(cell.text(row, 'schema'), cell.text(row, 'name'));
       });

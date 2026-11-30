@@ -186,6 +186,18 @@ test('a subquery select list is no condition of the outer table', async () => {
   expect(conditions).toEqual({ users: ['id'], orders: ['total'] });
 });
 
+test('the columns of every arm of nested set operations are collected', async () => {
+  const { used } = await columnsOf('(SELECT a.x FROM a) UNION (SELECT b.y FROM b) UNION (SELECT c.z FROM c)');
+
+  expect(used).toEqual({ a: ['x'], b: ['y'], c: ['z'] });
+});
+
+test('the columns of LIMIT and OFFSET subqueries are collected', async () => {
+  const { used } = await columnsOf('SELECT 1 LIMIT (SELECT t.a FROM t) OFFSET (SELECT t.b FROM t)');
+
+  expect(used).toEqual({ t: ['a', 'b'] });
+});
+
 test('an alias whose expression names the alias is not expanded forever', async () => {
   await expect(columnsOf('SELECT x + 1 AS x FROM t WHERE x > 0', { t: ['x'] })).resolves.toBeDefined();
 });

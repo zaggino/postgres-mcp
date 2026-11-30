@@ -26,12 +26,12 @@ export function validationError(detail: string, options?: { cause?: unknown }): 
   return new QueryValidationError(`Error validating query: ${detail}`, options);
 }
 
-/** The unqualified function and operator names the validated statements use. */
+/** The unqualified function, operator and attribute names the validated statements use, for the precheck. */
 export interface UsedNames {
   readonly functions: ReadonlySet<string>;
   readonly operators: ReadonlySet<string>;
   /** Attribute names off the function allowlist, which Postgres may run as a call to any function of that name. */
-  readonly attributes: ReadonlySet<string>;
+  readonly unlistedAttributes: ReadonlySet<string>;
 }
 
 /**
@@ -109,17 +109,18 @@ function checkExplain(fields: JsonObject): void {
 }
 
 /**
- * Validates statements against the restricted-mode allowlists and collects the unqualified function and operator
- * names they use, which the shadow check needs: a schema on the search path could replace any of them.
+ * Validates statements against the restricted-mode allowlists and collects the names the precheck
+ * (`shadowPrecheck`) looks up: unqualified function and operator names, which a schema on the search path could
+ * replace, and attribute names off the allowlist, which could call a function the allowlist does not permit.
  */
 export class QueryValidator {
   readonly #functions = new Set<string>();
   readonly #operators = new Set<string>();
-  readonly #attributes = new Set<string>();
+  readonly #unlistedAttributes = new Set<string>();
 
   /** The names collected from every statement validated so far. */
   get names(): UsedNames {
-    return { functions: this.#functions, operators: this.#operators, attributes: this.#attributes };
+    return { functions: this.#functions, operators: this.#operators, unlistedAttributes: this.#unlistedAttributes };
   }
 
   /** Parses the query and walks it; throws a QueryValidationError when restricted mode refuses it. */
@@ -212,7 +213,7 @@ export class QueryValidator {
     for (const name of names) {
       this.#functions.add(name);
       if (!ALLOWED_FUNCTIONS.has(name)) {
-        this.#attributes.add(name);
+        this.#unlistedAttributes.add(name);
       }
     }
   }

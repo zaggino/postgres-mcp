@@ -243,7 +243,7 @@ Collectors drop the schema, so two tables of the same name in different schemas 
 
 ## 2026-11-30 · Minor · Security · Restricted mode does not check casts to user-defined types or domain constraints
 
-A cast to a user-defined type runs its input function, a domain cast runs its CHECK expressions, and a user-defined cast runs its cast function; none of these goes through the allowlists, because the validator in `src/sql/query-validator.ts` sees only the `TypeCast` node. Options: refuse casts to types outside `pg_catalog`, or extend the shadow precheck to cast and type names. `TABLESAMPLE` is a similar path: its method name (`RangeTableSample`, on the node allowlist) resolves through `search_path` to a `tsm_handler` function, though creating one needs a C function and so a superuser.
+A cast to a user-defined type runs its input function, a domain cast runs its CHECK expressions, and a user-defined cast runs its cast function; none of these goes through the allowlists, because the validator in `src/sql/query-validator.ts` sees only the `TypeCast` node. Attribute notation reaches the same casts without one: Postgres runs `(x).t` as `x::t` for a type `t` (on PG 16 `SELECT ('1').int4` returns 1), and the attribute precheck in `src/sql/shadow-check.ts` looks only at `pg_proc`, so a fix that checks `TypeCast` nodes alone misses it. Options: refuse casts to types outside `pg_catalog`, or extend the shadow precheck to cast and type names. `TABLESAMPLE` is a similar path: its method name (`RangeTableSample`, on the node allowlist) resolves through `search_path` to a `tsm_handler` function, though creating one needs a C function and so a superuser.
 
 ## 2026-11-30 · Minor · Security · DDL between the shadow check and the query is not seen
 

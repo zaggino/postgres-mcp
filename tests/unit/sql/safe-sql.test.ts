@@ -169,13 +169,13 @@ describe('shadow precheck', () => {
 
     expect(() => {
       check([
-        { kind: 'function', schema: 'public', name: 'lower' },
-        { kind: 'operator', schema: 'app', name: '=' },
-        { kind: 'attribute', schema: 'pg_catalog', name: 'pg_cancel_backend' },
+        { arm: 0, schema: 'public', name: 'lower' },
+        { arm: 1, schema: 'app', name: '=' },
+        { arm: 2, schema: 'pg_catalog', name: 'pg_cancel_backend' },
       ]);
     }).toThrow(
       new QueryValidationError(
-        'Error validating query: function public.lower outside pg_catalog shadows a name Postgres looks up for this query; operator app.= outside pg_catalog shadows a name Postgres looks up for this query; attribute pg_cancel_backend could call function pg_catalog.pg_cancel_backend, which is not allowed'
+        'Error validating query: function public.lower outside pg_catalog shadows a name Postgres looks up for this query; operator app.= outside pg_catalog shadows a name Postgres looks up for this query; attribute pg_cancel_backend could call function pg_catalog.pg_cancel_backend, which is not allowed (no column has that name)'
       )
     );
     expect(() => {

@@ -58,12 +58,14 @@ export interface FakePoolOptions {
   failReset?: boolean;
 }
 
+/** The reset's hypopg call as `resetSession` (`src/sql/session.ts`) renders it; change the two together. */
 const HYPOPG_CALL = /^SELECT "[^"]*"\."hypopg_/u;
 
 /**
  * A pool that records every statement sent through its clients. The session reset that follows every call is answered
- * by the pool itself and recorded in `resets`, not `queries`; `log` holds both in send order. `cancel` is a spy; while a statement from `hang`
- * is pending, calling `cancel` rejects it with Postgres's "canceling statement due to user request" (57014).
+ * by the pool itself and recorded in `resets`, not `queries`; `log` holds both in send order. `cancel` is a spy; while
+ * a statement from `hang` is pending, calling `cancel` rejects it with Postgres's "canceling statement due to user
+ * request" (57014).
  */
 export function createFakePool(handler: QueryHandler = () => [noRowsResult], options: FakePoolOptions = {}) {
   const queries: RecordedQuery[] = [];
@@ -83,26 +85,29 @@ export function createFakePool(handler: QueryHandler = () => [noRowsResult], opt
     new Promise((_resolve, reject) => {
       pendingRejects.push(reject);
     });
-  const run = async (recorded: RecordedQuery): Promise<HandlerResult[]> => {
-    log.push(recorded.text);
-    if (recorded.text === DISCARD_ALL) {
-      resets.push(recorded);
+  /** The pool's own answer to a session-reset statement; undefined for any other statement. */
+  const resetAnswer = (text: string): HandlerResult[] | undefined => {
+    if (text === DISCARD_ALL) {
       return [noRowsResult];
     }
-    if (recorded.text === HYPOPG_RESET_FUNCTIONS) {
-      resets.push(recorded);
+    if (text === HYPOPG_RESET_FUNCTIONS) {
       const found = options.hypopgFunctions ?? [];
       return [found.length > 0 ? rowsResult(found) : noRowsResult];
     }
-    if (HYPOPG_CALL.test(recorded.text)) {
-      resets.push(recorded);
+    if (HYPOPG_CALL.test(text)) {
       if (options.failReset) {
         throw databaseError('permission denied for function hypopg_reset', '42501');
       }
       return [noRowsResult];
     }
-    queries.push(recorded);
-    return await handler(recorded);
+    return undefined;
+  };
+  const run = async (recorded: RecordedQuery): Promise<HandlerResult[]> => {
+    log.push(recorded.text);
+    const isReset =
+      recorded.text === DISCARD_ALL || recorded.text === HYPOPG_RESET_FUNCTIONS || HYPOPG_CALL.test(recorded.text);
+    (isReset ? resets : queries).push(recorded);
+    return resetAnswer(recorded.text) ?? (await handler(recorded));
   };
   const pool: PoolLike = {
     connect: () =>

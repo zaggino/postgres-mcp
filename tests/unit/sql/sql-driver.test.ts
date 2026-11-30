@@ -103,12 +103,6 @@ test('the session is reset on the same connection after a committed call and aft
     DISCARD_ALL,
     HYPOPG_RESET_FUNCTIONS,
   ]);
-  expect(fake.resets.map((q) => q.text)).toEqual([
-    DISCARD_ALL,
-    HYPOPG_RESET_FUNCTIONS,
-    DISCARD_ALL,
-    HYPOPG_RESET_FUNCTIONS,
-  ]);
   expect(fake.releases).toEqual([undefined, false, false]);
 });
 

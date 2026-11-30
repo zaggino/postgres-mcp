@@ -42,17 +42,18 @@ export const DISCARD_ALL = 'DISCARD ALL';
 
 /**
  * The hypopg functions that undo its session state, as the extension's own members (`pg_depend`), so a same-named
- * function planted in its schema is never called. Returns no rows when hypopg is not installed.
+ * function planted in its schema is never called. Returns no rows when hypopg is not installed, and skips functions the
+ * role cannot call, which then cannot have created that state either.
  */
 export const HYPOPG_RESET_FUNCTIONS = [
   'SELECT n.nspname, p.proname FROM pg_catalog.pg_proc p',
   'JOIN pg_catalog.pg_namespace n ON n.oid OPERATOR(pg_catalog.=) p.pronamespace',
-  // Restricts the call to the extension's own members: a function of the same name planted elsewhere is not listed.
   "JOIN pg_catalog.pg_depend d ON d.classid OPERATOR(pg_catalog.=) 'pg_catalog.pg_proc'::pg_catalog.regclass",
   "AND d.objid OPERATOR(pg_catalog.=) p.oid AND d.deptype OPERATOR(pg_catalog.=) 'e'",
   'JOIN pg_catalog.pg_extension e ON e.oid OPERATOR(pg_catalog.=) d.refobjid',
   "WHERE e.extname OPERATOR(pg_catalog.=) 'hypopg' AND p.pronargs OPERATOR(pg_catalog.=) 0",
   "AND p.proname OPERATOR(pg_catalog.=) ANY ('{hypopg_reset,hypopg_unhide_all_indexes}'::pg_catalog.name[])",
+  "AND pg_catalog.has_schema_privilege(n.oid, 'USAGE') AND pg_catalog.has_function_privilege(p.oid, 'EXECUTE')",
   'ORDER BY p.proname',
 ].join(' ');
 

@@ -1,6 +1,7 @@
 import { expect, test } from 'vitest';
 
 import { SqlBindParams } from '../../../src/sql/bind-params.ts';
+import { CatalogColumns } from '../../../src/sql/catalog-columns.ts';
 import { TableAliasVisitor } from '../../../src/sql/column-collector.ts';
 import { AstNode, parseSql } from '../../../src/sql/pg-ast.ts';
 import type { SqlExecutor } from '../../../src/sql/safe-sql.ts';
@@ -9,6 +10,10 @@ import { catalogExecutor } from '../../support/catalog.ts';
 import { fakeExecutor } from '../../support/fake-executor.ts';
 
 const noDatabase: SqlExecutor = fakeExecutor(() => []);
+
+function bindParams(executor: SqlExecutor): SqlBindParams {
+  return new SqlBindParams(executor, new CatalogColumns(executor));
+}
 
 /** The columns the catalog has for the tables the analysis tests query. */
 const ANALYSIS_CATALOG = {
@@ -30,7 +35,7 @@ async function analyse(sql: string): Promise<Analysis> {
   const stmt = AstNode.from(stmts[0]?.stmt);
   const aliasVisitor = new TableAliasVisitor();
   aliasVisitor.visit(stmt?.nodes('fromClause'));
-  const columns = await new SqlBindParams(catalogExecutor(ANALYSIS_CATALOG)).extractColumns(sql);
+  const columns = await bindParams(catalogExecutor(ANALYSIS_CATALOG)).extractColumns(sql);
   return {
     tables: [...aliasVisitor.tables].sort(),
     aliases: Object.fromEntries(aliasVisitor.aliases),
@@ -164,7 +169,7 @@ const FLOAT8 = { type_schema: 'pg_catalog', type_name: 'float8' };
 const TEXT = { type_schema: 'pg_catalog', type_name: 'text' };
 
 test('a pg_stats integer beyond 2^53 is bound with every digit and cast to its type', async () => {
-  const bind = new SqlBindParams(
+  const bind = bindParams(
     statsDriver({ ...INT8, common_vals: '{9007199254740993}', common_freqs: [0.5], histogram_bounds: null })
   );
   await expect(bind.replaceParameters('SELECT id FROM t WHERE t.id BETWEEN $1 AND $2')).resolves.toBe(
@@ -173,7 +178,7 @@ test('a pg_stats integer beyond 2^53 is bound with every digit and cast to its t
 });
 
 test('a small pg_stats float is bound as a literal cast to its type', async () => {
-  const bind = new SqlBindParams(
+  const bind = bindParams(
     statsDriver({ ...FLOAT8, common_vals: '{2e-05}', common_freqs: [0.5], histogram_bounds: null })
   );
   await expect(bind.replaceParameters('SELECT id FROM t WHERE t.price = $1')).resolves.toBe(
@@ -182,7 +187,7 @@ test('a small pg_stats float is bound as a literal cast to its type', async () =
 });
 
 test('a NULL most common value is never written; the most frequent non-null value is used', async () => {
-  const bind = new SqlBindParams(
+  const bind = bindParams(
     statsDriver({ ...INT8, common_vals: '{NULL,1000}', common_freqs: [0.6, 0.4], histogram_bounds: null })
   );
   const result = await bind.replaceParameters('SELECT id FROM t WHERE t.n BETWEEN $1 AND $2');
@@ -191,7 +196,7 @@ test('a NULL most common value is never written; the most frequent non-null valu
 });
 
 test('a quoted array element containing a comma is one literal', async () => {
-  const bind = new SqlBindParams(
+  const bind = bindParams(
     statsDriver({ ...TEXT, common_vals: '{"a,b",c}', common_freqs: [0.5, 0.3], histogram_bounds: null })
   );
   await expect(bind.replaceParameters('SELECT id FROM t WHERE t.name = $1')).resolves.toBe(
@@ -200,7 +205,7 @@ test('a quoted array element containing a comma is one literal', async () => {
 });
 
 test('mismatched common value frequencies still bound from the first common value, not the type default', async () => {
-  const bind = new SqlBindParams(
+  const bind = bindParams(
     statsDriver({ ...INT8, common_vals: '{1000,2000}', common_freqs: [0.5], histogram_bounds: null })
   );
   const result = await bind.replaceParameters('SELECT id FROM t WHERE t.n BETWEEN $1 AND $2');
@@ -209,7 +214,7 @@ test('mismatched common value frequencies still bound from the first common valu
 });
 
 test('a quote in a pg_stats text value cannot end the bound string literal', async () => {
-  const bind = new SqlBindParams(
+  const bind = bindParams(
     statsDriver({ ...TEXT, common_vals: "{x'; DROP TABLE t; --}", common_freqs: [0.5], histogram_bounds: null })
   );
 
@@ -220,7 +225,7 @@ test('a quote in a pg_stats text value cannot end the bound string literal', asy
 });
 
 test('a BETWEEN on $1 and $2 does not rewrite the prefix of $10', async () => {
-  const bind = new SqlBindParams(catalogExecutor({ t: ['a', 'b'] }));
+  const bind = bindParams(catalogExecutor({ t: ['a', 'b'] }));
 
   const result = await bind.replaceParameters('SELECT * FROM t WHERE a BETWEEN $1 AND $2 AND b = $10');
 
@@ -228,19 +233,19 @@ test('a BETWEEN on $1 and $2 does not rewrite the prefix of $10', async () => {
 });
 
 test('a column name with regex metacharacters is identified', () => {
-  const bind = new SqlBindParams(noDatabase);
+  const bind = bindParams(noDatabase);
 
   expect(bind.identifyParameterColumn('where "a+b" = $1', new Map([['t', ['a+b']]]))).toEqual(['t', 'a+b']);
 });
 
 test('a column is not matched inside a longer column name', () => {
-  const bind = new SqlBindParams(noDatabase);
+  const bind = bindParams(noDatabase);
 
   expect(bind.identifyParameterColumn('where user_id = $1', new Map([['t', ['id']]]))).toBeUndefined();
 });
 
 test('a non-ASCII column in a BETWEEN is resolved to its statistics', async () => {
-  const bind = new SqlBindParams(
+  const bind = bindParams(
     statsDriver({
       ...INT8,
       common_vals: '{1000}',
@@ -255,7 +260,7 @@ test('a non-ASCII column in a BETWEEN is resolved to its statistics', async () =
 });
 
 test('a BETWEEN column written in upper case is resolved to its statistics', async () => {
-  const bind = new SqlBindParams(
+  const bind = bindParams(
     statsDriver({
       ...INT8,
       common_vals: '{1000}',
@@ -270,7 +275,7 @@ test('a BETWEEN column written in upper case is resolved to its statistics', asy
 });
 
 test('an int2 BETWEEN bound is clamped to the type range', async () => {
-  const bind = new SqlBindParams(
+  const bind = bindParams(
     statsDriver({
       type_schema: 'pg_catalog',
       type_name: 'int2',
@@ -288,9 +293,7 @@ test('an int2 BETWEEN bound is clamped to the type range', async () => {
 });
 
 test('a statistics value containing a placeholder is not rescanned', async () => {
-  const bind = new SqlBindParams(
-    statsDriver({ ...TEXT, common_vals: '{a$5b}', common_freqs: [0.5], histogram_bounds: null })
-  );
+  const bind = bindParams(statsDriver({ ...TEXT, common_vals: '{a$5b}', common_freqs: [0.5], histogram_bounds: null }));
 
   const result = await bind.replaceParameters('SELECT * FROM t WHERE t.name BETWEEN $1 AND $2 AND t.id = $3');
 
@@ -299,7 +302,7 @@ test('a statistics value containing a placeholder is not rescanned', async () =>
 });
 
 test('an interval column gets an interval value, typed from its statistics when it has them', async () => {
-  const bind = new SqlBindParams(
+  const bind = bindParams(
     statsDriver({
       type_schema: 'pg_catalog',
       type_name: 'interval',
@@ -315,7 +318,7 @@ test('an interval column gets an interval value, typed from its statistics when 
 });
 
 test('BETWEEN and AND keep the case and spacing they were written in', async () => {
-  const bind = new SqlBindParams(noDatabase);
+  const bind = bindParams(noDatabase);
 
   const result = await bind.replaceParameters('SELECT * FROM t WHERE a BETWEEN  $1\n  AND $2');
 

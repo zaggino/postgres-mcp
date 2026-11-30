@@ -1,9 +1,9 @@
 import { errorMessage } from '../errors.ts';
 import { isJsonObject } from '../json.ts';
 import { log } from '../log.ts';
-import { CatalogColumns } from './catalog-columns.ts';
+import type { CatalogColumns } from './catalog-columns.ts';
 import * as cell from './cells.ts';
-import { ColumnCollector, TableAliasVisitor } from './column-collector.ts';
+import { collectColumns, TableAliasVisitor } from './column-collector.ts';
 import type { Identifier } from './literal.ts';
 import { identifier, literal } from './literal.ts';
 import { AstNode, parseSql } from './pg-ast.ts';
@@ -447,7 +447,7 @@ export class SqlBindParams {
 
   private readonly catalogColumns: CatalogColumns;
 
-  constructor(sqlDriver: SqlExecutor, catalogColumns: CatalogColumns = new CatalogColumns(sqlDriver)) {
+  constructor(sqlDriver: SqlExecutor, catalogColumns: CatalogColumns) {
     this.sqlDriver = sqlDriver;
     this.catalogColumns = catalogColumns;
   }
@@ -630,9 +630,7 @@ export class SqlBindParams {
   /** Extract columns from a parsed SelectStmt; an unqualified column goes to the tables of its scope that have it. */
   async extractStmtColumns(stmt: AstNode): Promise<Map<string, Set<string>>> {
     try {
-      const collector = new ColumnCollector();
-      collector.visit(stmt);
-      return await this.catalogColumns.resolve(collector.columns, collector.unresolved);
+      return (await collectColumns(stmt, this.catalogColumns)).used;
     } catch {
       log('WARNING', `Error extracting columns from query: ${stmt.type}`);
       return new Map();

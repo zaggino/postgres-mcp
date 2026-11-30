@@ -1,13 +1,13 @@
 import { beforeAll, expect, test, vi } from 'vitest';
 
 import { ExplainPlanArtifact } from '../../../src/artifacts.ts';
-import { ConditionColumnCollector } from '../../../src/index/condition-column-collector.ts';
 import { DatabaseTuningAdvisor } from '../../../src/index/dta-calc.ts';
 import type { IndexConfiguration, QueryWeight } from '../../../src/index/index-opt-base.ts';
 import { IndexRecommendation, IndexTuningBase } from '../../../src/index/index-opt-base.ts';
 import { operatorContext } from '../../../src/sql/bind-params.ts';
+import { CatalogColumns } from '../../../src/sql/catalog-columns.ts';
 import { CellError } from '../../../src/sql/cells.ts';
-import { ColumnCollector } from '../../../src/sql/column-collector.ts';
+import { collectColumns } from '../../../src/sql/column-collector.ts';
 import { identifier } from '../../../src/sql/literal.ts';
 import { AstNode, loadParser, parseSql } from '../../../src/sql/pg-ast.ts';
 import type { SqlExecutor } from '../../../src/sql/safe-sql.ts';
@@ -762,128 +762,15 @@ test('get replacement value depends on the column type and operator', () => {
   ).toBe('true');
 });
 
-test('condition column collector keeps only the columns used in conditions', async () => {
-  const parsed = await parseStatement("SELECT hobby FROM users WHERE name = 'Alice' AND age > 25");
-
-  const collector = new ColumnCollector();
-  collector.visit(parsed);
-  expect(toRecord(collector.columns)).toEqual({});
-  expect(collector.unresolved).toEqual([
-    { column: 'hobby', tables: ['users'] },
-    { column: 'name', tables: ['users'] },
-    { column: 'age', tables: ['users'] },
-  ]);
-
-  const conditions = new ConditionColumnCollector();
-  conditions.visit(parsed);
-  expect(toRecord(conditions.conditionColumns)).toEqual({});
-  expect(conditions.unresolved).toEqual([
-    { column: 'name', tables: ['users'] },
-    { column: 'age', tables: ['users'] },
-  ]);
-});
-
-test('condition column collector includes JOIN condition columns', async () => {
-  const parsed = await parseStatement(`
-    SELECT u.name, o.order_date
-    FROM users u
-    JOIN orders o ON u.id = o.user_id
-    WHERE o.status = 'pending' AND u.active = true
-    `);
-
-  const collector = new ColumnCollector();
-  collector.visit(parsed);
-  expect(toRecord(collector.columns)).toEqual({
-    users: ['active', 'id', 'name'],
-    orders: ['order_date', 'status', 'user_id'],
-  });
-
-  const conditions = new ConditionColumnCollector();
-  conditions.visit(parsed);
-  expect(toRecord(conditions.conditionColumns)).toEqual({
-    users: ['active', 'id'],
-    orders: ['status', 'user_id'],
-  });
-});
-
-test('condition column collector credits a correlated reference to the enclosing query table', async () => {
-  const parsed = await parseStatement(
-    'SELECT o.a FROM orders o WHERE EXISTS (SELECT 1 FROM items i WHERE i.oid = o.id)'
-  );
-
-  const conditions = new ConditionColumnCollector();
-  conditions.visit(parsed);
-  expect(toRecord(conditions.conditionColumns)).toEqual({ orders: ['id'], items: ['oid'] });
-});
-
-test('condition column collector resolves column aliases in conditions', async () => {
-  const parsed = await parseStatement(`
-    SELECT u.name, u.age, COUNT(o.id) as order_count , o.order_date as begin_order_date, o.status as order_status
-    FROM users u
-    LEFT JOIN orders o ON u.id = o.user_id
-    WHERE u.status = 'active'
-    GROUP BY u.name
-    HAVING order_count > 5
-    ORDER BY order_count DESC
-    `);
-
-  const conditions = new ConditionColumnCollector();
-  conditions.visit(parsed);
-
-  // o.id comes from HAVING COUNT(o.id) > 5; order_count itself is no column
-  expect(toRecord(conditions.conditionColumns)).toEqual({
-    users: ['id', 'status'],
-    orders: ['id', 'user_id'],
-  });
-  expect(conditions.conditionAliases.has('order_count')).toBe(true);
-
-  const collector = new ColumnCollector();
-  collector.visit(parsed);
-  expect(toRecord(collector.columns)).toEqual({
-    users: ['age', 'id', 'name', 'status'],
-    orders: ['id', 'order_date', 'status', 'user_id'],
-  });
-});
-
-test('a complex query with aliases in several conditions collects the underlying columns', async () => {
-  const parsed = await parseStatement(`
-    SELECT
-        u.name,
-        u.email,
-        EXTRACT(YEAR FROM u.created_at) as join_year,
-        COUNT(o.id) as order_count,
-        SUM(o.total) as revenue
-    FROM users u
-    LEFT JOIN orders o ON u.id = o.user_id
-    WHERE u.status = 'active' AND join_year > 2020
-    GROUP BY u.name, u.email, join_year
-    HAVING order_count > 10 AND revenue > 1000
-    ORDER BY revenue DESC
-    `);
-
-  const collector = new ColumnCollector();
-  collector.visit(parsed);
-  expect(toRecord(collector.columns)).toEqual({
-    users: ['created_at', 'email', 'id', 'name', 'status'],
-    orders: ['id', 'total', 'user_id'],
-  });
-
-  const conditions = new ConditionColumnCollector();
-  conditions.visit(parsed);
-  expect(toRecord(conditions.conditionColumns)).toEqual({
-    users: ['created_at', 'id', 'status'],
-    orders: ['id', 'total', 'user_id'],
-  });
-  expect(conditions.conditionAliases.has('join_year')).toBe(true);
-  expect(conditions.conditionAliases.has('order_count')).toBe(true);
-  expect(conditions.conditionAliases.has('revenue')).toBe(true);
-});
-
 test('filter candidates by query conditions drops candidates with unused columns', async () => {
   const dta = createAdvisor();
-  const queries = [
-    await queryWeight("SELECT * FROM users WHERE name = 'Alice' AND age > 25"),
-    await queryWeight("SELECT * FROM orders WHERE status = 'pending' AND total > 100"),
+  const catalog = new CatalogColumns(createDriver());
+  const usages = [
+    await collectColumns(await parseStatement("SELECT * FROM users WHERE name = 'Alice' AND age > 25"), catalog),
+    await collectColumns(
+      await parseStatement("SELECT * FROM orders WHERE status = 'pending' AND total > 100"),
+      catalog
+    ),
   ];
   const candidates = [
     new IndexRecommendation('users', ['name']),
@@ -893,99 +780,13 @@ test('filter candidates by query conditions drops candidates with unused columns
     new IndexRecommendation('orders', ['order_date']), // order_date not in conditions
   ];
 
-  const filtered = await dta.filterCandidatesByQueryConditions(queries, candidates);
+  const filtered = dta.filterCandidatesByQueryConditions(usages, candidates);
 
   expect(tableColumns(filtered)).toEqual([
     ['users', ['name']],
     ['users', ['age']],
     ['orders', ['status', 'total']],
   ]);
-});
-
-test('condition columns of a comma join are attributed to their tables', async () => {
-  const parsed = await parseStatement(`
-    SELECT u.name, o.order_date
-    FROM users u, orders o
-    WHERE o.status = 'pending' AND u.active = true
-    `);
-
-  const collector = new ConditionColumnCollector();
-  collector.visit(parsed);
-
-  expect(toRecord(collector.conditionColumns)).toEqual({
-    users: ['active'],
-    orders: ['status'],
-  });
-});
-
-test('condition collector includes ORDER BY columns', async () => {
-  const parsed = await parseStatement(`
-    SELECT u.name, o.order_date, o.amount
-    FROM orders o
-    JOIN users u ON o.user_id = u.id
-    WHERE o.status = 'completed'
-    ORDER BY o.order_date DESC
-    `);
-
-  const collector = new ConditionColumnCollector();
-  collector.visit(parsed);
-
-  expect(toRecord(collector.conditionColumns)).toEqual({
-    users: ['id'],
-    orders: ['order_date', 'status', 'user_id'],
-  });
-});
-
-test('condition collector resolves an ORDER BY on a column alias', async () => {
-  const parsed = await parseStatement(`
-    SELECT u.name, COUNT(o.id) as order_count
-    FROM users u
-    LEFT JOIN orders o ON u.id = o.user_id
-    WHERE u.status = 'active'
-    GROUP BY u.name
-    ORDER BY order_count DESC
-    `);
-
-  const collector = new ConditionColumnCollector();
-  collector.visit(parsed);
-
-  // o.id comes from ORDER BY order_count, which is COUNT(o.id)
-  expect(toRecord(collector.conditionColumns)).toEqual({
-    users: ['id', 'status'],
-    orders: ['id', 'user_id'],
-  });
-});
-
-test('condition collector includes the ON conditions of a three-way join', async () => {
-  const parsed = await parseStatement(`
-    SELECT a.x FROM a
-    JOIN b ON a.id = b.a_id
-    JOIN c ON b.id = c.b_id
-    `);
-
-  const collector = new ConditionColumnCollector();
-  collector.visit(parsed);
-
-  expect(toRecord(collector.conditionColumns)).toEqual({
-    a: ['id'],
-    b: ['a_id', 'id'],
-    c: ['b_id'],
-  });
-});
-
-test('condition collector keeps a subquery select list out of the outer table', async () => {
-  const parsed = await parseStatement(`
-    SELECT u.name FROM users u
-    WHERE u.id IN (SELECT o.user_id FROM orders o WHERE o.total > 5)
-    `);
-
-  const collector = new ConditionColumnCollector();
-  collector.visit(parsed);
-
-  expect(toRecord(collector.conditionColumns)).toEqual({
-    users: ['id'],
-    orders: ['total'],
-  });
 });
 
 test('greedy enumeration stops at the minimum time improvement', async () => {

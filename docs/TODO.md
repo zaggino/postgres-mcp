@@ -217,13 +217,9 @@ In unrestricted mode, SQL that ends its own transaction (`COMMIT; SELECT ...`) h
 
 The `replace parameters` tests in `tests/unit/index/dta-calc.test.ts` spy on `extractStmtColumns`/`identifyParameterColumn`/`getColumnStatistics` and hand-build `ColumnStats`; move them to `tests/unit/sql/bind-params.test.ts` on the `statsDriver` seam and make those methods private.
 
-## 2026-11-29 · Major · Refactor · Column collectors patch the visitor instead of walking scopes
-
-Both collectors (`src/sql/column-collector.ts`, `src/index/condition-column-collector.ts`) subclass the always-descending `Visitor` and hand-walk clauses, so each SelectStmt is processed 2^depth times and the code needs `inNestedSelect` guards, the two-lookup `CteVisibility`, the `addUnresolved` dedupe and per-visit query levels. The two collectors are one algorithm with different clause lists, and callers must merge `columns` with `unresolved` and resolve them (`SqlBindParams.extractStmtColumns` vs inline in `dta-calc.ts`); `SqlBindParams`'s default `CatalogColumns` forfeits the shared cache. Remedy: one recursive collector with a parent scope chain, parameterised by a clause list, behind one `collectColumns(stmt, clauses, catalog)` entry point with a required `CatalogColumns`; one walk could feed both `countColumnUsage` and `filterCandidatesByQueryConditions`.
-
 ## 2026-11-29 · Minor · Bug · Target-list aliases are shared across query levels
 
-The alias map is keyed by name only and a subquery is visited at different levels by different walks, so in `SELECT a AS x FROM t WHERE k IN (SELECT b AS x FROM u) ORDER BY x` the inner `x` overwrites the outer before ORDER BY, and `ConditionColumnCollector` drops `a`.
+The target-list alias map of `ColumnWalk` (`src/sql/column-collector.ts`) is keyed by name only for the whole statement, so in `SELECT a AS x FROM t WHERE k IN (SELECT b AS x FROM u) ORDER BY x` the inner `x` overwrites the outer before ORDER BY, and the condition columns drop `a`.
 
 ## 2026-11-29 · Minor · Bug · Unqualified outer columns in a correlated subquery are dropped
 
@@ -236,10 +232,6 @@ An unqualified column inside a subquery gets only the subquery's tables as candi
 ## 2026-11-29 · Minor · Bug · The catalog column lookup keys tables by bare name
 
 Collectors drop the schema, so two tables of the same name in different schemas are conflated, and a table outside `search_path` is unknown to `CatalogColumns` (handled only by the single-candidate fallback).
-
-## 2026-11-29 · Minor · Tests · Condition column collector lacks scope tests
-
-`ConditionColumnCollector` (`src/index/condition-column-collector.ts`) has no unit test for three scope cases that `ColumnCollector` covers: a condition on a FROM-subquery alias or WITH name (`WHERE s.id > 5`) must not create a phantom table, a condition column after a subquery in the same scope must still be collected, and a WITH name used inside a nested subquery or shadowing a real table must resolve as in Postgres. A regression in its own scope handling would go unnoticed. Moot if the collectors are merged into one scope-chain walk.
 
 ## 2026-11-30 · Minor · Security · Restricted mode does not check casts to user-defined types or domain constraints
 

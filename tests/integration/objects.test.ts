@@ -62,6 +62,7 @@ describeWithPostgres('object listings', ({ connectionString }) => {
       accessMode: AccessMode.RESTRICTED,
       idleMinutes: 0,
       statementTimeoutSeconds: 30,
+      trustedRoles: [],
       databases: [{ name: 'app', source: 'cli', uri: { uri: uri.toString() } }],
       servers: [],
     });

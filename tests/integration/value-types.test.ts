@@ -157,6 +157,7 @@ describeWithPostgres('execute_sql value types', ({ connectionString }) => {
       accessMode: AccessMode.UNRESTRICTED,
       idleMinutes: 0,
       statementTimeoutSeconds: 0,
+      trustedRoles: [],
       databases: [{ name: 'app', source: 'cli', uri: { uri: connectionString() } }],
       servers: [],
     });

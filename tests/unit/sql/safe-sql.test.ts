@@ -33,7 +33,7 @@ function precheckOf(options: QueryOptions | undefined): Precheck {
 
 function setup() {
   const inner = fakeExecutor(() => []);
-  return { safeDriver: new SafeSqlDriver(inner), executeResultSet: inner.executeResultSet };
+  return { safeDriver: new SafeSqlDriver(inner, []), executeResultSet: inner.executeResultSet };
 }
 
 /**
@@ -73,6 +73,13 @@ describe('name checks', () => {
   // Quoted names are not folded, so neither is a catalog name: "LOWER" and "pg_catalog.lower" are other functions.
   it.each([`SELECT "LOWER"('a')`, `SELECT "pg_catalog.lower"('a')`, `SELECT "PG_CATALOG".lower('a')`])(
     'rejects a quoted function name that only folds to an allowlisted one: %s',
+    async (query) => {
+      await expect(blockedWith('is not allowed', query)).resolves.toBe(true);
+    }
+  );
+
+  it.each([`SELECT '1'::public.d`, `SELECT '1'::"PG_CATALOG".int4`, 'SELECT * FROM t TABLESAMPLE public.m(1)'])(
+    'rejects a type or TABLESAMPLE method qualified with another schema: %s',
     async (query) => {
       await expect(blockedWith('is not allowed', query)).resolves.toBe(true);
     }
@@ -122,7 +129,7 @@ describe('shadow precheck', () => {
   it('carries the precheck on the executeTable path too', async () => {
     const inner = fakeExecutor(() => []);
 
-    await new SafeSqlDriver(inner).executeTable('SELECT lower(a) FROM t');
+    await new SafeSqlDriver(inner, []).executeTable('SELECT lower(a) FROM t');
 
     expect(precheckOf(inner.executeTable.mock.calls[0]?.[2]).query).toContain(`ANY ('{"lower"}'::pg_catalog.name[])`);
   });
@@ -141,7 +148,25 @@ describe('shadow precheck', () => {
     expect(query).toContain(`ANY ('{"=","<>","<",">","<=",">=","||","~~","BETWEEN"}'::pg_catalog.name[])`);
   });
 
-  it('refuses the call naming each shadowing function and operator and each attribute off the allowlist', async () => {
+  it('names every cast target: type names, and function and attribute names, which Postgres can run as casts', async () => {
+    const { safeDriver, executeResultSet } = setup();
+
+    await queryRows(safeDriver, `SELECT '1'::d, text(1), ('a').t`);
+
+    expect(precheckOf(executeResultSet.mock.calls[0]?.[3]).query).toContain(
+      `ANY ('{"d","text","t"}'::pg_catalog.name[])`
+    );
+  });
+
+  it('names an unqualified TABLESAMPLE method as a function', async () => {
+    const { safeDriver, executeResultSet } = setup();
+
+    await queryRows(safeDriver, 'SELECT * FROM t TABLESAMPLE bernoulli(1)');
+
+    expect(precheckOf(executeResultSet.mock.calls[0]?.[3]).query).toContain(`ANY ('{"bernoulli"}'::pg_catalog.name[])`);
+  });
+
+  it('refuses the call naming each object every arm of the precheck found', async () => {
     const { safeDriver, executeResultSet } = setup();
     await queryRows(safeDriver, 'SELECT 1');
     const { check } = precheckOf(executeResultSet.mock.calls[0]?.[3]);
@@ -151,10 +176,14 @@ describe('shadow precheck', () => {
         { arm: 0, schema: 'public', name: 'lower' },
         { arm: 1, schema: 'app', name: '=' },
         { arm: 2, schema: 'pg_catalog', name: 'pg_cancel_backend' },
+        { arm: 3, schema: 'public', name: 'positive' },
+        { arm: 4, schema: 'public', name: 'to_text' },
+        { arm: 5, schema: 'public', name: 'checked' },
+        { arm: 6, schema: 'public', name: 'floatrange' },
       ]);
     }).toThrow(
       new QueryValidationError(
-        'Error validating query: function public.lower outside pg_catalog shadows a name Postgres looks up for this query; operator app.= outside pg_catalog shadows a name Postgres looks up for this query; attribute pg_cancel_backend could call function pg_catalog.pg_cancel_backend, which is not allowed; to read a column of that name, write it without a qualifier'
+        'Error validating query: function public.lower outside pg_catalog shadows a name Postgres looks up for this query, and is not an extension member a superuser or trusted role (--trusted-roles) owns; operator app.= outside pg_catalog shadows a name Postgres looks up for this query, and is not an extension member a superuser or trusted role (--trusted-roles) owns; attribute pg_cancel_backend could call function pg_catalog.pg_cancel_backend, which is not allowed; to read a column of that name, write it without a qualifier; casting to type public.positive could run a cast function that is not owned by a superuser or trusted role (--trusted-roles), which restricted mode does not allow; to read a column of that name, write it without a qualifier; cast function public.to_text can run with no cast in the SQL (implicitly, or converting to JSON) and is not owned by a superuser or trusted role (--trusted-roles); restricted mode refuses every call while it exists; domain public.checked has a CHECK that calls a function or operator not owned by a superuser or trusted role (--trusted-roles), which Postgres can run with no type in the SQL; restricted mode refuses every call while it exists; range type public.floatrange has a subtype_diff function not owned by a superuser or trusted role (--trusted-roles), which the planner can run with no function in the SQL; restricted mode refuses every call while it exists'
       )
     );
     expect(() => {
@@ -397,6 +426,12 @@ describe(SafeSqlDriver, () => {
 
   it('allows ANALYZE of the database, a table or some of its columns', async () => {
     await expect(runsReadOnly('ANALYZE', 'ANALYZE users', 'ANALYZE VERBOSE users (id, name)')).resolves.toBe(true);
+  });
+
+  it('blocks PREPARE and DEALLOCATE, whose statement could never be executed', async () => {
+    await expect(
+      blockedWith('read-only statements are allowed', 'PREPARE p AS SELECT 1', 'DEALLOCATE p')
+    ).resolves.toBe(true);
   });
 
   it('blocks VACUUM, which cannot run in the call transaction', async () => {
@@ -836,7 +871,7 @@ describe('SafeSqlDriver.executeTable', () => {
   it('rejects a statement the allowlist refuses without sending it', async () => {
     const inner = fakeExecutor(() => []);
 
-    await expect(new SafeSqlDriver(inner).executeTable('DROP TABLE t')).rejects.toThrow('Error validating query');
+    await expect(new SafeSqlDriver(inner, []).executeTable('DROP TABLE t')).rejects.toThrow('Error validating query');
 
     expect(inner.executeTable).not.toHaveBeenCalled();
   });
@@ -844,7 +879,7 @@ describe('SafeSqlDriver.executeTable', () => {
   it('runs an allowed SELECT with the comment prefix, forced read-only', async () => {
     const inner = fakeExecutor(() => []);
 
-    await new SafeSqlDriver(inner).executeTable('SELECT 1');
+    await new SafeSqlDriver(inner, []).executeTable('SELECT 1');
 
     expect(inner.executeTable.mock.calls).toEqual([
       [`${PREFIX}SELECT 1`, true, { restrictedSession: true, precheck: expect.any(Object) as unknown }],

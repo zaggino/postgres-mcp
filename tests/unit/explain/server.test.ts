@@ -166,7 +166,7 @@ test('explain_query in restricted mode rejects a hypothetical index expression c
   const inner = fakeExecutor((query) =>
     query.includes('pg_extension') ? [{ extversion: '1.4.1' }] : [{ 'QUERY PLAN': [plan()] }]
   );
-  getSqlDriver = () => new SafeSqlDriver(inner);
+  getSqlDriver = () => new SafeSqlDriver(inner, []);
 
   const rejected = await explainQuery({
     sql: 'SELECT * FROM users',

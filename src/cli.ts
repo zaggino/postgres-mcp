@@ -4,7 +4,12 @@ import { MAX_IDLE_MINUTES } from './database-registry.ts';
 import { errorMessage } from './errors.ts';
 import { logLine } from './log.ts';
 import type { AccessMode } from './sql/driver-factory.ts';
-import { ACCESS_MODES, DEFAULT_ACCESS_MODE, MAX_STATEMENT_TIMEOUT_SECONDS } from './sql/driver-factory.ts';
+import {
+  ACCESS_MODES,
+  DEFAULT_ACCESS_MODE,
+  DEFAULT_TRUSTED_ROLES,
+  MAX_STATEMENT_TIMEOUT_SECONDS,
+} from './sql/driver-factory.ts';
 import type { AllowList, HttpServerOptions } from './transports/request-guard.ts';
 import { hostEntryProblem, LOOPBACK_HOSTS, originEntryProblem } from './transports/request-guard.ts';
 import { DEFAULT_MAX_SESSIONS, DEFAULT_SESSION_IDLE_MINUTES } from './transports/sessions.ts';
@@ -20,6 +25,8 @@ export interface CliOptions {
   configPath: string | undefined;
   idleMinutes: number | undefined;
   statementTimeoutSeconds: number | undefined;
+  /** `--trusted-roles`: replaces the default trusted roles; empty means none. */
+  trustedRoles: string[] | undefined;
   /** The streamable HTTP transport's options; session limits and allow-lists default where they are used. */
   http: HttpServerOptions;
   transport: Transport;
@@ -33,7 +40,7 @@ const USAGE = `usage: ${PROG} [-h] [--access-mode {${ACCESS_MODES.join(',')}}]
                     [--allowed-hosts HOSTS] [--allowed-origins ORIGINS]
                     [--max-sessions N] [--session-idle-minutes N]
                     [--database NAME] [--config FILE] [--idle-minutes N]
-                    [--statement-timeout SECONDS]`;
+                    [--statement-timeout SECONDS] [--trusted-roles ROLES]`;
 
 export const HELP = `${USAGE}
 
@@ -56,6 +63,11 @@ options:
                         Cancel a statement in Postgres after SECONDS
                         (default: 30 in restricted mode, 0 = none in
                         unrestricted mode; 0 = no timeout)
+  --trusted-roles ROLES
+                        Comma-separated roles whose members' extension
+                        functions, domains and casts restricted mode trusts
+                        like a superuser's; empty = none (default:
+                        ${DEFAULT_TRUSTED_ROLES.join(',')})
   --transport {${TRANSPORTS.join(',')}}
                         Select MCP transport: stdio (default) or
                         streamable-http
@@ -148,6 +160,11 @@ function parseList(flag: string, value: string | undefined): string[] | undefine
   return entries;
 }
 
+/** `--trusted-roles`: a blank value means no trusted roles, unlike the other lists, where an empty entry is an error. */
+function parseRoleList(value: string | undefined): string[] | undefined {
+  return value?.trim() === '' ? [] : parseList('--trusted-roles', value);
+}
+
 /** `'*'` alone becomes `'any'`; every other entry must pass `problemWith`. */
 function parseAllowList(
   flag: string,
@@ -197,6 +214,7 @@ function parseRaw(argv: string[]) {
         config: { type: 'string' },
         'idle-minutes': { type: 'string' },
         'statement-timeout': { type: 'string' },
+        'trusted-roles': { type: 'string' },
         transport: { type: 'string' },
         'streamable-http-host': { type: 'string' },
         'streamable-http-port': { type: 'string' },
@@ -230,6 +248,7 @@ export function parseCli(argv: string[]): CliOptions | null {
       min: 0,
       max: MAX_STATEMENT_TIMEOUT_SECONDS,
     }),
+    trustedRoles: parseRoleList(values['trusted-roles']),
     transport: choice('--transport', values.transport, TRANSPORTS) ?? 'stdio',
     http: {
       host: values['streamable-http-host'] ?? 'localhost',

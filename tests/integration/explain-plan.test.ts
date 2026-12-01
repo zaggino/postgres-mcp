@@ -235,7 +235,7 @@ describeWithPostgres('explain plan with a real database', (postgres) => {
     await queryRows(sqlDriver, 'CREATE EXTENSION IF NOT EXISTS hypopg');
     const pidBefore = await backendPid();
 
-    const result = await new ExplainPlanTool(new SafeSqlDriver(sqlDriver)).explainWithHypotheticalIndexes(
+    const result = await new ExplainPlanTool(new SafeSqlDriver(sqlDriver, [])).explainWithHypotheticalIndexes(
       "SELECT * FROM test_orders WHERE status = 'pending'",
       [new IndexDefinition('test_orders', ['status'])]
     );
@@ -252,7 +252,7 @@ describeWithPostgres('explain plan with a real database', (postgres) => {
     const pidBefore = await backendPid();
 
     const result = await executeSql(
-      new SafeSqlDriver(sqlDriver),
+      new SafeSqlDriver(sqlDriver, []),
       "SELECT * FROM hypopg_create_index('CREATE INDEX ON test_orders (status)')"
     );
 

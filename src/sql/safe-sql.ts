@@ -32,13 +32,16 @@ function prefix(query: string): string {
 /** Wraps an executor so only read-only, allowlisted SQL reaches the database. */
 export class SafeSqlDriver implements SqlExecutor {
   readonly sqlDriver: SqlExecutor;
+  /** Roles whose members' objects the precheck trusts like a superuser's (`shadowPrecheck`). */
+  readonly #trustedRoles: readonly string[];
 
   get pool(): DbConnPool | undefined {
     return this.sqlDriver.pool;
   }
 
-  constructor(sqlDriver: SqlExecutor) {
+  constructor(sqlDriver: SqlExecutor, trustedRoles: readonly string[]) {
     this.sqlDriver = sqlDriver;
+    this.#trustedRoles = trustedRoles;
   }
 
   // The read-only argument of both execute methods is accepted for interface compatibility but ignored:
@@ -61,7 +64,10 @@ export class SafeSqlDriver implements SqlExecutor {
         true,
         // The outer #restricted maps the timeout, so the nested SafeSqlDriver's errors need no mapping.
         transform
-          ? { ...checkedOptions, transform: (table, executor) => transform(table, new SafeSqlDriver(executor)) }
+          ? {
+              ...checkedOptions,
+              transform: (table, executor) => transform(table, new SafeSqlDriver(executor, this.#trustedRoles)),
+            }
           : checkedOptions
       )
     );
@@ -73,7 +79,7 @@ export class SafeSqlDriver implements SqlExecutor {
     await validator.validate(query);
     const options: QueryOptions = {
       restrictedSession: true,
-      precheck: shadowPrecheck(validator.names),
+      precheck: shadowPrecheck(validator.names, this.#trustedRoles),
     };
     const prefixed = prefix(query);
     try {

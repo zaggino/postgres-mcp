@@ -10,6 +10,7 @@ import { errorMessage } from './errors.ts';
 import {
   ACCESS_MODES,
   DEFAULT_ACCESS_MODE,
+  DEFAULT_TRUSTED_ROLES,
   defaultStatementTimeoutSeconds,
   MAX_STATEMENT_TIMEOUT_SECONDS,
 } from './sql/driver-factory.ts';
@@ -26,6 +27,7 @@ const configSchema = z
     accessMode: z.enum(ACCESS_MODES).optional(),
     idleMinutes: z.number().int().nonnegative().max(MAX_IDLE_MINUTES).optional(),
     statementTimeoutSeconds: z.number().int().nonnegative().max(MAX_STATEMENT_TIMEOUT_SECONDS).optional(),
+    trustedRoles: z.array(z.string().trim().min(1)).optional(),
     databases: z.record(z.string(), uriSchema).optional(),
     servers: z
       .array(
@@ -134,7 +136,10 @@ function configServer(
 
 /** Resolve CLI flags and the optional config file into registry options. */
 export function resolveConfig(
-  cli: Pick<CliOptions, 'accessMode' | 'databases' | 'configPath' | 'idleMinutes' | 'statementTimeoutSeconds'>,
+  cli: Pick<
+    CliOptions,
+    'accessMode' | 'databases' | 'configPath' | 'idleMinutes' | 'statementTimeoutSeconds' | 'trustedRoles'
+  >,
   env: NodeJS.ProcessEnv,
   readFile: (path: string) => string
 ): Omit<RegistryOptions, 'poolFactory' | 'getSqlDriver'> {
@@ -156,6 +161,7 @@ export function resolveConfig(
     idleMinutes: cli.idleMinutes ?? settings.idleMinutes ?? DEFAULT_IDLE_MINUTES,
     statementTimeoutSeconds:
       cli.statementTimeoutSeconds ?? settings.statementTimeoutSeconds ?? defaultStatementTimeoutSeconds(accessMode),
+    trustedRoles: cli.trustedRoles ?? settings.trustedRoles ?? DEFAULT_TRUSTED_ROLES,
     ...sources,
   };
 }
@@ -166,7 +172,10 @@ function fromConfigFile(
   env: NodeJS.ProcessEnv,
   readFile: (path: string) => string
 ): {
-  settings: Pick<z.infer<typeof configSchema>, 'accessMode' | 'idleMinutes' | 'statementTimeoutSeconds'>;
+  settings: Pick<
+    z.infer<typeof configSchema>,
+    'accessMode' | 'idleMinutes' | 'statementTimeoutSeconds' | 'trustedRoles'
+  >;
   sources: Pick<RegistryOptions, 'databases' | 'servers'>;
 } {
   const config = readConfig(path, readFile);

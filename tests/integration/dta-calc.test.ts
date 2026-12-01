@@ -1225,7 +1225,7 @@ describeWithPostgres('database tuning advisor', (postgres) => {
       );
 
       const unrestricted = await new DatabaseTuningAdvisor(sqlDriver).getTableSize('Size Test');
-      const restricted = await new DatabaseTuningAdvisor(new SafeSqlDriver(sqlDriver)).getTableSize('Size Test');
+      const restricted = await new DatabaseTuningAdvisor(new SafeSqlDriver(sqlDriver, [])).getTableSize('Size Test');
 
       expect(expected).toBeGreaterThan(0);
       expect(unrestricted).toBe(expected);
@@ -1248,7 +1248,7 @@ describeWithPostgres('database tuning advisor', (postgres) => {
       const sql = 'SELECT name FROM cc_users JOIN cc_orders ON cc_users.id = cc_orders.user_id WHERE total > 10';
       const expected = { cc_users: ['id', 'name'], cc_orders: ['total', 'user_id'] };
 
-      for (const driver of [sqlDriver, new SafeSqlDriver(sqlDriver)]) {
+      for (const driver of [sqlDriver, new SafeSqlDriver(sqlDriver, [])]) {
         const columns = await new SqlBindParams(driver, new CatalogColumns(driver)).extractColumns(sql);
         expect(Object.fromEntries([...columns].map(([table, cols]) => [table, [...cols].sort()]))).toEqual(expected);
       }

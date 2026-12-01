@@ -16,24 +16,27 @@ import { createTestRegistry } from '../support/registry.ts';
 const ARRAY_OID = 99_999;
 const ELEMENT_OID = 99_998;
 
-const isLookup = (text: string) => text.includes('pg_catalog.pg_type');
+const SQL = "SELECT ARRAY['a','b']::vt_enum[] AS v";
+
+// By text unique to each: the restricted-mode precheck also reads pg_type, and names vt_enum and typdelim.
+const isLookup = (text: string) => text.includes('AS delimiter');
+const isStatement = (text: string) => text.includes(SQL);
 
 function handlerWith(lookup: QueryHandler): QueryHandler {
   return (query) => {
     if (isLookup(query.text)) {
       return lookup(query);
     }
-    return query.text.includes('vt_enum') ? [arrayRowsResult(['v'], [['{a,b}'], [null]], [ARRAY_OID])] : [noRowsResult];
+    return isStatement(query.text) ? [arrayRowsResult(['v'], [['{a,b}'], [null]], [ARRAY_OID])] : [noRowsResult];
   };
 }
 
 async function run(handler: QueryHandler, accessMode?: AccessMode) {
   const { registry, fakes } = createTestRegistry(['a'], { handler, accessMode });
   const client = await connectClient(createServer(registry));
-  const sql = "SELECT ARRAY['a','b']::vt_enum[] AS v";
-  const call = () => callToolText(client, 'execute_sql', { database: 'a', sql });
+  const call = () => callToolText(client, 'execute_sql', { database: 'a', sql: SQL });
   const callResult = async () =>
-    CallToolResultSchema.parse(await client.callTool({ name: 'execute_sql', arguments: { database: 'a', sql } }));
+    CallToolResultSchema.parse(await client.callTool({ name: 'execute_sql', arguments: { database: 'a', sql: SQL } }));
   return { call, callResult, fakes };
 }
 
@@ -63,7 +66,7 @@ test('a failed array-type lookup rolls back the execute_sql statement', async ()
   expect(JSON.stringify(result.content)).toContain('permission denied for table pg_type');
 
   const sent = fakes.get('a')?.queries.map((query) => query.text) ?? [];
-  const statement = sent.findIndex((text) => text.includes('vt_enum'));
+  const statement = sent.findIndex(isStatement);
   const lookup = sent.findIndex(isLookup);
   expect(statement).toBeGreaterThan(sent.indexOf('BEGIN'));
   expect(lookup).toBeGreaterThan(statement);
@@ -93,7 +96,7 @@ test('the array type lookup passes restricted mode', async () => {
   );
   const table = { columns: [{ name: 'v', typeOid: ARRAY_OID }], rows: [['{x;y}']] };
 
-  const decoded = await decodeArrayColumns(table, new SafeSqlDriver(executor));
+  const decoded = await decodeArrayColumns(table, new SafeSqlDriver(executor, []));
 
   expect(decoded.rows).toEqual([[['x', 'y']]]);
 });

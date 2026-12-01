@@ -31,6 +31,11 @@ export interface UsedNames {
   readonly operators: ReadonlySet<string>;
   /** Attribute names off the function allowlist, which Postgres may run as a call to a function of that name. */
   readonly unlistedAttributes: ReadonlySet<string>;
+  /**
+   * The bare names a cast can target: type names, and function and attribute names, since Postgres runs `t(x)` and
+   * `(x).t` as `x::t` when no function answers.
+   */
+  readonly types: ReadonlySet<string>;
 }
 
 /**
@@ -73,6 +78,17 @@ function catalogName(parts: readonly string[]): { name: string; unqualified: boo
   return undefined;
 }
 
+/** A name only `pg_catalog` may qualify, resolved, with its text as written; throws `<what> a.b is not allowed` otherwise. */
+function requireCatalogName(list: unknown, what: string): { name: string; unqualified: boolean; text: string } {
+  const parts = nameParts(list, what);
+  const text = parts.join('.');
+  const resolved = catalogName(parts);
+  if (!resolved) {
+    throw new Error(`${what} ${text} is not allowed`);
+  }
+  return { ...resolved, text };
+}
+
 /** The text of a string constant, or undefined when the value is not one. */
 function stringConstant(value: unknown): string | undefined {
   const node = asWrappedNode(value);
@@ -110,16 +126,23 @@ function checkExplain(fields: JsonObject): void {
 /**
  * Validates statements against the restricted-mode allowlists and collects the names the precheck
  * (`shadowPrecheck`) looks up: unqualified function and operator names, which a schema on the search path could
- * replace, and attribute names off the allowlist, which could call a function the allowlist does not permit.
+ * replace, attribute names off the allowlist, which could call a function the allowlist does not permit, and the
+ * names a cast could target, whose types could be the target of a cast function.
  */
 export class QueryValidator {
   readonly #functions = new Set<string>();
   readonly #operators = new Set<string>();
   readonly #unlistedAttributes = new Set<string>();
+  readonly #types = new Set<string>();
 
   /** The names collected from every statement validated so far. */
   get names(): UsedNames {
-    return { functions: this.#functions, operators: this.#operators, unlistedAttributes: this.#unlistedAttributes };
+    return {
+      functions: this.#functions,
+      operators: this.#operators,
+      unlistedAttributes: this.#unlistedAttributes,
+      types: this.#types,
+    };
   }
 
   /** Parses the query and walks it; throws a QueryValidationError when restricted mode refuses it. */
@@ -164,14 +187,11 @@ export class QueryValidator {
   }
 
   #checkFunctionCall(fields: JsonObject): void {
-    const parts = nameParts(fields.funcname, 'Function');
-    const resolved = catalogName(parts);
-    if (!(resolved && ALLOWED_FUNCTIONS.has(resolved.name))) {
-      throw new Error(`Function ${parts.join('.')} is not allowed`);
+    const resolved = requireCatalogName(fields.funcname, 'Function');
+    if (!ALLOWED_FUNCTIONS.has(resolved.name)) {
+      throw new Error(`Function ${resolved.text} is not allowed`);
     }
-    if (resolved.unqualified) {
-      this.#functions.add(resolved.name);
-    }
+    this.#recordCallable(resolved.name, resolved.unqualified);
     if (resolved.name === HYPOPG_CREATE_INDEX) {
       this.#checkHypotheticalIndexDefinition(fields.args);
     }
@@ -182,14 +202,10 @@ export class QueryValidator {
    * operators; an unqualified name is recorded so the call can be refused when a schema on the search path shadows it.
    */
   #checkOperatorName(list: unknown): void {
-    const parts = nameParts(list, 'Operator');
-    if (parts.length === 0) {
+    if (!Array.isArray(list) || list.length === 0) {
       return;
     }
-    const resolved = catalogName(parts);
-    if (!resolved) {
-      throw new Error(`Operator ${parts.join('.')} is not allowed`);
-    }
+    const resolved = requireCatalogName(list, 'Operator');
     if (resolved.unqualified) {
       this.#operators.add(resolved.name);
     }
@@ -210,15 +226,51 @@ export class QueryValidator {
       throw new Error(`${checked} must be called as a function`);
     }
     for (const name of names) {
-      this.#functions.add(name);
+      this.#recordCallable(name, true);
       if (!ALLOWED_FUNCTIONS.has(name)) {
         this.#unlistedAttributes.add(name);
       }
     }
   }
 
+  /**
+   * A name the call could run as a function is also a type it could cast to, since Postgres runs `t(x)` and `(x).t` as
+   * casts when no function answers; only an unqualified name can be shadowed.
+   */
+  #recordCallable(name: string, unqualified: boolean): void {
+    if (unqualified) {
+      this.#functions.add(name);
+    }
+    this.#types.add(name);
+  }
+
+  /**
+   * A type outside `pg_catalog` can be the target of a cast function, so a type may be qualified only with
+   * `pg_catalog`; every name is recorded for the precheck, which refuses a type a cast function no trusted owner owns
+   * can target. Domain CHECKs are checked whatever the SQL names.
+   */
+  #checkTypeName(list: unknown): void {
+    this.#types.add(requireCatalogName(list, 'Type').name);
+  }
+
+  /** A TABLESAMPLE method resolves through the search path to a handler function, so it is checked as a function name. */
+  #checkTableSampleMethod(list: unknown): void {
+    const resolved = requireCatalogName(list, 'TABLESAMPLE method');
+    if (resolved.unqualified) {
+      this.#functions.add(resolved.name);
+    }
+  }
+
   #checkNodeRules(type: string, fields: JsonObject): void {
     switch (type) {
+      case 'TypeName': {
+        this.#checkTypeName(fields.names);
+        break;
+      }
+      case 'RangeTableSample': {
+        this.#checkTableSampleMethod(fields.method);
+        break;
+      }
       case 'A_Expr': {
         checkLikePattern(fields);
         this.#checkOperatorName(fields.name);

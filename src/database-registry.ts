@@ -32,6 +32,8 @@ export interface RegistryOptions {
   idleMinutes: number;
   /** Seconds after which Postgres cancels a statement; 0 means no timeout. */
   statementTimeoutSeconds: number;
+  /** Roles whose members' objects restricted mode trusts like a superuser's. */
+  trustedRoles: readonly string[];
   databases: ExplicitDatabase[];
   servers: DiscoverySource[];
   poolFactory?: PoolFactory;
@@ -288,6 +290,7 @@ function poolState(pool: IdlePool | undefined): 'open' | 'closed' {
 export class DatabaseRegistry {
   readonly accessMode: AccessMode;
   readonly statementTimeoutSeconds: number;
+  readonly #trustedRoles: readonly string[];
   readonly #idleMinutes: number;
   readonly #poolFactory: PoolFactory;
   readonly #getSqlDriver: typeof defaultGetSqlDriver;
@@ -302,6 +305,7 @@ export class DatabaseRegistry {
   constructor(options: RegistryOptions) {
     this.accessMode = options.accessMode;
     this.statementTimeoutSeconds = options.statementTimeoutSeconds;
+    this.#trustedRoles = options.trustedRoles;
     this.#idleMinutes = options.idleMinutes;
     this.#poolFactory = options.poolFactory ?? defaultPoolFactory;
     this.#getSqlDriver = options.getSqlDriver ?? defaultGetSqlDriver;
@@ -365,6 +369,7 @@ export class DatabaseRegistry {
       return this.#getSqlDriver(this.accessMode, conn, {
         signal,
         statementTimeoutSeconds: this.statementTimeoutSeconds,
+        trustedRoles: this.#trustedRoles,
         readOnly,
       });
     } catch (error) {

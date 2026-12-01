@@ -30,6 +30,7 @@ describeWithPostgres('statement timeout and cancellation', ({ connectionString }
       accessMode: AccessMode.UNRESTRICTED,
       idleMinutes: 0,
       statementTimeoutSeconds,
+      trustedRoles: [],
       databases: [{ name: 'app', source: 'cli', uri: { uri: connectionString() } }],
       servers: [],
     });

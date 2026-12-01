@@ -72,12 +72,18 @@ describeWithPostgres('restricted mode session defaults', ({ connectionString, ma
       await databaseClient.query(
         `CREATE FUNCTION public.set_config(text, text, boolean) RETURNS text LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'shadowed set_config'; END $$`
       );
-      // A superuser's domain with a CHECK, which is trusted; then the planter's objects, which are not.
-      await databaseClient.query(`CREATE DOMAIN public.trusted_positive AS integer CHECK (VALUE > 0)`);
+      // The planter's objects, which are not trusted.
       await databaseClient.query(`GRANT CREATE ON SCHEMA public TO ${PLANTER}`);
       await databaseClient.query(`SET ROLE ${PLANTER}`);
+      // A CHECK that calls only built-in code, which runs nothing the planter wrote.
       await databaseClient.query(`CREATE DOMAIN public.planted_positive AS integer CHECK (VALUE > 0)`);
-      await databaseClient.query(`CREATE TYPE public.planted_pair AS (a public.planted_positive)`);
+      // Functions a planted domain CHECK and a planted range type call, created in the tests that need them.
+      await databaseClient.query(
+        `CREATE FUNCTION public.planted_check(integer) RETURNS boolean LANGUAGE sql AS $$ SELECT true $$`
+      );
+      await databaseClient.query(
+        `CREATE FUNCTION public.planted_diff(float8, float8) RETURNS float8 LANGUAGE sql IMMUTABLE AS $$ SELECT $1 - $2 $$`
+      );
       await databaseClient.query(`CREATE TYPE public.planted_box AS (a integer)`);
       await databaseClient.query(
         `CREATE FUNCTION public.planted_box_text(public.planted_box) RETURNS text LANGUAGE sql AS $$ SELECT 'planted' $$`
@@ -149,20 +155,38 @@ describeWithPostgres('restricted mode session defaults', ({ connectionString, ma
     }
   }
 
+  /**
+   * Runs `body` while an object the planter creates with `create` exists, dropped with `drop` afterwards; for objects
+   * that would refuse every call, so the other tests never see them.
+   */
+  async function withPlanted(create: string, drop: string, body: () => Promise<void>): Promise<void> {
+    await runInDatabase([create], true);
+    try {
+      await body();
+    } finally {
+      await runInDatabase([drop]);
+    }
+  }
+
   /** Runs `body` while the planter's cast from planted_box to `target` through `fn` exists, created with `context`. */
   async function withPlantedCast(
     { target, fn, context = '' }: { target: string; fn: string; context?: string },
     body: () => Promise<void>
   ): Promise<void> {
-    await runInDatabase(
-      [`CREATE CAST (public.planted_box AS ${target}) WITH FUNCTION public.${fn}(public.planted_box) ${context}`],
-      true
+    await withPlanted(
+      `CREATE CAST (public.planted_box AS ${target}) WITH FUNCTION public.${fn}(public.planted_box) ${context}`,
+      `DROP CAST (public.planted_box AS ${target})`,
+      body
     );
-    try {
-      await body();
-    } finally {
-      await runInDatabase([`DROP CAST (public.planted_box AS ${target})`]);
-    }
+  }
+
+  /** Runs `body` while the planter's domain planted_checked, whose CHECK calls planted_check, exists. */
+  async function withPlantedCheck(body: () => Promise<void>): Promise<void> {
+    await withPlanted(
+      'CREATE DOMAIN public.planted_checked AS integer CHECK (public.planted_check(VALUE))',
+      'DROP DOMAIN public.planted_checked',
+      body
+    );
   }
 
   test.skipIf(!acceptsNonStandardStrings)(
@@ -253,16 +277,29 @@ describeWithPostgres('restricted mode session defaults', ({ connectionString, ma
     }
   });
 
-  test('refuses a cast to a domain with a CHECK a non-superuser owns, also through attribute notation and a composite', async () => {
-    const refusal = (type: string) =>
-      `casting to type public.${type} could run a domain CHECK or cast function that is not owned by a superuser or trusted role`;
-    await expect(executeSql('SELECT 1::planted_positive AS v')).resolves.toContain(refusal('planted_positive'));
-    await expect(executeSql('SELECT (1).planted_positive AS v')).resolves.toContain(refusal('planted_positive'));
-    await expect(executeSql(`SELECT '(1)'::planted_pair AS v`)).resolves.toContain(refusal('planted_pair'));
+  test('runs a cast to a non-superuser domain whose CHECK calls only built-in code', async () => {
+    await expect(executeSql('SELECT 1::planted_positive AS v')).resolves.toBe('[{"v":1}]');
   });
 
-  test('runs a cast to a domain with a CHECK a superuser owns', async () => {
-    await expect(executeSql('SELECT 1::trusted_positive AS v')).resolves.toBe('[{"v":1}]');
+  test('refuses every call while a non-superuser domain CHECK calls its own function, also with the type in a string', async () => {
+    await withPlantedCheck(async () => {
+      await expect(executeSql(`SELECT pg_input_is_valid('1', 'planted_checked') AS v`)).resolves.toContain(
+        'domain public.planted_checked has a CHECK that calls a function or operator not owned by a superuser or trusted role'
+      );
+    });
+    await expect(executeSql('SELECT 1 AS v')).resolves.toBe('[{"v":1}]');
+  });
+
+  test('refuses every call while a non-superuser range type has its own subtype_diff', async () => {
+    await withPlanted(
+      'CREATE TYPE public.planted_range AS RANGE (subtype = float8, subtype_diff = public.planted_diff)',
+      'DROP TYPE public.planted_range',
+      async () => {
+        await expect(executeSql('SELECT 1 AS v')).resolves.toContain(
+          'range type public.planted_range has a subtype_diff function not owned by a superuser or trusted role'
+        );
+      }
+    );
   });
 
   test('refuses a function named like an allowlisted one that a non-superuser added to an extension', async () => {
@@ -274,7 +311,7 @@ describeWithPostgres('restricted mode session defaults', ({ connectionString, ma
   test('refuses a cast to text while a non-superuser function casts to text, and runs it once the cast is gone', async () => {
     await withPlantedCast({ target: 'text', fn: 'planted_box_text' }, async () => {
       await expect(executeSql(`SELECT 'a'::text AS v`)).resolves.toContain(
-        'casting to type pg_catalog.text could run a domain CHECK or cast function that is not owned by a superuser or trusted role'
+        'casting to type pg_catalog.text could run a cast function that is not owned by a superuser or trusted role'
       );
     });
     await expect(executeSql(`SELECT 'a'::text AS v`)).resolves.toBe('[{"v":"a"}]');
@@ -283,7 +320,7 @@ describeWithPostgres('restricted mode session defaults', ({ connectionString, ma
   test('refuses a cast to text[], written as the name text, while a non-superuser function casts to it', async () => {
     await withPlantedCast({ target: 'text[]', fn: 'planted_box_texts' }, async () => {
       await expect(executeSql(`SELECT '{a}'::text[] AS v`)).resolves.toContain(
-        'casting to type pg_catalog._text could run a domain CHECK or cast function that is not owned by a superuser or trusted role'
+        'casting to type pg_catalog._text could run a cast function that is not owned by a superuser or trusted role'
       );
     });
   });
@@ -312,8 +349,10 @@ describeWithPostgres('restricted mode session defaults', ({ connectionString, ma
     const trustingClient = await connectClient(createServer(trustingRegistry));
     const run = (sql: string) => callToolText(trustingClient, 'execute_sql', { database: 'app', sql });
     try {
-      await expect(run('SELECT 1::planted_positive AS v')).resolves.toBe('[{"v":1}]');
       await expect(run(`SELECT upper('a') AS v`)).resolves.toBe('[{"v":"A"}]');
+      await withPlantedCheck(async () => {
+        await expect(run('SELECT 1 AS v')).resolves.toBe('[{"v":1}]');
+      });
       await withPlantedCast({ target: 'text', fn: 'planted_box_text', context: 'AS IMPLICIT' }, async () => {
         await expect(run('SELECT 1 AS v')).resolves.toBe('[{"v":1}]');
       });

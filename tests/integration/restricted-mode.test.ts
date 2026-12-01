@@ -77,6 +77,9 @@ describeWithPostgres('restricted mode session defaults', ({ connectionString, ma
       await databaseClient.query(
         `CREATE FUNCTION public.planted_box_text(public.planted_box) RETURNS text LANGUAGE sql AS $$ SELECT 'planted' $$`
       );
+      await databaseClient.query(
+        `CREATE FUNCTION public.planted_box_texts(public.planted_box) RETURNS text[] LANGUAGE sql AS $$ SELECT '{planted}'::text[] $$`
+      );
       // Named like an allowlisted function; the owner of a trusted extension could add it to that extension.
       await databaseClient.query(
         `CREATE FUNCTION public.upper(integer) RETURNS text LANGUAGE sql AS $$ SELECT 'planted' $$`
@@ -136,16 +139,19 @@ describeWithPostgres('restricted mode session defaults', ({ connectionString, ma
     }
   }
 
-  /** Runs `body` while the planter's cast from planted_box to text exists, created with `context`. */
-  async function withPlantedCast(context: string, body: () => Promise<void>): Promise<void> {
+  /** Runs `body` while the planter's cast from planted_box to `target` through `fn` exists, created with `context`. */
+  async function withPlantedCast(
+    { target, fn, context = '' }: { target: string; fn: string; context?: string },
+    body: () => Promise<void>
+  ): Promise<void> {
     await runInDatabase(
-      [`CREATE CAST (public.planted_box AS text) WITH FUNCTION public.planted_box_text(public.planted_box) ${context}`],
+      [`CREATE CAST (public.planted_box AS ${target}) WITH FUNCTION public.${fn}(public.planted_box) ${context}`],
       true
     );
     try {
       await body();
     } finally {
-      await runInDatabase(['DROP CAST (public.planted_box AS text)']);
+      await runInDatabase([`DROP CAST (public.planted_box AS ${target})`]);
     }
   }
 
@@ -256,7 +262,7 @@ describeWithPostgres('restricted mode session defaults', ({ connectionString, ma
   });
 
   test('refuses a cast to text while a non-superuser function casts to text, and runs it once the cast is gone', async () => {
-    await withPlantedCast('', async () => {
+    await withPlantedCast({ target: 'text', fn: 'planted_box_text' }, async () => {
       await expect(executeSql(`SELECT 'a'::text AS v`)).resolves.toContain(
         'casting to type pg_catalog.text could run a domain CHECK or cast function a superuser does not own'
       );
@@ -264,8 +270,16 @@ describeWithPostgres('restricted mode session defaults', ({ connectionString, ma
     await expect(executeSql(`SELECT 'a'::text AS v`)).resolves.toBe('[{"v":"a"}]');
   });
 
+  test('refuses a cast to text[], written as the name text, while a non-superuser function casts to it', async () => {
+    await withPlantedCast({ target: 'text[]', fn: 'planted_box_texts' }, async () => {
+      await expect(executeSql(`SELECT '{a}'::text[] AS v`)).resolves.toContain(
+        'casting to type pg_catalog._text could run a domain CHECK or cast function a superuser does not own'
+      );
+    });
+  });
+
   test('refuses every call while a non-superuser function casts implicitly, and runs them once the cast is gone', async () => {
-    await withPlantedCast('AS IMPLICIT', async () => {
+    await withPlantedCast({ target: 'text', fn: 'planted_box_text', context: 'AS IMPLICIT' }, async () => {
       await expect(executeSql('SELECT 1 AS v')).resolves.toContain(
         'cast function public.planted_box_text runs implicitly and is not owned by a superuser'
       );

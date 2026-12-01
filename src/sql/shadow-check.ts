@@ -24,7 +24,7 @@ const CATALOGS = {
  * (the members of a trusted extension are owned by the bootstrap superuser too) and nothing a lesser role could plant.
  * `pg_roles`, because `pg_authid` is not readable without superuser rights.
  */
-function superuserOwns(owner: string): string {
+function superuserOwnsSql(owner: string): string {
   return `EXISTS (SELECT FROM pg_catalog.pg_roles r WHERE r.oid OPERATOR(pg_catalog.=) ${owner} AND r.rolsuper)`;
 }
 
@@ -74,7 +74,7 @@ function shadowArm(kind: Kind, names: ReadonlySet<string>): Arm {
       names,
       `n.nspname OPERATOR(pg_catalog.<>) 'pg_catalog'
   AND NOT (EXISTS (SELECT FROM pg_catalog.pg_depend d WHERE d.classid OPERATOR(pg_catalog.=) 'pg_catalog.${catalog.table}'::pg_catalog.regclass AND d.objid OPERATOR(pg_catalog.=) o.oid AND d.deptype OPERATOR(pg_catalog.=) 'e')
-    AND ${superuserOwns(`o.${catalog.owner}`)})`
+    AND ${superuserOwnsSql(`o.${catalog.owner}`)})`
     ),
     refusal: (schema, name) =>
       `${kind} ${schema}.${name} outside pg_catalog shadows a name Postgres looks up for this query`,
@@ -97,8 +97,10 @@ function attributeArm(names: ReadonlySet<string>): Arm {
 }
 
 /**
- * The type arm: a name the call could cast to is refused when a type of that name on the path reaches a type whose
- * cast runs code a superuser does not own: a domain with a CHECK constraint, or the target of a cast function. A type
+ * The type arm: a name the call could cast to is refused when a type of that name on the path, or its array type (the
+ * parse tree keeps `t[]` as the name `t`), reaches a type whose cast runs code a superuser does not own: a domain with
+ * a CHECK constraint, or the target of a cast function. As with the attribute arm, a qualified column reference named
+ * like such a type is refused too, since the parse tree cannot tell it from `(x).t`. A type
  * reaches its domain base, array element, composite attributes, range subtype and a multirange's range, since a cast
  * to it runs their input or checks too. Every type of the name is checked, not only the one resolution picks, and a
  * reached type's cast functions count although the input of a composite does not call them: both err toward refusal.
@@ -106,9 +108,11 @@ function attributeArm(names: ReadonlySet<string>): Arm {
 function typeArm(names: ReadonlySet<string>): Arm {
   return {
     sql: `WITH RECURSIVE reach(root, oid) AS (
-  SELECT t.oid, t.oid FROM pg_catalog.pg_type t JOIN pg_catalog.pg_namespace n ON n.oid OPERATOR(pg_catalog.=) t.typnamespace
+  SELECT x.oid, x.oid FROM pg_catalog.pg_type t JOIN pg_catalog.pg_namespace n ON n.oid OPERATOR(pg_catalog.=) t.typnamespace
+  CROSS JOIN LATERAL (VALUES (t.oid), (t.typarray)) x(oid)
   WHERE t.typname OPERATOR(pg_catalog.=) ANY (${literal([...names])}::pg_catalog.name[])
     AND n.nspname OPERATOR(pg_catalog.=) ANY (pg_catalog.current_schemas(true))
+    AND x.oid OPERATOR(pg_catalog.<>) 0
   UNION
   SELECT r.root, c.child FROM reach r JOIN pg_catalog.pg_type t ON t.oid OPERATOR(pg_catalog.=) r.oid
   CROSS JOIN LATERAL (
@@ -126,12 +130,12 @@ JOIN pg_catalog.pg_type t ON t.oid OPERATOR(pg_catalog.=) r.root
 JOIN pg_catalog.pg_namespace n ON n.oid OPERATOR(pg_catalog.=) t.typnamespace
 WHERE EXISTS (
     SELECT FROM pg_catalog.pg_constraint k JOIN pg_catalog.pg_type d ON d.oid OPERATOR(pg_catalog.=) k.contypid
-    WHERE k.contypid OPERATOR(pg_catalog.=) r.oid AND k.contype OPERATOR(pg_catalog.=) 'c' AND NOT ${superuserOwns('d.typowner')})
+    WHERE k.contypid OPERATOR(pg_catalog.=) r.oid AND k.contype OPERATOR(pg_catalog.=) 'c' AND NOT ${superuserOwnsSql('d.typowner')})
   OR EXISTS (
     SELECT FROM pg_catalog.pg_cast c JOIN pg_catalog.pg_proc p ON p.oid OPERATOR(pg_catalog.=) c.castfunc
-    WHERE c.casttarget OPERATOR(pg_catalog.=) r.oid AND NOT ${superuserOwns('p.proowner')})`,
+    WHERE c.casttarget OPERATOR(pg_catalog.=) r.oid AND NOT ${superuserOwnsSql('p.proowner')})`,
     refusal: (schema, name) =>
-      `casting to type ${schema}.${name} could run a domain CHECK or cast function a superuser does not own, which restricted mode does not allow`,
+      `casting to type ${schema}.${name} could run a domain CHECK or cast function a superuser does not own, which restricted mode does not allow; to read a column of that name, write it without a qualifier`,
   };
 }
 
@@ -144,7 +148,7 @@ const IMPLICIT_CAST_ARM: Arm = {
 FROM pg_catalog.pg_cast c
 JOIN pg_catalog.pg_proc p ON p.oid OPERATOR(pg_catalog.=) c.castfunc
 JOIN pg_catalog.pg_namespace n ON n.oid OPERATOR(pg_catalog.=) p.pronamespace
-WHERE c.castcontext OPERATOR(pg_catalog.<>) 'e' AND NOT ${superuserOwns('p.proowner')}`,
+WHERE c.castcontext OPERATOR(pg_catalog.<>) 'e' AND NOT ${superuserOwnsSql('p.proowner')}`,
   refusal: (schema, name) =>
     `cast function ${schema}.${name} runs implicitly and is not owned by a superuser; restricted mode refuses every call while it exists`,
 };

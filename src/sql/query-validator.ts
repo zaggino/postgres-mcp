@@ -115,7 +115,8 @@ function checkExplain(fields: JsonObject): void {
 /**
  * Validates statements against the restricted-mode allowlists and collects the names the precheck
  * (`shadowPrecheck`) looks up: unqualified function and operator names, which a schema on the search path could
- * replace, and attribute names off the allowlist, which could call a function the allowlist does not permit.
+ * replace, attribute names off the allowlist, which could call a function the allowlist does not permit, and the
+ * names a cast could target, whose types could run a domain CHECK or cast function.
  */
 export class QueryValidator {
   readonly #functions = new Set<string>();

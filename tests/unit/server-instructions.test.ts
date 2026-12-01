@@ -25,6 +25,13 @@ test('the instructions state the access mode in effect and where to report serve
   expect(unrestricted).toContain(ISSUES_URL);
 });
 
+test('the instructions ask for an issue about restricted-mode refusals only in restricted mode', async () => {
+  const clause = 'restricted mode refusing a legitimate read-only query';
+
+  await expect(instructions({ accessMode: AccessMode.RESTRICTED })).resolves.toContain(clause);
+  await expect(instructions({ accessMode: AccessMode.UNRESTRICTED })).resolves.not.toContain(clause);
+});
+
 test('the instructions point to cancel_query only in unrestricted mode', async () => {
   const clause = 'Call cancel_query to list running calls or cancel one by call_id.';
 

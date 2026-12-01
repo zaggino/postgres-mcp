@@ -127,7 +127,7 @@ function checkExplain(fields: JsonObject): void {
  * Validates statements against the restricted-mode allowlists and collects the names the precheck
  * (`shadowPrecheck`) looks up: unqualified function and operator names, which a schema on the search path could
  * replace, attribute names off the allowlist, which could call a function the allowlist does not permit, and the
- * names a cast could target, whose types could run a domain CHECK or cast function.
+ * names a cast could target, whose types could be the target of a cast function.
  */
 export class QueryValidator {
   readonly #functions = new Set<string>();
@@ -245,8 +245,9 @@ export class QueryValidator {
   }
 
   /**
-   * A cast to a type outside `pg_catalog` can run a domain CHECK or a cast function, so a type may be qualified only
-   * with `pg_catalog`; every name is recorded for the precheck, which refuses a type whose cast runs such code.
+   * A type outside `pg_catalog` can be the target of a cast function, so a type may be qualified only with
+   * `pg_catalog`; every name is recorded for the precheck, which refuses a type a cast function no trusted owner owns
+   * can target. Domain CHECKs are checked whatever the SQL names.
    */
   #checkTypeName(list: unknown): void {
     this.#types.add(requireCatalogName(list, 'Type').name);

@@ -22,8 +22,8 @@ const CATALOGS = {
 
 /**
  * Whether the object whose owner OID `owner` is was installed by a trusted owner: a role in the precheck's
- * `trusted_owner` CTE (`trustedOwnerCte`). Restricted mode trusts code a superuser installed (the members of a trusted
- * extension are owned by the bootstrap superuser too) and nothing a lesser role could plant. EXISTS, not IN, which
+ * `trusted_owner` CTE (`trustedOwnerCte`). Restricted mode trusts code a trusted owner installed (the members of a
+ * trusted extension are owned by the bootstrap superuser) and nothing a lesser role could plant. EXISTS, not IN, which
  * would look up `=` on the search path.
  */
 function trustedSql(owner: string): string {
@@ -120,10 +120,11 @@ function attributeArm(names: ReadonlySet<string>): Arm {
  * The type arm: a name the call could cast to is refused when a type of that name on the path, or its array type (the
  * parse tree keeps `t[]` as the name `t`), reaches the target of a cast function no trusted owner owns. Domain CHECKs
  * are not checked here: Postgres runs them on input with no type named too, so `DOMAIN_CHECK_ARM` refuses every call
- * while one runs untrusted code. As with the attribute arm, a qualified column reference named
- * like such a type is refused too, since the parse tree cannot tell it from `(x).t`. A type reaches its domain base,
- * array element, composite attributes, range subtype and a multirange's range. Every type of the name is checked, not only the one resolution picks, and a reached type's cast
- * functions count although the input of a composite does not call them: both err toward refusal.
+ * while one runs untrusted code. As with the attribute arm, a qualified column reference named like such a type is
+ * refused too, since the parse tree cannot tell it from `(x).t`. A type reaches its domain base, array element,
+ * composite attributes, range subtype and a multirange's range. Every type of the name is checked, not only the one
+ * resolution picks, and a reached type's cast functions count although the input of a composite does not call them:
+ * both err toward refusal.
  */
 function typeArm(names: ReadonlySet<string>): Arm {
   return {
@@ -178,7 +179,8 @@ WHERE (c.castcontext OPERATOR(pg_catalog.<>) 'e' OR c.casttarget OPERATOR(pg_cat
  * no type (`pg_input_is_valid('1', 'd')`, an untyped literal compared with an array or row column, `json_populate_record`
  * on a row), so every call is refused while a domain CHECK calls a function or operator, or an operator's function, no
  * trusted owner owns. A CHECK that calls only trusted code runs nothing a lesser role planted, whoever owns the domain.
- * The functions and operators come from the constraint's `pg_depend` rows.
+ * The functions and operators come from the constraint's `pg_depend` rows, which name an operator but not its function,
+ * so both owners are checked; an untrusted operator over a trusted function is refused too, erring toward refusal.
  */
 const DOMAIN_CHECK_ARM: Arm = {
   sql: `SELECT n.nspname AS schema, ty.typname AS name
@@ -220,8 +222,7 @@ WHERE NOT ${trustedSql('p.proowner')}`,
  * uses, in a schema the session searches, so the server would run it in place of the catalog's; when an attribute
  * name of the call could run a function that is not on the allowlist; when a cast the call names could run code no
  * trusted owner owns; or while such code can run with nothing in the SQL naming it (an implicit or JSON cast, a domain
- * CHECK, a range's subtype_diff). A trusted owner is a superuser or a member
- * of one of `trustedRoles`.
+ * CHECK, a range's subtype_diff). A trusted owner is a superuser or a member of one of `trustedRoles`.
  */
 export function shadowPrecheck(names: UsedNames, trustedRoles: readonly string[]): Precheck {
   const arms: readonly Arm[] = [

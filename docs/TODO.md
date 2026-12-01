@@ -205,17 +205,13 @@ An unqualified column inside a subquery gets only the subquery's tables as candi
 
 Collectors drop the schema, so two tables of the same name in different schemas are conflated, and a table outside `search_path` is unknown to `CatalogColumns` (handled only by the single-candidate fallback).
 
-## 2026-11-30 · Minor · Security · Restricted mode does not check casts to user-defined types or domain constraints
-
-A cast to a user-defined type runs its input function, a domain cast runs its CHECK expressions, and a user-defined cast runs its cast function; none of these goes through the allowlists, because the validator in `src/sql/query-validator.ts` sees only the `TypeCast` node. Attribute notation reaches the same casts without one: Postgres runs `(x).t` as `x::t` for a type `t` (on PG 16 `SELECT ('1').int4` returns 1), and the attribute precheck in `src/sql/shadow-check.ts` looks only at `pg_proc`, so a fix that checks `TypeCast` nodes alone misses it. Options: refuse casts to types outside `pg_catalog`, or extend the shadow precheck to cast and type names. `TABLESAMPLE` is a similar path: its method name (`RangeTableSample`, on the node allowlist) resolves through `search_path` to a `tsm_handler` function, though creating one needs a C function and so a superuser.
-
 ## 2026-11-30 · Minor · Security · DDL between the shadow check and the query is not seen
 
 The precheck (`shadowPrecheck` in `src/sql/shadow-check.ts`, run by `ClientExecutor` in `src/sql/sql-driver.ts`) reads the catalogs before the query in the same transaction, but catalog lookups for name resolution use the latest committed state, not the transaction snapshot, so a function or operator committed in between is resolved without being checked. The window is narrow and needs concurrent DDL rights.
 
 ## 2026-11-30 · Minor · Performance · The shadow precheck adds a round trip to every restricted statement
 
-`SafeSqlDriver` in `src/sql/safe-sql.ts` sends `shadowPrecheck` (`src/sql/shadow-check.ts`) before every restricted statement, including each internal query of the health checks and every `EXPLAIN` the index advisor sends, and again for each query an `executeTable` transform sends through its nested `SafeSqlDriver`. The operator list always holds the implicit comparison set, so it never skips. Remembering the names already cleared on the call's `ClientExecutor` (`src/sql/sql-driver.ts`) for the rest of its transaction would remove the repeats.
+`SafeSqlDriver` in `src/sql/safe-sql.ts` sends `shadowPrecheck` (`src/sql/shadow-check.ts`) before every restricted statement, including each internal query of the health checks and every `EXPLAIN` the index advisor sends, and again for each query an `executeTable` transform sends through its nested `SafeSqlDriver`. The operator list always holds the implicit comparison set, and the implicit-cast arm takes no names, so it never skips; the type arm is a recursive query over `pg_type`. Remembering the names already cleared on the call's `ClientExecutor` (`src/sql/sql-driver.ts`) for the rest of its transaction would remove the repeats.
 
 ## 2026-11-30 · Minor · Bug · A target-list alias named after a column hides that column
 
@@ -249,10 +245,6 @@ The `WithClause` branch of `ColumnWalk.walk` (`src/sql/column-collector.ts`) add
 
 `ColumnWalk.walk` in `src/sql/column-collector.ts` walks a FIFO queue, and `select()` returns the steps of the fields beside a level so they are reached in breadth-first order. The order no longer reaches the index candidates; it only decides which target-list alias wins when two share a name, and keying aliases by level ("Target-list aliases are shared across query levels") would remove that too. Then the walk can be plain recursion, with `select()` recursing directly.
 
-## 2026-11-30 · Minor · Refactor · Restricted mode allows PREPARE and DEALLOCATE, which it can never use
+## 2026-12-01 · Minor · Bug · Extension members a managed service's admin role owns are refused
 
-`PrepareStmt` and `DeallocateStmt` are on the statement allowlist in `src/sql/allowlists.ts`, but `EXECUTE` is not, and the session reset (`DISCARD ALL`) drops a prepared statement after the call, so a statement prepared in restricted mode can never run. Remove both entries, so a refusal says so up front, unless a tool comes to need them.
-
-## 2026-11-30 · Minor · Security · Allowlisted function names reach extension overloads
-
-The function allowlist in `src/sql/allowlists.ts` is checked by name, and the shadow arm of `shadowPrecheck` (`src/sql/shadow-check.ts`) exempts extension members, so an installed extension's function that shares a name with an allowlisted one (`name`, `oid`, `path` and `timezone` are generic examples) is callable, by call syntax or attribute notation, whatever it does. No stock contrib extension is known to ship such a function. Options: exempt only the extensions the server knows, or refuse a non-`pg_catalog` overload of an allowlisted name unless the extension is on a list.
+The shadow arm of `shadowPrecheck` (`src/sql/shadow-check.ts`) exempts an extension member only when a role with `rolsuper` owns it, and the type and implicit-cast arms trust only superuser-owned domains and cast functions. On managed services whose admin role is not `rolsuper` (`rds_superuser`, `azure_pg_admin` and the like), extension objects the admin role installed may be owned by that role, so a call using a function name or type that such an extension also defines is refused although nothing was planted. Check who owns extension members on the common managed services, and decide whether a configured list of trusted owner roles is needed.

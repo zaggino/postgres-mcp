@@ -78,6 +78,15 @@ describe('name checks', () => {
     }
   );
 
+  it.each([
+    `SELECT '1'::public.d`,
+    `SELECT CAST('1' AS app.d)`,
+    `SELECT '1'::"PG_CATALOG".int4`,
+    'SELECT * FROM t TABLESAMPLE public.m(1)',
+  ])('rejects a type or TABLESAMPLE method qualified with another schema: %s', async (query) => {
+    await expect(blockedWith('is not allowed', query)).resolves.toBe(true);
+  });
+
   it('rejects attribute notation that would call hypopg_create_index without its CREATE INDEX check', async () => {
     await expect(
       blockedWith(
@@ -141,7 +150,25 @@ describe('shadow precheck', () => {
     expect(query).toContain(`ANY ('{"=","<>","<",">","<=",">=","||","~~","BETWEEN"}'::pg_catalog.name[])`);
   });
 
-  it('refuses the call naming each shadowing function and operator and each attribute off the allowlist', async () => {
+  it('names every cast target: type names, and function and attribute names, which Postgres can run as casts', async () => {
+    const { safeDriver, executeResultSet } = setup();
+
+    await queryRows(safeDriver, `SELECT '1'::d, text(1), ('a').t`);
+
+    expect(precheckOf(executeResultSet.mock.calls[0]?.[3]).query).toContain(
+      `ANY ('{"d","text","t"}'::pg_catalog.name[])`
+    );
+  });
+
+  it('names an unqualified TABLESAMPLE method as a function', async () => {
+    const { safeDriver, executeResultSet } = setup();
+
+    await queryRows(safeDriver, 'SELECT * FROM t TABLESAMPLE bernoulli(1)');
+
+    expect(precheckOf(executeResultSet.mock.calls[0]?.[3]).query).toContain(`ANY ('{"bernoulli"}'::pg_catalog.name[])`);
+  });
+
+  it('refuses the call naming each object every arm of the precheck found', async () => {
     const { safeDriver, executeResultSet } = setup();
     await queryRows(safeDriver, 'SELECT 1');
     const { check } = precheckOf(executeResultSet.mock.calls[0]?.[3]);
@@ -151,10 +178,12 @@ describe('shadow precheck', () => {
         { arm: 0, schema: 'public', name: 'lower' },
         { arm: 1, schema: 'app', name: '=' },
         { arm: 2, schema: 'pg_catalog', name: 'pg_cancel_backend' },
+        { arm: 3, schema: 'public', name: 'positive' },
+        { arm: 4, schema: 'public', name: 'to_text' },
       ]);
     }).toThrow(
       new QueryValidationError(
-        'Error validating query: function public.lower outside pg_catalog shadows a name Postgres looks up for this query; operator app.= outside pg_catalog shadows a name Postgres looks up for this query; attribute pg_cancel_backend could call function pg_catalog.pg_cancel_backend, which is not allowed; to read a column of that name, write it without a qualifier'
+        'Error validating query: function public.lower outside pg_catalog shadows a name Postgres looks up for this query; operator app.= outside pg_catalog shadows a name Postgres looks up for this query; attribute pg_cancel_backend could call function pg_catalog.pg_cancel_backend, which is not allowed; to read a column of that name, write it without a qualifier; casting to type public.positive could run a domain CHECK or cast function a superuser does not own, which restricted mode does not allow; cast function public.to_text runs implicitly and is not owned by a superuser; restricted mode refuses every call while it exists'
       )
     );
     expect(() => {
@@ -397,6 +426,12 @@ describe(SafeSqlDriver, () => {
 
   it('allows ANALYZE of the database, a table or some of its columns', async () => {
     await expect(runsReadOnly('ANALYZE', 'ANALYZE users', 'ANALYZE VERBOSE users (id, name)')).resolves.toBe(true);
+  });
+
+  it('blocks PREPARE and DEALLOCATE, whose statement could never be executed', async () => {
+    await expect(
+      blockedWith('read-only statements are allowed', 'PREPARE p AS SELECT 1', 'DEALLOCATE p')
+    ).resolves.toBe(true);
   });
 
   it('blocks VACUUM, which cannot run in the call transaction', async () => {

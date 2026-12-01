@@ -31,6 +31,11 @@ export interface UsedNames {
   readonly operators: ReadonlySet<string>;
   /** Attribute names off the function allowlist, which Postgres may run as a call to a function of that name. */
   readonly unlistedAttributes: ReadonlySet<string>;
+  /**
+   * The bare names a cast can target: type names, and function and attribute names, since Postgres runs `t(x)` and
+   * `(x).t` as `x::t` when no function answers.
+   */
+  readonly types: ReadonlySet<string>;
 }
 
 /**
@@ -116,10 +121,16 @@ export class QueryValidator {
   readonly #functions = new Set<string>();
   readonly #operators = new Set<string>();
   readonly #unlistedAttributes = new Set<string>();
+  readonly #types = new Set<string>();
 
   /** The names collected from every statement validated so far. */
   get names(): UsedNames {
-    return { functions: this.#functions, operators: this.#operators, unlistedAttributes: this.#unlistedAttributes };
+    return {
+      functions: this.#functions,
+      operators: this.#operators,
+      unlistedAttributes: this.#unlistedAttributes,
+      types: this.#types,
+    };
   }
 
   /** Parses the query and walks it; throws a QueryValidationError when restricted mode refuses it. */
@@ -172,6 +183,7 @@ export class QueryValidator {
     if (resolved.unqualified) {
       this.#functions.add(resolved.name);
     }
+    this.#types.add(resolved.name);
     if (resolved.name === HYPOPG_CREATE_INDEX) {
       this.#checkHypotheticalIndexDefinition(fields.args);
     }
@@ -211,14 +223,48 @@ export class QueryValidator {
     }
     for (const name of names) {
       this.#functions.add(name);
+      this.#types.add(name);
       if (!ALLOWED_FUNCTIONS.has(name)) {
         this.#unlistedAttributes.add(name);
       }
     }
   }
 
+  /**
+   * A cast to a type outside `pg_catalog` can run a domain CHECK or a cast function, so a type may be qualified only
+   * with `pg_catalog`; every name is recorded for the precheck, which refuses a type whose cast runs such code.
+   */
+  #checkTypeName(list: unknown): void {
+    const parts = nameParts(list, 'Type');
+    const resolved = catalogName(parts);
+    if (!resolved) {
+      throw new Error(`Type ${parts.join('.')} is not allowed`);
+    }
+    this.#types.add(resolved.name);
+  }
+
+  /** A TABLESAMPLE method resolves through the search path to a handler function, so it is checked as a function name. */
+  #checkTableSampleMethod(list: unknown): void {
+    const parts = nameParts(list, 'TABLESAMPLE method');
+    const resolved = catalogName(parts);
+    if (!resolved) {
+      throw new Error(`TABLESAMPLE method ${parts.join('.')} is not allowed`);
+    }
+    if (resolved.unqualified) {
+      this.#functions.add(resolved.name);
+    }
+  }
+
   #checkNodeRules(type: string, fields: JsonObject): void {
     switch (type) {
+      case 'TypeName': {
+        this.#checkTypeName(fields.names);
+        break;
+      }
+      case 'RangeTableSample': {
+        this.#checkTableSampleMethod(fields.method);
+        break;
+      }
       case 'A_Expr': {
         checkLikePattern(fields);
         this.#checkOperatorName(fields.name);

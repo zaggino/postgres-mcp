@@ -3,8 +3,6 @@ export const ALLOWED_STMT_TYPES: ReadonlySet<string> = new Set([
   'ExplainStmt', // EXPLAIN SELECT
   'VariableShowStmt', // SHOW statements
   'VacuumStmt', // ANALYZE; the validator refuses VACUUM, which cannot run in the call's transaction
-  'PrepareStmt', // PREPARE statement (for prepared queries)
-  'DeallocateStmt', // DEALLOCATE statement (for prepared queries)
   'DeclareCursorStmt', // DECLARE CURSOR (for cursor operations)
   'ClosePortalStmt', // CLOSE (for closing cursors)
   'FetchStmt', // FETCH (for retrieving cursor results)

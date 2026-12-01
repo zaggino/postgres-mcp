@@ -15,6 +15,7 @@ function cli(overrides: Partial<Parameters<typeof resolveConfig>[0]> = {}): Para
     configPath: undefined,
     idleMinutes: undefined,
     statementTimeoutSeconds: undefined,
+    trustedRoles: undefined,
     ...overrides,
   };
 }
@@ -201,5 +202,34 @@ describe('precedence', () => {
   it('defaults to restricted and 10 minutes', () => {
     const result = withConfig({ databases: { a: { uri: 'postgres://h/d' } } });
     expect([result.accessMode, result.idleMinutes]).toEqual(['restricted', 10]);
+  });
+});
+
+describe('trusted roles', () => {
+  const databases = { a: { uri: 'postgres://h/d' } };
+
+  it('defaults to the managed services admin roles', () => {
+    expect(withConfig({ databases }).trustedRoles).toEqual([
+      'rds_superuser',
+      'azure_pg_admin',
+      'cloudsqlsuperuser',
+      'alloydbsuperuser',
+      'neon_superuser',
+    ]);
+  });
+
+  it('replaces the default with the config value, and the config value with --trusted-roles', () => {
+    expect(withConfig({ trustedRoles: ['admin'], databases }).trustedRoles).toEqual(['admin']);
+    const flag = parseCli(['--config', 'c.json', '--trusted-roles', 'ops, dba'])?.trustedRoles;
+    expect(flag).toEqual(['ops', 'dba']);
+    expect(withConfig({ trustedRoles: ['admin'], databases }, {}, { trustedRoles: flag }).trustedRoles).toEqual([
+      'ops',
+      'dba',
+    ]);
+  });
+
+  it('reads an empty --trusted-roles as no trusted roles', () => {
+    const flag = parseCli(['--config', 'c.json', '--trusted-roles='])?.trustedRoles;
+    expect(withConfig({ databases }, {}, { trustedRoles: flag }).trustedRoles).toEqual([]);
   });
 });

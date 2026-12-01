@@ -22,18 +22,21 @@ export function defaultStatementTimeoutSeconds(accessMode: AccessMode): number {
 }
 
 export type SqlDriverFactoryOptions = Pick<SqlDriverOptions, 'signal' | 'readOnly'> &
-  Required<Pick<SqlDriverOptions, 'statementTimeoutSeconds'>>;
+  Required<Pick<SqlDriverOptions, 'statementTimeoutSeconds'>> & {
+    /** Roles whose members' objects restricted mode trusts like a superuser's; defaults to `DEFAULT_TRUSTED_ROLES`. */
+    trustedRoles?: readonly string[];
+  };
 
 /** Get the appropriate SQL driver for the access mode. */
 export function getSqlDriver(
   accessMode: AccessMode,
   conn: DbConnPool,
-  { signal, statementTimeoutSeconds, readOnly }: SqlDriverFactoryOptions
+  { signal, statementTimeoutSeconds, readOnly, trustedRoles }: SqlDriverFactoryOptions
 ): SqlExecutor {
   const baseDriver = new SqlDriver({ conn, signal, statementTimeoutSeconds, readOnly });
 
   if (accessMode === AccessMode.RESTRICTED) {
-    return new SafeSqlDriver(baseDriver);
+    return new SafeSqlDriver(baseDriver, trustedRoles);
   }
   return baseDriver;
 }

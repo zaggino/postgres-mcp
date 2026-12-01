@@ -5,6 +5,7 @@ import type { AccessMode, SqlDriverFactoryOptions } from './sql/driver-factory.t
 import { getSqlDriver as defaultGetSqlDriver } from './sql/driver-factory.ts';
 import type { SqlExecutor } from './sql/safe-sql.ts';
 import { queryRows } from './sql/safe-sql.ts';
+import { DEFAULT_TRUSTED_ROLES } from './sql/shadow-check.ts';
 import type { PoolFactory } from './sql/sql-driver.ts';
 import { DbConnPool, defaultPoolFactory, maskError } from './sql/sql-driver.ts';
 
@@ -32,6 +33,8 @@ export interface RegistryOptions {
   idleMinutes: number;
   /** Seconds after which Postgres cancels a statement; 0 means no timeout. */
   statementTimeoutSeconds: number;
+  /** Roles whose members' objects restricted mode trusts like a superuser's; defaults to `DEFAULT_TRUSTED_ROLES`. */
+  trustedRoles?: readonly string[];
   databases: ExplicitDatabase[];
   servers: DiscoverySource[];
   poolFactory?: PoolFactory;
@@ -288,6 +291,7 @@ function poolState(pool: IdlePool | undefined): 'open' | 'closed' {
 export class DatabaseRegistry {
   readonly accessMode: AccessMode;
   readonly statementTimeoutSeconds: number;
+  readonly trustedRoles: readonly string[];
   readonly #idleMinutes: number;
   readonly #poolFactory: PoolFactory;
   readonly #getSqlDriver: typeof defaultGetSqlDriver;
@@ -302,6 +306,7 @@ export class DatabaseRegistry {
   constructor(options: RegistryOptions) {
     this.accessMode = options.accessMode;
     this.statementTimeoutSeconds = options.statementTimeoutSeconds;
+    this.trustedRoles = options.trustedRoles ?? DEFAULT_TRUSTED_ROLES;
     this.#idleMinutes = options.idleMinutes;
     this.#poolFactory = options.poolFactory ?? defaultPoolFactory;
     this.#getSqlDriver = options.getSqlDriver ?? defaultGetSqlDriver;
@@ -365,6 +370,7 @@ export class DatabaseRegistry {
       return this.#getSqlDriver(this.accessMode, conn, {
         signal,
         statementTimeoutSeconds: this.statementTimeoutSeconds,
+        trustedRoles: this.trustedRoles,
         readOnly,
       });
     } catch (error) {

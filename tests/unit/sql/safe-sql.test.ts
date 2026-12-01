@@ -181,7 +181,7 @@ describe('shadow precheck', () => {
       ]);
     }).toThrow(
       new QueryValidationError(
-        'Error validating query: function public.lower outside pg_catalog shadows a name Postgres looks up for this query; operator app.= outside pg_catalog shadows a name Postgres looks up for this query; attribute pg_cancel_backend could call function pg_catalog.pg_cancel_backend, which is not allowed; to read a column of that name, write it without a qualifier; casting to type public.positive could run a domain CHECK or cast function a superuser does not own, which restricted mode does not allow; to read a column of that name, write it without a qualifier; cast function public.to_text runs implicitly and is not owned by a superuser; restricted mode refuses every call while it exists'
+        'Error validating query: function public.lower outside pg_catalog shadows a name Postgres looks up for this query; operator app.= outside pg_catalog shadows a name Postgres looks up for this query; attribute pg_cancel_backend could call function pg_catalog.pg_cancel_backend, which is not allowed; to read a column of that name, write it without a qualifier; casting to type public.positive could run a domain CHECK or cast function that no superuser or trusted role owns, which restricted mode does not allow; to read a column of that name, write it without a qualifier; cast function public.to_text runs implicitly and is not owned by a superuser or trusted role; restricted mode refuses every call while it exists'
       )
     );
     expect(() => {

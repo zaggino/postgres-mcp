@@ -8,7 +8,7 @@ import { CallRefusedError } from './sql-driver.ts';
 /*
  * The catalog checks a restricted call runs before its query: a function or operator outside `pg_catalog` that
  * shadows a name the call uses, a function off the allowlist that attribute notation in the call could run, a cast
- * the call names that would run code a superuser does not own, and an implicit cast that would.
+ * the call names that would run code no trusted owner owns, and an implicit cast that would.
  */
 
 /** Operators Postgres looks up by name without the query naming one (simple CASE, JOIN USING, IN (subquery), DISTINCT). */
@@ -20,12 +20,33 @@ const CATALOGS = {
 } as const;
 
 /**
- * Whether a superuser owns the object whose owner OID `owner` is. Restricted mode trusts code a superuser installed
- * (the members of a trusted extension are owned by the bootstrap superuser too) and nothing a lesser role could plant.
- * `pg_roles`, because `pg_authid` is not readable without superuser rights.
+ * The admin roles of managed services that give no `rolsuper` role (Amazon RDS and Aurora, Azure, Cloud SQL, AlloyDB,
+ * Neon): objects they or their members own are trusted unless the configuration replaces this list.
  */
-function superuserOwnsSql(owner: string): string {
-  return `EXISTS (SELECT FROM pg_catalog.pg_roles r WHERE r.oid OPERATOR(pg_catalog.=) ${owner} AND r.rolsuper)`;
+export const DEFAULT_TRUSTED_ROLES: readonly string[] = [
+  'rds_superuser',
+  'azure_pg_admin',
+  'cloudsqlsuperuser',
+  'alloydbsuperuser',
+  'neon_superuser',
+];
+
+type TrustedOwner = (owner: string) => string;
+
+/**
+ * SQL for whether the object whose owner OID `owner` is was installed by a trusted owner: a superuser, or a member of
+ * one of `trustedRoles`. Restricted mode trusts code a superuser installed (the members of a trusted extension are
+ * owned by the bootstrap superuser too) and nothing a lesser role could plant. `pg_roles`, because `pg_authid` is not
+ * readable without superuser rights; a listed role that does not exist matches nothing.
+ */
+function trustedOwner(trustedRoles: readonly string[]): TrustedOwner {
+  return (owner) => {
+    const superuser = `EXISTS (SELECT FROM pg_catalog.pg_roles r WHERE r.oid OPERATOR(pg_catalog.=) ${owner} AND r.rolsuper)`;
+    if (trustedRoles.length === 0) {
+      return superuser;
+    }
+    return `(${superuser} OR EXISTS (SELECT FROM pg_catalog.pg_roles g WHERE g.rolname OPERATOR(pg_catalog.=) ANY (${literal([...trustedRoles])}::pg_catalog.name[]) AND pg_catalog.pg_has_role(${owner}, g.oid, 'MEMBER')))`;
+  };
 }
 
 type Kind = keyof typeof CATALOGS;
@@ -62,11 +83,12 @@ WHERE o.${catalog.name} OPERATOR(pg_catalog.=) ANY (${literal([...names])}::pg_c
 }
 
 /**
- * A shadow arm: objects outside `pg_catalog` other than superuser-owned extension members (`pg_depend.deptype = 'e'`).
+ * A shadow arm: objects outside `pg_catalog` other than extension members (`pg_depend.deptype = 'e'`) a trusted owner
+ * owns.
  * Membership alone is not enough: the role that created a trusted extension owns it and can add its own function to
  * it with `ALTER EXTENSION ... ADD`.
  */
-function shadowArm(kind: Kind, names: ReadonlySet<string>): Arm {
+function shadowArm(kind: Kind, names: ReadonlySet<string>, trusted: TrustedOwner): Arm {
   const catalog = CATALOGS[kind];
   return {
     sql: armSql(
@@ -74,7 +96,7 @@ function shadowArm(kind: Kind, names: ReadonlySet<string>): Arm {
       names,
       `n.nspname OPERATOR(pg_catalog.<>) 'pg_catalog'
   AND NOT (EXISTS (SELECT FROM pg_catalog.pg_depend d WHERE d.classid OPERATOR(pg_catalog.=) 'pg_catalog.${catalog.table}'::pg_catalog.regclass AND d.objid OPERATOR(pg_catalog.=) o.oid AND d.deptype OPERATOR(pg_catalog.=) 'e')
-    AND ${superuserOwnsSql(`o.${catalog.owner}`)})`
+    AND ${trusted(`o.${catalog.owner}`)})`
     ),
     refusal: (schema, name) =>
       `${kind} ${schema}.${name} outside pg_catalog shadows a name Postgres looks up for this query`,
@@ -98,14 +120,14 @@ function attributeArm(names: ReadonlySet<string>): Arm {
 
 /**
  * The type arm: a name the call could cast to is refused when a type of that name on the path, or its array type (the
- * parse tree keeps `t[]` as the name `t`), reaches a type whose cast runs code a superuser does not own: a domain with
+ * parse tree keeps `t[]` as the name `t`), reaches a type whose cast runs code no trusted owner owns: a domain with
  * a CHECK constraint, or the target of a cast function. As with the attribute arm, a qualified column reference named
  * like such a type is refused too, since the parse tree cannot tell it from `(x).t`. A type
  * reaches its domain base, array element, composite attributes, range subtype and a multirange's range, since a cast
  * to it runs their input or checks too. Every type of the name is checked, not only the one resolution picks, and a
  * reached type's cast functions count although the input of a composite does not call them: both err toward refusal.
  */
-function typeArm(names: ReadonlySet<string>): Arm {
+function typeArm(names: ReadonlySet<string>, trusted: TrustedOwner): Arm {
   return {
     sql: `WITH RECURSIVE reach(root, oid) AS (
   SELECT x.oid, x.oid FROM pg_catalog.pg_type t JOIN pg_catalog.pg_namespace n ON n.oid OPERATOR(pg_catalog.=) t.typnamespace
@@ -130,42 +152,46 @@ JOIN pg_catalog.pg_type t ON t.oid OPERATOR(pg_catalog.=) r.root
 JOIN pg_catalog.pg_namespace n ON n.oid OPERATOR(pg_catalog.=) t.typnamespace
 WHERE EXISTS (
     SELECT FROM pg_catalog.pg_constraint k JOIN pg_catalog.pg_type d ON d.oid OPERATOR(pg_catalog.=) k.contypid
-    WHERE k.contypid OPERATOR(pg_catalog.=) r.oid AND k.contype OPERATOR(pg_catalog.=) 'c' AND NOT ${superuserOwnsSql('d.typowner')})
+    WHERE k.contypid OPERATOR(pg_catalog.=) r.oid AND k.contype OPERATOR(pg_catalog.=) 'c' AND NOT ${trusted('d.typowner')})
   OR EXISTS (
     SELECT FROM pg_catalog.pg_cast c JOIN pg_catalog.pg_proc p ON p.oid OPERATOR(pg_catalog.=) c.castfunc
-    WHERE c.casttarget OPERATOR(pg_catalog.=) r.oid AND NOT ${superuserOwnsSql('p.proowner')})`,
+    WHERE c.casttarget OPERATOR(pg_catalog.=) r.oid AND NOT ${trusted('p.proowner')})`,
     refusal: (schema, name) =>
-      `casting to type ${schema}.${name} could run a domain CHECK or cast function a superuser does not own, which restricted mode does not allow; to read a column of that name, write it without a qualifier`,
+      `casting to type ${schema}.${name} could run a domain CHECK or cast function that no superuser or trusted role owns, which restricted mode does not allow; to read a column of that name, write it without a qualifier`,
   };
 }
 
 /**
  * The implicit cast arm: an implicit or assignment cast runs with no cast in the SQL, so the query cannot show when
- * one runs, and every call is refused while a cast function a superuser does not own can run that way.
+ * one runs, and every call is refused while a cast function no trusted owner owns can run that way.
  */
-const IMPLICIT_CAST_ARM: Arm = {
-  sql: `SELECT n.nspname AS schema, p.proname AS name
+function implicitCastArm(trusted: TrustedOwner): Arm {
+  return {
+    sql: `SELECT n.nspname AS schema, p.proname AS name
 FROM pg_catalog.pg_cast c
 JOIN pg_catalog.pg_proc p ON p.oid OPERATOR(pg_catalog.=) c.castfunc
 JOIN pg_catalog.pg_namespace n ON n.oid OPERATOR(pg_catalog.=) p.pronamespace
-WHERE c.castcontext OPERATOR(pg_catalog.<>) 'e' AND NOT ${superuserOwnsSql('p.proowner')}`,
-  refusal: (schema, name) =>
-    `cast function ${schema}.${name} runs implicitly and is not owned by a superuser; restricted mode refuses every call while it exists`,
-};
+WHERE c.castcontext OPERATOR(pg_catalog.<>) 'e' AND NOT ${trusted('p.proowner')}`,
+    refusal: (schema, name) =>
+      `cast function ${schema}.${name} runs implicitly and is not owned by a superuser or trusted role; restricted mode refuses every call while it exists`,
+  };
+}
 
 /**
  * The precheck that refuses a call when a function or operator outside `pg_catalog` shares a name with one the call
  * uses, in a schema the session searches, so the server would run it in place of the catalog's; when an attribute
- * name of the call could run a function that is not on the allowlist; when a cast the call names could run code a
- * superuser does not own; or while such code can run as an implicit cast.
+ * name of the call could run a function that is not on the allowlist; when a cast the call names could run code no
+ * trusted owner owns; or while such code can run as an implicit cast. A trusted owner is a superuser or a member of
+ * one of `trustedRoles`.
  */
-export function shadowPrecheck(names: UsedNames): Precheck {
+export function shadowPrecheck(names: UsedNames, trustedRoles: readonly string[]): Precheck {
+  const trusted = trustedOwner(trustedRoles);
   const arms: readonly Arm[] = [
-    shadowArm('function', names.functions),
-    shadowArm('operator', new Set([...IMPLICIT_OPERATORS, ...names.operators])),
+    shadowArm('function', names.functions, trusted),
+    shadowArm('operator', new Set([...IMPLICIT_OPERATORS, ...names.operators]), trusted),
     attributeArm(names.unlistedAttributes),
-    typeArm(names.types),
-    IMPLICIT_CAST_ARM,
+    typeArm(names.types, trusted),
+    implicitCastArm(trusted),
   ];
   // Each row carries its arm's index, so the check words it with that arm's refusal. UNION, not UNION ALL: one row
   // per name, not one per overload.

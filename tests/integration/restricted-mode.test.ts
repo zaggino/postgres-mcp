@@ -13,6 +13,8 @@ import { describeWithPostgres } from '../support/postgres.ts';
 const DATABASE = 'restricted_session_defaults';
 /** A role without superuser rights, which plants objects the way a lesser role of the database could. */
 const PLANTER = 'restricted_planter';
+/** A role the planter is a member of, standing in for a managed service's admin role when listed as trusted. */
+const TRUSTED = 'restricted_trusted';
 
 describeWithPostgres('restricted mode session defaults', ({ connectionString, major }) => {
   let admin: pg.Pool | undefined;
@@ -26,7 +28,10 @@ describeWithPostgres('restricted mode session defaults', ({ connectionString, ma
     admin = new pg.Pool({ connectionString: connectionString() });
     await admin.query(`DROP DATABASE IF EXISTS ${DATABASE}`);
     await admin.query(`DROP ROLE IF EXISTS ${PLANTER}`);
+    await admin.query(`DROP ROLE IF EXISTS ${TRUSTED}`);
     await admin.query(`CREATE ROLE ${PLANTER}`);
+    await admin.query(`CREATE ROLE ${TRUSTED}`);
+    await admin.query(`GRANT ${TRUSTED} TO ${PLANTER}`);
     await admin.query(`CREATE DATABASE ${DATABASE}`);
     if (acceptsNonStandardStrings) {
       // A database default that makes the server read SQL differently from the validator's parse.
@@ -105,6 +110,7 @@ describeWithPostgres('restricted mode session defaults', ({ connectionString, ma
     await registry?.closeAll();
     await admin?.query(`DROP DATABASE IF EXISTS ${DATABASE} WITH (FORCE)`);
     await admin?.query(`DROP ROLE IF EXISTS ${PLANTER}`);
+    await admin?.query(`DROP ROLE IF EXISTS ${TRUSTED}`);
     await admin?.end();
   });
 
@@ -245,7 +251,7 @@ describeWithPostgres('restricted mode session defaults', ({ connectionString, ma
 
   test('refuses a cast to a domain with a CHECK a non-superuser owns, also through attribute notation and a composite', async () => {
     const refusal = (type: string) =>
-      `casting to type public.${type} could run a domain CHECK or cast function a superuser does not own`;
+      `casting to type public.${type} could run a domain CHECK or cast function that no superuser or trusted role owns`;
     await expect(executeSql('SELECT 1::planted_positive AS v')).resolves.toContain(refusal('planted_positive'));
     await expect(executeSql('SELECT (1).planted_positive AS v')).resolves.toContain(refusal('planted_positive'));
     await expect(executeSql(`SELECT '(1)'::planted_pair AS v`)).resolves.toContain(refusal('planted_pair'));
@@ -264,7 +270,7 @@ describeWithPostgres('restricted mode session defaults', ({ connectionString, ma
   test('refuses a cast to text while a non-superuser function casts to text, and runs it once the cast is gone', async () => {
     await withPlantedCast({ target: 'text', fn: 'planted_box_text' }, async () => {
       await expect(executeSql(`SELECT 'a'::text AS v`)).resolves.toContain(
-        'casting to type pg_catalog.text could run a domain CHECK or cast function a superuser does not own'
+        'casting to type pg_catalog.text could run a domain CHECK or cast function that no superuser or trusted role owns'
       );
     });
     await expect(executeSql(`SELECT 'a'::text AS v`)).resolves.toBe('[{"v":"a"}]');
@@ -273,7 +279,7 @@ describeWithPostgres('restricted mode session defaults', ({ connectionString, ma
   test('refuses a cast to text[], written as the name text, while a non-superuser function casts to it', async () => {
     await withPlantedCast({ target: 'text[]', fn: 'planted_box_texts' }, async () => {
       await expect(executeSql(`SELECT '{a}'::text[] AS v`)).resolves.toContain(
-        'casting to type pg_catalog._text could run a domain CHECK or cast function a superuser does not own'
+        'casting to type pg_catalog._text could run a domain CHECK or cast function that no superuser or trusted role owns'
       );
     });
   });
@@ -285,6 +291,32 @@ describeWithPostgres('restricted mode session defaults', ({ connectionString, ma
       );
     });
     await expect(executeSql('SELECT 1 AS v')).resolves.toBe('[{"v":1}]');
+  });
+
+  test('trusts the domains, casts and extension members owned by a member of a trusted role', async () => {
+    if (databaseUri === undefined) {
+      throw new Error('The test database was not set up');
+    }
+    const trustingRegistry = new DatabaseRegistry({
+      accessMode: AccessMode.RESTRICTED,
+      idleMinutes: 0,
+      statementTimeoutSeconds: 30,
+      trustedRoles: [TRUSTED],
+      databases: [{ name: 'app', source: 'cli', uri: { uri: databaseUri } }],
+      servers: [],
+    });
+    const trustingClient = await connectClient(createServer(trustingRegistry));
+    const run = (sql: string) => callToolText(trustingClient, 'execute_sql', { database: 'app', sql });
+    try {
+      await expect(run('SELECT 1::planted_positive AS v')).resolves.toBe('[{"v":1}]');
+      await expect(run(`SELECT upper('a') AS v`)).resolves.toBe('[{"v":"A"}]');
+      await withPlantedCast({ target: 'text', fn: 'planted_box_text', context: 'AS IMPLICIT' }, async () => {
+        await expect(run('SELECT 1 AS v')).resolves.toBe('[{"v":1}]');
+      });
+    } finally {
+      await trustingClient.close();
+      await trustingRegistry.closeAll();
+    }
   });
 
   test('runs ANALYZE of one table', async () => {

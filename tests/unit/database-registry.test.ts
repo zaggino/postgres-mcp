@@ -43,6 +43,7 @@ function registry(options: Partial<RegistryOptions>) {
     accessMode: AccessMode.UNRESTRICTED,
     idleMinutes: 10,
     statementTimeoutSeconds: 0,
+    trustedRoles: [],
     databases: [],
     servers: [],
     ...options,
@@ -465,11 +466,13 @@ test('keeps the version cache separate for each connection pool', async () => {
   const versionA = await getPostgresVersion(
     getSqlDriver(AccessMode.UNRESTRICTED, new DbConnPool('postgresql://h/a', () => a.pool), {
       statementTimeoutSeconds: 0,
+      trustedRoles: [],
     })
   );
   const versionB = await getPostgresVersion(
     getSqlDriver(AccessMode.UNRESTRICTED, new DbConnPool('postgresql://h/b', () => b.pool), {
       statementTimeoutSeconds: 0,
+      trustedRoles: [],
     })
   );
 

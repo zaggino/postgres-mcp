@@ -37,7 +37,10 @@ const PG_CATALOG_FIRST =
 test('restricted mode sets the timeout, string and search_path settings before BEGIN', async () => {
   const { fake, conn } = setup();
 
-  await queryRows(getSqlDriver(AccessMode.RESTRICTED, conn, { statementTimeoutSeconds: 30 }), 'SELECT 1');
+  await queryRows(
+    getSqlDriver(AccessMode.RESTRICTED, conn, { statementTimeoutSeconds: 30, trustedRoles: [] }),
+    'SELECT 1'
+  );
 
   expect(issued(fake).slice(0, 2)).toEqual([
     `SET statement_timeout = 30000; SET standard_conforming_strings = on; ${PG_CATALOG_FIRST}`,
@@ -48,7 +51,10 @@ test('restricted mode sets the timeout, string and search_path settings before B
 test('restricted mode without a timeout still sets the restricted settings before BEGIN', async () => {
   const { fake, conn } = setup();
 
-  await queryRows(getSqlDriver(AccessMode.RESTRICTED, conn, { statementTimeoutSeconds: 0 }), 'SELECT 1');
+  await queryRows(
+    getSqlDriver(AccessMode.RESTRICTED, conn, { statementTimeoutSeconds: 0, trustedRoles: [] }),
+    'SELECT 1'
+  );
 
   expect(issued(fake).slice(0, 2)).toEqual([
     `SET standard_conforming_strings = on; ${PG_CATALOG_FIRST}`,
@@ -59,7 +65,10 @@ test('restricted mode without a timeout still sets the restricted settings befor
 test('unrestricted mode sets no session settings by default', async () => {
   const { fake, conn } = setup();
 
-  await queryRows(getSqlDriver(AccessMode.UNRESTRICTED, conn, { statementTimeoutSeconds: 0 }), 'SELECT 1');
+  await queryRows(
+    getSqlDriver(AccessMode.UNRESTRICTED, conn, { statementTimeoutSeconds: 0, trustedRoles: [] }),
+    'SELECT 1'
+  );
 
   expect(issued(fake)).toEqual(['BEGIN', 'SELECT 1', 'COMMIT']);
 });
@@ -67,7 +76,10 @@ test('unrestricted mode sets no session settings by default', async () => {
 test('an explicit statementTimeoutSeconds is applied in milliseconds', async () => {
   const { fake, conn } = setup();
 
-  await queryRows(getSqlDriver(AccessMode.UNRESTRICTED, conn, { statementTimeoutSeconds: 5 }), 'SELECT 1');
+  await queryRows(
+    getSqlDriver(AccessMode.UNRESTRICTED, conn, { statementTimeoutSeconds: 5, trustedRoles: [] }),
+    'SELECT 1'
+  );
 
   expect(issued(fake).slice(0, 2)).toEqual(['SET statement_timeout = 5000', 'BEGIN']);
 });
@@ -86,7 +98,7 @@ test('restricted mode reports a Postgres statement timeout with the restricted-m
   const { conn } = timingOutPool();
 
   const pending = queryRows(
-    getSqlDriver(AccessMode.RESTRICTED, conn, { statementTimeoutSeconds: 30 }),
+    getSqlDriver(AccessMode.RESTRICTED, conn, { statementTimeoutSeconds: 30, trustedRoles: [] }),
     'SELECT * FROM slow_table'
   );
 
@@ -99,7 +111,7 @@ test('unrestricted mode with a timeout reports it without the restricted-mode wo
   const { conn } = timingOutPool();
 
   const pending = queryRows(
-    getSqlDriver(AccessMode.UNRESTRICTED, conn, { statementTimeoutSeconds: 5 }),
+    getSqlDriver(AccessMode.UNRESTRICTED, conn, { statementTimeoutSeconds: 5, trustedRoles: [] }),
     'SELECT * FROM slow_table'
   );
 
@@ -118,7 +130,7 @@ test('a 57014 that arrives before the timeout elapsed is rethrown as the origina
   });
 
   const pending = queryRows(
-    getSqlDriver(AccessMode.UNRESTRICTED, conn, { statementTimeoutSeconds: 5 }),
+    getSqlDriver(AccessMode.UNRESTRICTED, conn, { statementTimeoutSeconds: 5, trustedRoles: [] }),
     'SELECT * FROM slow_table'
   );
 
@@ -130,7 +142,11 @@ test('aborting the signal while the statement runs cancels it in Postgres and re
   const controller = new AbortController();
   const fake = createFakePool(({ text }) => (text.includes('slow_table') ? fake.hang() : [noRowsResult]));
   const conn = new DbConnPool('postgresql://user:pass@localhost/db', () => fake.pool);
-  const driver = getSqlDriver(AccessMode.RESTRICTED, conn, { signal: controller.signal, statementTimeoutSeconds: 30 });
+  const driver = getSqlDriver(AccessMode.RESTRICTED, conn, {
+    signal: controller.signal,
+    statementTimeoutSeconds: 30,
+    trustedRoles: [],
+  });
 
   const pending = queryRows(driver, 'SELECT * FROM slow_table');
   await expect.poll(() => fake.queries.some((q) => q.text.includes('slow_table'))).toBe(true);
@@ -147,6 +163,7 @@ test('a signal aborted before the call sends no statement', async () => {
   const driver = getSqlDriver(AccessMode.UNRESTRICTED, conn, {
     signal: AbortSignal.abort(),
     statementTimeoutSeconds: 0,
+    trustedRoles: [],
   });
 
   await expect(queryRows(driver, 'SELECT 1')).rejects.toThrow('Query cancelled');
@@ -163,13 +180,17 @@ test('a cancelled call does not invalidate the pool, so the next call does not r
     getSqlDriver(AccessMode.UNRESTRICTED, conn, {
       signal: controller.signal,
       statementTimeoutSeconds: 0,
+      trustedRoles: [],
     }),
     'SELECT * FROM slow_table'
   );
   await expect.poll(() => fake.queries.some((q) => q.text.includes('slow_table'))).toBe(true);
   controller.abort();
   await expect(cancelled).rejects.toThrow('Query cancelled');
-  await queryRows(getSqlDriver(AccessMode.UNRESTRICTED, conn, { statementTimeoutSeconds: 0 }), 'SELECT 2');
+  await queryRows(
+    getSqlDriver(AccessMode.UNRESTRICTED, conn, { statementTimeoutSeconds: 0, trustedRoles: [] }),
+    'SELECT 2'
+  );
 
   expect(conn.isValid).toBe(true);
   expect(fake.queries.filter((q) => q.text === 'SELECT 1')).toHaveLength(1);

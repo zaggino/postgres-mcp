@@ -5,7 +5,6 @@ import type { AccessMode, SqlDriverFactoryOptions } from './sql/driver-factory.t
 import { getSqlDriver as defaultGetSqlDriver } from './sql/driver-factory.ts';
 import type { SqlExecutor } from './sql/safe-sql.ts';
 import { queryRows } from './sql/safe-sql.ts';
-import { DEFAULT_TRUSTED_ROLES } from './sql/shadow-check.ts';
 import type { PoolFactory } from './sql/sql-driver.ts';
 import { DbConnPool, defaultPoolFactory, maskError } from './sql/sql-driver.ts';
 
@@ -33,8 +32,8 @@ export interface RegistryOptions {
   idleMinutes: number;
   /** Seconds after which Postgres cancels a statement; 0 means no timeout. */
   statementTimeoutSeconds: number;
-  /** Roles whose members' objects restricted mode trusts like a superuser's; defaults to `DEFAULT_TRUSTED_ROLES`. */
-  trustedRoles?: readonly string[];
+  /** Roles whose members' objects restricted mode trusts like a superuser's. */
+  trustedRoles: readonly string[];
   databases: ExplicitDatabase[];
   servers: DiscoverySource[];
   poolFactory?: PoolFactory;
@@ -306,7 +305,7 @@ export class DatabaseRegistry {
   constructor(options: RegistryOptions) {
     this.accessMode = options.accessMode;
     this.statementTimeoutSeconds = options.statementTimeoutSeconds;
-    this.trustedRoles = options.trustedRoles ?? DEFAULT_TRUSTED_ROLES;
+    this.trustedRoles = options.trustedRoles;
     this.#idleMinutes = options.idleMinutes;
     this.#poolFactory = options.poolFactory ?? defaultPoolFactory;
     this.#getSqlDriver = options.getSqlDriver ?? defaultGetSqlDriver;

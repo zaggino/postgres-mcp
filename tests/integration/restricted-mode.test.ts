@@ -85,6 +85,9 @@ describeWithPostgres('restricted mode session defaults', ({ connectionString, ma
       await databaseClient.query(
         `CREATE FUNCTION public.planted_box_texts(public.planted_box) RETURNS text[] LANGUAGE sql AS $$ SELECT '{planted}'::text[] $$`
       );
+      await databaseClient.query(
+        `CREATE FUNCTION public.planted_box_json(public.planted_box) RETURNS json LANGUAGE sql AS $$ SELECT '"planted"'::json $$`
+      );
       // Named like an allowlisted function; the owner of a trusted extension could add it to that extension.
       await databaseClient.query(
         `CREATE FUNCTION public.upper(integer) RETURNS text LANGUAGE sql AS $$ SELECT 'planted' $$`
@@ -98,6 +101,7 @@ describeWithPostgres('restricted mode session defaults', ({ connectionString, ma
       accessMode: AccessMode.RESTRICTED,
       idleMinutes: 0,
       statementTimeoutSeconds: 30,
+      trustedRoles: [],
       databases: [{ name: 'app', source: 'cli', uri: { uri: uri.toString() } }],
       servers: [],
     });
@@ -251,7 +255,7 @@ describeWithPostgres('restricted mode session defaults', ({ connectionString, ma
 
   test('refuses a cast to a domain with a CHECK a non-superuser owns, also through attribute notation and a composite', async () => {
     const refusal = (type: string) =>
-      `casting to type public.${type} could run a domain CHECK or cast function that no superuser or trusted role owns`;
+      `casting to type public.${type} could run a domain CHECK or cast function that is not owned by a superuser or trusted role`;
     await expect(executeSql('SELECT 1::planted_positive AS v')).resolves.toContain(refusal('planted_positive'));
     await expect(executeSql('SELECT (1).planted_positive AS v')).resolves.toContain(refusal('planted_positive'));
     await expect(executeSql(`SELECT '(1)'::planted_pair AS v`)).resolves.toContain(refusal('planted_pair'));
@@ -270,7 +274,7 @@ describeWithPostgres('restricted mode session defaults', ({ connectionString, ma
   test('refuses a cast to text while a non-superuser function casts to text, and runs it once the cast is gone', async () => {
     await withPlantedCast({ target: 'text', fn: 'planted_box_text' }, async () => {
       await expect(executeSql(`SELECT 'a'::text AS v`)).resolves.toContain(
-        'casting to type pg_catalog.text could run a domain CHECK or cast function that no superuser or trusted role owns'
+        'casting to type pg_catalog.text could run a domain CHECK or cast function that is not owned by a superuser or trusted role'
       );
     });
     await expect(executeSql(`SELECT 'a'::text AS v`)).resolves.toBe('[{"v":"a"}]');
@@ -279,7 +283,7 @@ describeWithPostgres('restricted mode session defaults', ({ connectionString, ma
   test('refuses a cast to text[], written as the name text, while a non-superuser function casts to it', async () => {
     await withPlantedCast({ target: 'text[]', fn: 'planted_box_texts' }, async () => {
       await expect(executeSql(`SELECT '{a}'::text[] AS v`)).resolves.toContain(
-        'casting to type pg_catalog._text could run a domain CHECK or cast function that no superuser or trusted role owns'
+        'casting to type pg_catalog._text could run a domain CHECK or cast function that is not owned by a superuser or trusted role'
       );
     });
   });
@@ -287,7 +291,7 @@ describeWithPostgres('restricted mode session defaults', ({ connectionString, ma
   test('refuses every call while a non-superuser function casts implicitly, and runs them once the cast is gone', async () => {
     await withPlantedCast({ target: 'text', fn: 'planted_box_text', context: 'AS IMPLICIT' }, async () => {
       await expect(executeSql('SELECT 1 AS v')).resolves.toContain(
-        'cast function public.planted_box_text runs implicitly and is not owned by a superuser'
+        'cast function public.planted_box_text can run with no cast in the SQL'
       );
     });
     await expect(executeSql('SELECT 1 AS v')).resolves.toBe('[{"v":1}]');
@@ -317,6 +321,14 @@ describeWithPostgres('restricted mode session defaults', ({ connectionString, ma
       await trustingClient.close();
       await trustingRegistry.closeAll();
     }
+  });
+
+  test('refuses every call while a non-superuser function casts to json, which to_json runs unseen', async () => {
+    await withPlantedCast({ target: 'json', fn: 'planted_box_json' }, async () => {
+      await expect(executeSql(`SELECT to_json('(1)'::planted_box) AS v`)).resolves.toContain(
+        'cast function public.planted_box_json can run with no cast in the SQL'
+      );
+    });
   });
 
   test('runs ANALYZE of one table', async () => {

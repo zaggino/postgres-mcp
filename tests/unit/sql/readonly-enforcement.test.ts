@@ -12,7 +12,7 @@ async function beginStatementFor(accessMode: AccessMode, forceReadonly?: boolean
     text.includes('pg_catalog.pg_proc') ? noRowsResult : rowsResult([{ test: 'value' }]),
   ]);
   const conn = new DbConnPool('postgresql://user:pass@localhost/db', () => fake.pool);
-  const driver = getSqlDriver(accessMode, conn, { statementTimeoutSeconds: 0 });
+  const driver = getSqlDriver(accessMode, conn, { statementTimeoutSeconds: 0, trustedRoles: [] });
 
   await driver.executeResultSet('SELECT 1', null, forceReadonly);
 

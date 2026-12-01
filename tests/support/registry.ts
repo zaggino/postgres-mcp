@@ -29,6 +29,7 @@ export function createTestRegistry(
     accessMode,
     idleMinutes: 0,
     statementTimeoutSeconds: options.statementTimeoutSeconds ?? defaultStatementTimeoutSeconds(accessMode),
+    trustedRoles: [],
     databases: [
       ...names.map((name): ExplicitDatabase => ({
         name,

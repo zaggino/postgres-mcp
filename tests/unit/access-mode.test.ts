@@ -17,7 +17,7 @@ describe(getSqlDriver, () => {
     [AccessMode.UNRESTRICTED, SqlDriver],
     [AccessMode.RESTRICTED, SafeSqlDriver],
   ])('returns the driver for %s mode', (accessMode, expectedType) => {
-    const driver = getSqlDriver(accessMode, new DbConnPool(), { statementTimeoutSeconds: 0 });
+    const driver = getSqlDriver(accessMode, new DbConnPool(), { statementTimeoutSeconds: 0, trustedRoles: [] });
 
     expect(driver).toBeInstanceOf(expectedType);
   });

@@ -1,7 +1,7 @@
 import type { Identifier } from './literal.ts';
 import { paramSqlToQuery } from './literal.ts';
 import { QueryValidator } from './query-validator.ts';
-import { DEFAULT_TRUSTED_ROLES, shadowPrecheck } from './shadow-check.ts';
+import { shadowPrecheck } from './shadow-check.ts';
 import type { DbConnPool, QueryOptions, ResultSet, Row, SqlExecutor, Table, TableOptions } from './sql-driver.ts';
 import { QueryTimeoutError } from './sql-driver.ts';
 
@@ -39,7 +39,7 @@ export class SafeSqlDriver implements SqlExecutor {
     return this.sqlDriver.pool;
   }
 
-  constructor(sqlDriver: SqlExecutor, trustedRoles: readonly string[] = DEFAULT_TRUSTED_ROLES) {
+  constructor(sqlDriver: SqlExecutor, trustedRoles: readonly string[]) {
     this.sqlDriver = sqlDriver;
     this.trustedRoles = trustedRoles;
   }

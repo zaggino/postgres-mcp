@@ -16,6 +16,18 @@ export const AccessMode = {
 } as const satisfies Record<string, AccessMode>;
 export const DEFAULT_ACCESS_MODE: AccessMode = AccessMode.RESTRICTED;
 
+/**
+ * The admin roles of managed services that give no `rolsuper` role (Amazon RDS and Aurora, Azure, Cloud SQL, AlloyDB,
+ * Neon), whose members' objects restricted mode trusts like a superuser's unless the configuration replaces this list.
+ */
+export const DEFAULT_TRUSTED_ROLES: readonly string[] = [
+  'rds_superuser',
+  'azure_pg_admin',
+  'cloudsqlsuperuser',
+  'alloydbsuperuser',
+  'neon_superuser',
+];
+
 /** Server-side statement timeout each access mode applies by default; 0 means none. */
 export function defaultStatementTimeoutSeconds(accessMode: AccessMode): number {
   return accessMode === AccessMode.RESTRICTED ? RESTRICTED_TIMEOUT_SECONDS : 0;
@@ -23,8 +35,8 @@ export function defaultStatementTimeoutSeconds(accessMode: AccessMode): number {
 
 export type SqlDriverFactoryOptions = Pick<SqlDriverOptions, 'signal' | 'readOnly'> &
   Required<Pick<SqlDriverOptions, 'statementTimeoutSeconds'>> & {
-    /** Roles whose members' objects restricted mode trusts like a superuser's; defaults to `DEFAULT_TRUSTED_ROLES`. */
-    trustedRoles?: readonly string[];
+    /** Roles whose members' objects restricted mode trusts like a superuser's. */
+    trustedRoles: readonly string[];
   };
 
 /** Get the appropriate SQL driver for the access mode. */

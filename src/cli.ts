@@ -4,8 +4,12 @@ import { MAX_IDLE_MINUTES } from './database-registry.ts';
 import { errorMessage } from './errors.ts';
 import { logLine } from './log.ts';
 import type { AccessMode } from './sql/driver-factory.ts';
-import { ACCESS_MODES, DEFAULT_ACCESS_MODE, MAX_STATEMENT_TIMEOUT_SECONDS } from './sql/driver-factory.ts';
-import { DEFAULT_TRUSTED_ROLES } from './sql/shadow-check.ts';
+import {
+  ACCESS_MODES,
+  DEFAULT_ACCESS_MODE,
+  DEFAULT_TRUSTED_ROLES,
+  MAX_STATEMENT_TIMEOUT_SECONDS,
+} from './sql/driver-factory.ts';
 import type { AllowList, HttpServerOptions } from './transports/request-guard.ts';
 import { hostEntryProblem, LOOPBACK_HOSTS, originEntryProblem } from './transports/request-guard.ts';
 import { DEFAULT_MAX_SESSIONS, DEFAULT_SESSION_IDLE_MINUTES } from './transports/sessions.ts';
@@ -156,6 +160,11 @@ function parseList(flag: string, value: string | undefined): string[] | undefine
   return entries;
 }
 
+/** `--trusted-roles`: a blank value means no trusted roles, unlike the other lists, where an empty entry is an error. */
+function parseRoleList(value: string | undefined): string[] | undefined {
+  return value?.trim() === '' ? [] : parseList('--trusted-roles', value);
+}
+
 /** `'*'` alone becomes `'any'`; every other entry must pass `problemWith`. */
 function parseAllowList(
   flag: string,
@@ -239,7 +248,7 @@ export function parseCli(argv: string[]): CliOptions | null {
       min: 0,
       max: MAX_STATEMENT_TIMEOUT_SECONDS,
     }),
-    trustedRoles: values['trusted-roles'] === '' ? [] : parseList('--trusted-roles', values['trusted-roles']),
+    trustedRoles: parseRoleList(values['trusted-roles']),
     transport: choice('--transport', values.transport, TRANSPORTS) ?? 'stdio',
     http: {
       host: values['streamable-http-host'] ?? 'localhost',

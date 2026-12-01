@@ -211,7 +211,7 @@ The precheck (`shadowPrecheck` in `src/sql/shadow-check.ts`, run by `ClientExecu
 
 ## 2026-11-30 · Minor · Performance · The shadow precheck adds a round trip to every restricted statement
 
-`SafeSqlDriver` in `src/sql/safe-sql.ts` sends `shadowPrecheck` (`src/sql/shadow-check.ts`) before every restricted statement, including each internal query of the health checks and every `EXPLAIN` the index advisor sends, and again for each query an `executeTable` transform sends through its nested `SafeSqlDriver`. The operator list always holds the implicit comparison set, and the implicit-cast arm takes no names, so it never skips; the type arm is a recursive query over `pg_type`. Remembering the names already cleared on the call's `ClientExecutor` (`src/sql/sql-driver.ts`) for the rest of its transaction would remove the repeats.
+`SafeSqlDriver` in `src/sql/safe-sql.ts` sends `shadowPrecheck` (`src/sql/shadow-check.ts`) before every restricted statement, including each internal query of the health checks and every `EXPLAIN` the index advisor sends, and again for each query an `executeTable` transform sends through its nested `SafeSqlDriver`. The operator list always holds the implicit comparison set, and the unseen-cast arm (implicit, assignment and JSON casts) takes no names, so it never skips; the type arm is a recursive query over `pg_type`. Remembering the names already cleared on the call's `ClientExecutor` (`src/sql/sql-driver.ts`) for the rest of its transaction would remove the repeats.
 
 ## 2026-11-30 · Minor · Bug · A target-list alias named after a column hides that column
 

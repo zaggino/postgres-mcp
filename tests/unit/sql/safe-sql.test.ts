@@ -33,7 +33,7 @@ function precheckOf(options: QueryOptions | undefined): Precheck {
 
 function setup() {
   const inner = fakeExecutor(() => []);
-  return { safeDriver: new SafeSqlDriver(inner), executeResultSet: inner.executeResultSet };
+  return { safeDriver: new SafeSqlDriver(inner, []), executeResultSet: inner.executeResultSet };
 }
 
 /**
@@ -129,7 +129,7 @@ describe('shadow precheck', () => {
   it('carries the precheck on the executeTable path too', async () => {
     const inner = fakeExecutor(() => []);
 
-    await new SafeSqlDriver(inner).executeTable('SELECT lower(a) FROM t');
+    await new SafeSqlDriver(inner, []).executeTable('SELECT lower(a) FROM t');
 
     expect(precheckOf(inner.executeTable.mock.calls[0]?.[2]).query).toContain(`ANY ('{"lower"}'::pg_catalog.name[])`);
   });
@@ -181,7 +181,7 @@ describe('shadow precheck', () => {
       ]);
     }).toThrow(
       new QueryValidationError(
-        'Error validating query: function public.lower outside pg_catalog shadows a name Postgres looks up for this query; operator app.= outside pg_catalog shadows a name Postgres looks up for this query; attribute pg_cancel_backend could call function pg_catalog.pg_cancel_backend, which is not allowed; to read a column of that name, write it without a qualifier; casting to type public.positive could run a domain CHECK or cast function that no superuser or trusted role owns, which restricted mode does not allow; to read a column of that name, write it without a qualifier; cast function public.to_text runs implicitly and is not owned by a superuser or trusted role; restricted mode refuses every call while it exists'
+        'Error validating query: function public.lower outside pg_catalog shadows a name Postgres looks up for this query, and is not an extension member a superuser or trusted role (--trusted-roles) owns; operator app.= outside pg_catalog shadows a name Postgres looks up for this query, and is not an extension member a superuser or trusted role (--trusted-roles) owns; attribute pg_cancel_backend could call function pg_catalog.pg_cancel_backend, which is not allowed; to read a column of that name, write it without a qualifier; casting to type public.positive could run a domain CHECK or cast function that is not owned by a superuser or trusted role (--trusted-roles), which restricted mode does not allow; to read a column of that name, write it without a qualifier; cast function public.to_text can run with no cast in the SQL (implicitly, or converting to JSON) and is not owned by a superuser or trusted role (--trusted-roles); restricted mode refuses every call while it exists'
       )
     );
     expect(() => {
@@ -869,7 +869,7 @@ describe('SafeSqlDriver.executeTable', () => {
   it('rejects a statement the allowlist refuses without sending it', async () => {
     const inner = fakeExecutor(() => []);
 
-    await expect(new SafeSqlDriver(inner).executeTable('DROP TABLE t')).rejects.toThrow('Error validating query');
+    await expect(new SafeSqlDriver(inner, []).executeTable('DROP TABLE t')).rejects.toThrow('Error validating query');
 
     expect(inner.executeTable).not.toHaveBeenCalled();
   });
@@ -877,7 +877,7 @@ describe('SafeSqlDriver.executeTable', () => {
   it('runs an allowed SELECT with the comment prefix, forced read-only', async () => {
     const inner = fakeExecutor(() => []);
 
-    await new SafeSqlDriver(inner).executeTable('SELECT 1');
+    await new SafeSqlDriver(inner, []).executeTable('SELECT 1');
 
     expect(inner.executeTable.mock.calls).toEqual([
       [`${PREFIX}SELECT 1`, true, { restrictedSession: true, precheck: expect.any(Object) as unknown }],

@@ -55,7 +55,7 @@ describe('replicationHealthCheck', () => {
 
 describe('replicationHealthCheck in restricted mode', () => {
   it('reports the replication lag, so the lag query passes validation', async () => {
-    const calc = new ReplicationCalc(new SafeSqlDriver(replicaExecutor({ lag: [{ replication_lag: '2.5' }] })));
+    const calc = new ReplicationCalc(new SafeSqlDriver(replicaExecutor({ lag: [{ replication_lag: '2.5' }] }), []));
 
     await expect(calc.replicationHealthCheck()).resolves.toContain('Replication lag: 2.5 seconds');
   });

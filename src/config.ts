@@ -10,10 +10,10 @@ import { errorMessage } from './errors.ts';
 import {
   ACCESS_MODES,
   DEFAULT_ACCESS_MODE,
+  DEFAULT_TRUSTED_ROLES,
   defaultStatementTimeoutSeconds,
   MAX_STATEMENT_TIMEOUT_SECONDS,
 } from './sql/driver-factory.ts';
-import { DEFAULT_TRUSTED_ROLES } from './sql/shadow-check.ts';
 
 export const DEFAULT_IDLE_MINUTES = 10;
 
@@ -27,7 +27,7 @@ const configSchema = z
     accessMode: z.enum(ACCESS_MODES).optional(),
     idleMinutes: z.number().int().nonnegative().max(MAX_IDLE_MINUTES).optional(),
     statementTimeoutSeconds: z.number().int().nonnegative().max(MAX_STATEMENT_TIMEOUT_SECONDS).optional(),
-    trustedRoles: z.array(z.string().min(1)).optional(),
+    trustedRoles: z.array(z.string().trim().min(1)).optional(),
     databases: z.record(z.string(), uriSchema).optional(),
     servers: z
       .array(

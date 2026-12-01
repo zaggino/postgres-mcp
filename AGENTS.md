@@ -73,6 +73,8 @@ Node >= 26, pnpm 12 (`packageManager` in `package.json`).
 
 Record every follow-up found while working on a change — a known issue to defer, tech debt, missing tests or docs, a tooling gap — in `docs/TODO.md` in the same change.
 
+**A PR adds no `Critical` or `Major` entry.** Resolve such an issue in the PR that finds or causes it. When one still has to be recorded, tell the user, naming the entry and why it could not be resolved, before reporting the work complete, and in every completion report for that PR.
+
 `docs/TODO.md` tracks only open work. **When a follow-up is resolved, delete its entry.** Do not check it off, mark it done or strike it through; resolved items live in git history.
 
 **Entry format.** Each entry is its own `##` heading of the form `## YYYY-MM-DD · <Priority> · <Type> · <short title>`, covering one issue, with the detail in the body below it: what happens, where in the code, and why it matters. The date is the day the entry was written.

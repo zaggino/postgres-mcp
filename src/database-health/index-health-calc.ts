@@ -8,7 +8,10 @@ interface IndexInfo {
   columns: string[];
   /** The INCLUDE columns. */
   include: string[];
-  /** For each key column, the OIDs of its operator class and collation and its ordering flags. */
+  /**
+   * For each key column, the OIDs of its operator class and collation and its ordering flags. An operator class belongs
+   * to one access method, so equal options also mean the same access method.
+   */
   keyOptions: string[];
   name: string;
   /** The WHERE predicate of a partial index, deparsed. */
@@ -17,7 +20,6 @@ interface IndexInfo {
   schema: string;
   table: string;
   unique: boolean;
-  using: string;
   valid: boolean;
 }
 
@@ -66,7 +68,6 @@ function covers(covering: IndexInfo, index: IndexInfo): boolean {
     startsWith(covering.columns, index.columns) &&
     startsWith(covering.keyOptions, index.keyOptions) &&
     holdsColumns(covering, index.include) &&
-    covering.using === index.using &&
     covering.predicate === index.predicate
   );
 }
@@ -91,7 +92,6 @@ function toIndexInfo(row: Row): IndexInfo {
     columns: cell.textArray(row, 'columns'),
     include: cell.textArray(row, 'include_columns'),
     keyOptions: cell.textArray(row, 'key_options'),
-    using: cell.text(row, 'using'),
     unique: cell.boolean(row, 'unique'),
     primary: cell.boolean(row, 'primary'),
     valid: cell.boolean(row, 'valid'),
@@ -384,7 +384,6 @@ export class IndexHealthCalc {
                     FROM generate_series(i.indnkeyatts + 1, i.indnatts) AS k
                     ORDER BY k
                 ) AS include_columns,
-                am.amname AS using,
                 indisunique AS unique,
                 indisprimary AS primary,
                 indisvalid AS valid,
@@ -395,8 +394,6 @@ export class IndexHealthCalc {
                 pg_class t ON t.oid = i.indrelid
             INNER JOIN
                 pg_class ix ON ix.oid = i.indexrelid
-            INNER JOIN
-                pg_am am ON am.oid = ix.relam
             LEFT JOIN
                 pg_stat_user_indexes ui ON ui.indexrelid = i.indexrelid
             WHERE

@@ -196,6 +196,24 @@ describeWithPostgres('database health with a real database', (postgres) => {
     expect(report).not.toContain("Index 'idx_dup_r_s'");
   });
 
+  test('does not report a partial index as covered by a wider index without its predicate', async () => {
+    const report = await duplicateReport('a int, b int, c int', [
+      'CREATE INDEX idx_dup_wide ON test_dup_idx (a, b)',
+      'CREATE INDEX idx_dup_partial ON test_dup_idx (a) WHERE c = 1',
+    ]);
+
+    expect(report).not.toContain("on table 'test_dup_idx'");
+  });
+
+  test('does not report a hash index as covered by a btree index on the same column', async () => {
+    const report = await duplicateReport('a int, b int', [
+      'CREATE INDEX idx_dup_btree ON test_dup_idx (a, b)',
+      'CREATE INDEX idx_dup_hash ON test_dup_idx USING hash (a)',
+    ]);
+
+    expect(report).not.toContain("on table 'test_dup_idx'");
+  });
+
   test('does not report indexes on one column with another operator class or ordering', async () => {
     const report = await duplicateReport('t text', [
       'CREATE INDEX idx_dup_plain ON test_dup_idx (t)',

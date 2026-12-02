@@ -1,5 +1,21 @@
 # Changelog
 
+## [1.1.0](https://github.com/zaggino/postgres-mcp/compare/v1.0.0...v1.1.0) (2026-12-02)
+
+
+### Features
+
+* **sql:** check casts and trusted owners in restricted mode ([#55](https://github.com/zaggino/postgres-mcp/issues/55)) ([73f35b2](https://github.com/zaggino/postgres-mcp/commit/73f35b203d027c1239beafc386acbc262c15595a))
+
+
+### Bug Fixes
+
+* **health:** read index columns from the catalog instead of splitting the definition ([#57](https://github.com/zaggino/postgres-mcp/issues/57)) ([50ce709](https://github.com/zaggino/postgres-mcp/commit/50ce7099007456f8425876e00c8f49db60ed2b28))
+* **index:** make the advisor's greedy pick independent of candidate order ([#52](https://github.com/zaggino/postgres-mcp/issues/52)) ([df83c2c](https://github.com/zaggino/postgres-mcp/commit/df83c2c8460a2fb2a049d6cb805a3082e938c598))
+* **index:** order advisor candidate columns by equality, other filters, then sort columns ([#53](https://github.com/zaggino/postgres-mcp/issues/53)) ([15690c1](https://github.com/zaggino/postgres-mcp/commit/15690c177cbffca98d466c0630264e785c15f9d8))
+* **sql:** reset session state on pooled connections after every call ([#50](https://github.com/zaggino/postgres-mcp/issues/50)) ([e376d6e](https://github.com/zaggino/postgres-mcp/commit/e376d6ecb3bcbc9232430bb7d12d344e81ea7ce0))
+* **sql:** tighten restricted-mode allowlists and test PostgreSQL 18 and 19 ([#54](https://github.com/zaggino/postgres-mcp/issues/54)) ([ca6ef58](https://github.com/zaggino/postgres-mcp/commit/ca6ef5895b0bb2db7e0df842669ee87fb19f14b7))
+
 ## 1.0.0 (2026-11-30)
 
 

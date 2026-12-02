@@ -59,21 +59,24 @@ function holdsColumns(holder: IndexInfo, columns: readonly string[]): boolean {
   return columns.every((column) => holder.columns.includes(column) || holder.include.includes(column));
 }
 
-function coversAsDuplicate(covering: IndexInfo, index: IndexInfo): boolean {
-  const covers =
+function covers(covering: IndexInfo, index: IndexInfo): boolean {
+  return (
     covering.valid &&
     covering.name !== index.name &&
     startsWith(covering.columns, index.columns) &&
     startsWith(covering.keyOptions, index.keyOptions) &&
     holdsColumns(covering, index.include) &&
     covering.using === index.using &&
-    covering.predicate === index.predicate;
-  if (!covers) {
-    return false;
-  }
-  // Two indexes that cover each other: report only one of them.
-  const mutual = sameList(covering.columns, index.columns) && holdsColumns(index, covering.include);
-  return !mutual || index.name > covering.name || covering.primary || covering.unique;
+    covering.predicate === index.predicate
+  );
+}
+
+/** Whether `covering` makes `index` unneeded; of two indexes that cover each other, only one is reported. */
+function coversAsDuplicate(covering: IndexInfo, index: IndexInfo): boolean {
+  return (
+    covers(covering, index) &&
+    (!covers(index, covering) || index.name > covering.name || covering.primary || covering.unique)
+  );
 }
 
 function bytesToMb(bytes: number): number {

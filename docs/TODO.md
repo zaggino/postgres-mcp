@@ -34,12 +34,9 @@ The `main` environment that `.github/workflows/release-please.yml` publishes fro
 
 `oxlint.config.ts` switches off `typescript/promise-function-async` (50 findings) and `typescript/strict-boolean-expressions` (40) because some of their fixes change behaviour.
 
-Of the `promise-function-async` findings, 24 are in `tests/`, and most of the rest are one-line delegations or the tool callbacks in `src/server.ts`, which can be marked `async` mechanically. About ten need judgement, because marking them `async` turns a synchronous throw into a rejection: `SafeSqlDriver.executeParamQuery` (`src/sql/safe-sql.ts`), `poolConnect` (`src/sql/sql-driver.ts`), and the methods with default parameters in `src/index/presentation.ts` and `src/database-health/buffer-health-calc.ts`.
+Of the `promise-function-async` findings, 24 are in `tests/`, and most of the rest are one-line delegations or the tool callbacks in `src/server.ts`, which can be marked `async` mechanically. About ten need judgement, because marking them `async` turns a synchronous throw into a rejection: `SafeSqlDriver.executeParamQuery` (`src/sql/safe-sql.ts`), `poolConnect` (`src/sql/sql-driver.ts`), and the methods with default parameters in `src/database-health/buffer-health-calc.ts`.
 
-Replacing a truthiness check on a nullable string or boolean changes which values pass, for example `""`. Triage these five first, because they are not that case:
-
-- `!this.timeout` in `src/sql/safe-sql.ts`, where `0` means no timeout.
-- `any` values in conditionals in `src/database-health/index-health-calc.ts`, `src/index/dta-calc.ts`, `src/index/index-opt-base.ts` and `src/tools/objects.ts`.
+Replacing a truthiness check on a nullable string or boolean changes which values pass, for example `""`.
 
 Go through the findings, keep the current behaviour unless a change is intended, and switch the rules back on.
 
@@ -61,7 +58,7 @@ Discovery of the databases on a config `servers` entry builds each database URI 
 
 ## 2026-11-26 · Minor · Refactor · `SqlExecutor.pool` exists only to key the version cache
 
-`getPostgresVersion` in `src/sql/extension-utils.ts` keys its cache by `sqlDriver.pool ?? sqlDriver`, because `DatabaseRegistry.use` builds a new driver on every call; that put an optional `pool` member on `SqlExecutor` with pass-through getters on `SafeSqlDriver` and `SqlDriver`, and the key of an `engineUrl` driver changes between the read and the write. Each call's driver now carries that call's abort signal, so one driver per connection no longer works. Key the cache by the `DbConnPool` (or `IdlePool`) the driver was built on, and remove `pool` from the interface.
+`getPostgresVersion` in `src/sql/extension-utils.ts` and the array-type cache in `src/sql/array-types.ts` key their caches by `poolCacheKey` (`executor.pool ?? executor`, `src/sql/sql-driver.ts`), because `DatabaseRegistry.use` builds a new driver on every call; that put an optional `pool` member on `SqlExecutor` with pass-through getters on `SafeSqlDriver` and `SqlDriver`, and the key of an `engineUrl` driver changes between the read and the write. Each call's driver now carries that call's abort signal, so one driver per connection no longer works. Key the cache by the `DbConnPool` (or `IdlePool`) the driver was built on, and remove `pool` from the interface.
 
 ## 2026-11-26 · Minor · Refactor · Pool retirement is tracked in two places
 
@@ -97,11 +94,11 @@ The port is covered: `tests/unit/list-databases.test.ts` labels a `:5433` server
 
 ## 2026-11-27 · Minor · Tests · Gaps in the cancellation and statement-timeout tests
 
-Untested: `cancel_query` in one session cannot list or cancel another session's calls; an explicit `statementTimeoutSeconds: 0` in restricted mode sends no `SET statement_timeout`; `--statement-timeout` reaches the registry and the server instructions through `main` (the config tests stop at `resolveConfig`).
+Untested: `cancel_query` in one session cannot list or cancel another session's calls; `--statement-timeout` reaches the registry and the server instructions through `main` (the config tests stop at `resolveConfig`).
 
 ## 2026-11-27 · Minor · Refactor · Split `src/sql/sql-driver.ts`
 
-`src/sql/sql-driver.ts` is about 670 lines and holds six concerns: password masking (`obfuscatePassword`, `maskError`), the error classes and their classifier, the pg adapter with the CancelRequest wire protocol (`pgPool`, `sendCancelRequest`, `poolConfig`, `customTypes`, the pool constants), the per-call transaction runner (`executeWithClient`), `DbConnPool` and `SqlDriver`. `src/sql/connection-queue.ts` also imports its types from it while it imports `queuedPool` back. Move `PoolLike`/`ClientLike` and the pg adapter into `src/sql/pg-pool.ts` and the masking into its own module.
+`src/sql/sql-driver.ts` is about 880 lines and holds six concerns: password masking (`obfuscatePassword`, `maskError`), the error classes and their classifier, the pg adapter with the CancelRequest wire protocol (`pgPool`, `sendCancelRequest`, `poolConfig`, the pool constants), the per-call transaction runner (`executeWithClient`), `DbConnPool` and `SqlDriver`. `src/sql/connection-queue.ts` also imports its types from it while it imports `queuedPool` back. Move `PoolLike`/`ClientLike` and the pg adapter into `src/sql/pg-pool.ts` and the masking into its own module.
 
 ## 2026-11-27 · Minor · Refactor · Each tool is split between `src/server.ts` and `src/tools/`
 
@@ -117,7 +114,7 @@ Untested: `cancel_query` in one session cannot list or cancel another session's 
 
 ## 2026-11-27 · Minor · Refactor · Some stderr lines have no level prefix
 
-About 30 `logLine` calls in `src/` (the SQL driver, index advisor, bind parameters, explain, health, top queries, extension utilities, the registry's idle-pool close and the fatal error in `src/index.ts`) write unprefixed lines, while the rest use `log(level, ...)` with an `INFO:`/`WARNING:`/`ERROR:` prefix. Stderr mixes both styles and the severity of the unprefixed lines is lost. Move them to `log(level, ...)` with the right level. The CLI usage error in `src/cli.ts` stays unprefixed; if it is the only caller left, keep `logLine` for it alone.
+About 16 `logLine` calls in `src/` (the SQL driver, index advisor, explain, the registry's idle-pool close and the fatal error in `src/index.ts`) write unprefixed lines, while the rest use `log(level, ...)` with an `INFO:`/`WARNING:`/`ERROR:` prefix. Stderr mixes both styles and the severity of the unprefixed lines is lost. Move them to `log(level, ...)` with the right level. The CLI usage error in `src/cli.ts` stays unprefixed; if it is the only caller left, keep `logLine` for it alone.
 
 ## 2026-11-27 · Minor · Refactor · Replace the Python-imitating helpers
 
@@ -125,7 +122,7 @@ Several helpers exist only to reproduce Python's output or semantics: `pyTypeNam
 
 ## 2026-11-27 · Minor · Docs · Code comments cite upstream as the reason for behaviour
 
-About 34 lines in `src/` and 6 in `tests/` that mention upstream or Python, and two reasons in `oxlint.config.ts`, give upstream as the reason for a behaviour: inline lint-disable reasons ("as upstream does", "mirrors upstream"), doc comments such as the one on `logLine` in `src/log.ts`, and test names such as "lists the eleven tools in upstream order". Since upstream is no longer a specification (`AGENTS.md`, "Upstream is a reference"), they read as constraints that no longer exist. Sweep them in one change: reword each one to give the real reason, or turn it into a TODO entry where the behaviour itself should change.
+About 12 lines in `src/` and 5 in `tests/` that mention upstream or Python, and two reasons in `oxlint.config.ts`, give upstream as the reason for a behaviour: inline lint-disable reasons ("as upstream does"), doc comments such as the one on `logLine` in `src/log.ts`, and test names such as "lists the eleven tools in upstream order". Since upstream is no longer a specification (`AGENTS.md`, "Upstream is a reference"), they read as constraints that no longer exist. Sweep them in one change: reword each one to give the real reason, or turn it into a TODO entry where the behaviour itself should change.
 
 ## 2026-11-28 · Minor · Refactor · Tuples and forwarding classes in the advisor and explain code
 
@@ -167,7 +164,7 @@ In unrestricted mode, SQL that ends its own transaction (`COMMIT; SELECT ...`) h
 
 ## 2026-11-29 · Minor · Refactor · One transaction primitive on SqlExecutor
 
-`executeTable`'s `transform` (`TableOptions` in `src/sql/sql-driver.ts`) is a one-caller hook for "run more queries in the call's transaction". A `SqlExecutor.transaction(fn, forceReadonly?, options?)` that hands `fn` the client-bound executor (wrapped in a `SafeSqlDriver` in restricted mode) would make `executeResultSet`/`executeTable` one-liners over it, let `execute_sql` call `decodeArrayColumns` itself, and remove `TableOptions`. The call's own statement would then be validated after `BEGIN` too (the transform's queries already are). The positional `forceReadonly` argument can go at the same time: `SafeSqlDriver` and `ClientExecutor` ignore it, read-only tools get a read-only `SqlDriver` through `registry.use(..., { readOnly })`, and no production caller passes `true`.
+`executeTable`'s `transform` (`TableOptions` in `src/sql/sql-driver.ts`) is a one-caller hook for "run more queries in the call's transaction". A `SqlExecutor.transaction(fn, forceReadonly?, options?)` that hands `fn` the client-bound executor (wrapped in a `SafeSqlDriver` in restricted mode) would make `executeResultSet`/`executeTable` one-liners over it, let `execute_sql` call `decodeArrayColumns` itself, and remove `TableOptions`. The call's own statement would then be validated after `BEGIN` too (the transform's queries already are). The positional `forceReadonly` argument can go at the same time: `SafeSqlDriver` and `ClientExecutor` ignore it, read-only tools get a read-only `SqlDriver` through `registry.use(..., { readOnly })`, and the only production caller that passes `true` is `SafeSqlDriver` to its inner driver (`src/sql/safe-sql.ts`), where every restricted-mode tool is already read-only.
 
 ## 2026-11-29 · Minor · Refactor · Transform failures are classified by error identity
 

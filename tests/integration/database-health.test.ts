@@ -1,7 +1,8 @@
 import { afterEach, beforeEach, expect, test } from 'vitest';
 
 import { DatabaseHealthTool } from '../../src/database-health/database-health.ts';
-import { queryRows } from '../../src/sql/safe-sql.ts';
+import { IndexHealthCalc } from '../../src/database-health/index-health-calc.ts';
+import { SafeSqlDriver, queryRows } from '../../src/sql/safe-sql.ts';
 import { SqlDriver } from '../../src/sql/sql-driver.ts';
 import { describeWithPostgres } from '../support/postgres.ts';
 
@@ -148,6 +149,35 @@ describeWithPostgres('database health with a real database', (postgres) => {
     expect(healthReport).toContain('idx_orders_customer_dup');
     // Each check reports a failure on its own line; against a real database none should fail.
     expect(healthReport).not.toContain(': Error:');
+  });
+
+  test('reports an index covered by one with more key or INCLUDE columns, and none indexed with another operator class', async () => {
+    try {
+      for (const statement of [
+        'CREATE TABLE test_dup_idx (a int, b int, c int, x int, y int, t text)',
+        'CREATE INDEX idx_dup_partial_wide ON test_dup_idx (a, b) WHERE c IN (1, 2)',
+        'CREATE INDEX idx_dup_partial_narrow ON test_dup_idx (a) WHERE c IN (1, 2)',
+        'CREATE INDEX idx_dup_plain ON test_dup_idx (x)',
+        'CREATE INDEX idx_dup_with_include ON test_dup_idx (x) INCLUDE (y)',
+        'CREATE INDEX idx_dup_text ON test_dup_idx (t)',
+        'CREATE INDEX idx_dup_text_pattern ON test_dup_idx (t text_pattern_ops)',
+      ]) {
+        await queryRows(sqlDriver, statement);
+      }
+
+      const report = await new IndexHealthCalc(new SafeSqlDriver(sqlDriver, [])).duplicateIndexCheck();
+
+      expect(report).toContain(
+        "Index 'idx_dup_partial_narrow' on table 'test_dup_idx' is covered by index 'idx_dup_partial_wide'"
+      );
+      expect(report).toContain(
+        "Index 'idx_dup_plain' on table 'test_dup_idx' is covered by index 'idx_dup_with_include'"
+      );
+      expect(report).not.toContain("Index 'idx_dup_with_include'");
+      expect(report).not.toContain("Index 'idx_dup_text");
+    } finally {
+      await queryRows(sqlDriver, 'DROP TABLE IF EXISTS test_dup_idx');
+    }
   });
 
   test('reports a smallint sequence near its maximum next to a never-used sequence', async () => {

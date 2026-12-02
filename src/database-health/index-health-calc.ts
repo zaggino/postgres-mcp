@@ -4,15 +4,22 @@ import { SafeSqlDriver, queryRows } from '../sql/safe-sql.ts';
 import type { Row } from '../sql/sql-driver.ts';
 
 interface IndexInfo {
+  /** The key columns: each one's column name or expression as `pg_get_indexdef` renders it. */
   columns: string[];
-  indexprs: string | null;
-  indpred: string | null;
+  /** The INCLUDE columns. */
+  include: string[];
+  /**
+   * For each key column, the OIDs of its operator class and collation and its ordering flags. An operator class belongs
+   * to one access method, so equal options also mean the same access method.
+   */
+  keyOptions: string[];
   name: string;
+  /** The WHERE predicate of a partial index, deparsed. */
+  predicate: string | null;
   primary: boolean;
   schema: string;
   table: string;
   unique: boolean;
-  using: string;
   valid: boolean;
 }
 
@@ -22,7 +29,6 @@ interface DuplicateIndex {
 }
 
 const BYTES_PER_MB = 1024 * 1024;
-const QUOTES_AT_ENDS = /^"+|"+$/gu;
 
 function compareStrings(a: string, b: string): number {
   if (a < b) {
@@ -46,24 +52,31 @@ function sameList(a: readonly string[], b: readonly string[]): boolean {
   return a.length === b.length && a.every((value, i) => value === b[i]);
 }
 
-/** Whether the columns of an index start with all of `columns`. */
-function indexCovers(indexedColumns: readonly string[], columns: readonly string[]): boolean {
-  return sameList(indexedColumns.slice(0, columns.length), columns);
+function startsWith(list: readonly string[], prefix: readonly string[]): boolean {
+  return sameList(list.slice(0, prefix.length), prefix);
 }
 
-function coversAsDuplicate(covering: IndexInfo, index: IndexInfo): boolean {
-  const covers =
+/** Whether each of `columns` is a key or INCLUDE column of `holder`. */
+function holdsColumns(holder: IndexInfo, columns: readonly string[]): boolean {
+  return columns.every((column) => holder.columns.includes(column) || holder.include.includes(column));
+}
+
+function covers(covering: IndexInfo, index: IndexInfo): boolean {
+  return (
     covering.valid &&
     covering.name !== index.name &&
-    indexCovers(covering.columns, index.columns) &&
-    covering.using === index.using &&
-    covering.indexprs === index.indexprs &&
-    covering.indpred === index.indpred;
-  if (!covers) {
-    return false;
-  }
+    startsWith(covering.columns, index.columns) &&
+    startsWith(covering.keyOptions, index.keyOptions) &&
+    holdsColumns(covering, index.include) &&
+    covering.predicate === index.predicate
+  );
+}
+
+/** Whether `covering` makes `index` unneeded; of two indexes that cover each other, only one is reported. */
+function coversAsDuplicate(covering: IndexInfo, index: IndexInfo): boolean {
   return (
-    !sameList(covering.columns, index.columns) || index.name > covering.name || covering.primary || covering.unique
+    covers(covering, index) &&
+    (!covers(index, covering) || index.name > covering.name || covering.primary || covering.unique)
   );
 }
 
@@ -72,23 +85,17 @@ function bytesToMb(bytes: number): number {
 }
 
 function toIndexInfo(row: Row): IndexInfo {
-  // Unquote column names
-  const columns = cell
-    .text(row, 'columns')
-    .replace(') WHERE (', ' WHERE ')
-    .split(', ')
-    .map((col) => col.replaceAll(QUOTES_AT_ENDS, ''));
   return {
     schema: cell.text(row, 'schema'),
     table: cell.text(row, 'table'),
     name: cell.text(row, 'name'),
-    columns,
-    using: cell.text(row, 'using'),
+    columns: cell.textArray(row, 'columns'),
+    include: cell.textArray(row, 'include_columns'),
+    keyOptions: cell.textArray(row, 'key_options'),
     unique: cell.boolean(row, 'unique'),
     primary: cell.boolean(row, 'primary'),
     valid: cell.boolean(row, 'valid'),
-    indexprs: cell.nullableText(row, 'indexprs'),
-    indpred: cell.nullableText(row, 'indpred'),
+    predicate: cell.nullableText(row, 'predicate'),
   };
 }
 
@@ -362,14 +369,25 @@ export class IndexHealthCalc {
                 schemaname AS schema,
                 t.relname AS table,
                 ix.relname AS name,
-                regexp_replace(pg_get_indexdef(i.indexrelid), '^[^\\(]*\\((.*)\\)$', '\\1') AS columns,
-                regexp_replace(pg_get_indexdef(i.indexrelid), '.* USING ([^ ]*) \\(.*', '\\1') AS using,
+                ARRAY(
+                    SELECT pg_get_indexdef(i.indexrelid, k, true)
+                    FROM generate_series(1, i.indnkeyatts) AS k
+                    ORDER BY k
+                ) AS columns,
+                ARRAY(
+                    SELECT concat_ws(' ', i.indclass[k - 1], i.indcollation[k - 1], i.indoption[k - 1])
+                    FROM generate_series(1, i.indnkeyatts) AS k
+                    ORDER BY k
+                ) AS key_options,
+                ARRAY(
+                    SELECT pg_get_indexdef(i.indexrelid, k, true)
+                    FROM generate_series(i.indnkeyatts + 1, i.indnatts) AS k
+                    ORDER BY k
+                ) AS include_columns,
                 indisunique AS unique,
                 indisprimary AS primary,
                 indisvalid AS valid,
-                indexprs::text,
-                indpred::text,
-                pg_get_indexdef(i.indexrelid) AS definition
+                pg_get_expr(i.indpred, i.indrelid) AS predicate
             FROM
                 pg_index i
             INNER JOIN

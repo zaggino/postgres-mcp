@@ -56,7 +56,7 @@ Discovery of the databases on a config `servers` entry builds each database URI 
 
 `configServer` in `src/config.ts` checks a server `uri` only when it has no `${VAR}`, so `#discoverSource` in `src/database-registry.ts` checks it again after expansion on every discovery run, and `config.ts` imports `isPostgresUrl` and `NOT_A_POSTGRES_URL` from the registry for that. Validate once in `config.ts` after expansion (a fatal `CliError` for a literal URI, a `{ error }` spec for an expanded one), seed `SourceState.error` and the source pool in the registry constructor, and drop the re-check, the lazy pool creation inside the `try` and the dead `'error' in source.uri` ternary in `list()`.
 
-## 2026-11-26 · Minor · Refactor · `SqlExecutor.pool` exists only to key the version cache
+## 2026-11-26 · Minor · Refactor · `SqlExecutor.pool` exists only to key per-pool caches
 
 `getPostgresVersion` in `src/sql/extension-utils.ts` and the array-type cache in `src/sql/array-types.ts` key their caches by `poolCacheKey` (`executor.pool ?? executor`, `src/sql/sql-driver.ts`), because `DatabaseRegistry.use` builds a new driver on every call; that put an optional `pool` member on `SqlExecutor` with pass-through getters on `SafeSqlDriver` and `SqlDriver`, and the key of an `engineUrl` driver changes between the read and the write. Each call's driver now carries that call's abort signal, so one driver per connection no longer works. Key the cache by the `DbConnPool` (or `IdlePool`) the driver was built on, and remove `pool` from the interface.
 

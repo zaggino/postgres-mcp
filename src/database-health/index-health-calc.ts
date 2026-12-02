@@ -4,13 +4,12 @@ import { SafeSqlDriver, queryRows } from '../sql/safe-sql.ts';
 import type { Row } from '../sql/sql-driver.ts';
 
 interface IndexInfo {
-  /**
-   * The key columns: each one's column name or expression as `pg_get_indexdef` renders it, followed by the OIDs of its
-   * operator class and collation and its ordering flags, so two keys are equal only when they index the same way.
-   */
+  /** The key columns: each one's column name or expression as `pg_get_indexdef` renders it. */
   columns: string[];
   /** The INCLUDE columns. */
   include: string[];
+  /** For each key column, the OIDs of its operator class and collation and its ordering flags. */
+  keyOptions: string[];
   name: string;
   /** The WHERE predicate of a partial index, deparsed. */
   predicate: string | null;
@@ -51,29 +50,29 @@ function sameList(a: readonly string[], b: readonly string[]): boolean {
   return a.length === b.length && a.every((value, i) => value === b[i]);
 }
 
-/** Whether the columns of an index start with all of `columns`. */
-function indexCovers(indexedColumns: readonly string[], columns: readonly string[]): boolean {
-  return sameList(indexedColumns.slice(0, columns.length), columns);
+function startsWith(list: readonly string[], prefix: readonly string[]): boolean {
+  return sameList(list.slice(0, prefix.length), prefix);
 }
 
-/** Whether every INCLUDE column of `index` is a key or INCLUDE column of `covering`. */
-function holdsIncludes(covering: IndexInfo, index: IndexInfo): boolean {
-  return index.include.every((column) => covering.columns.includes(column) || covering.include.includes(column));
+/** Whether each of `columns` is a key or INCLUDE column of `holder`. */
+function holdsColumns(holder: IndexInfo, columns: readonly string[]): boolean {
+  return columns.every((column) => holder.columns.includes(column) || holder.include.includes(column));
 }
 
 function coversAsDuplicate(covering: IndexInfo, index: IndexInfo): boolean {
   const covers =
     covering.valid &&
     covering.name !== index.name &&
-    indexCovers(covering.columns, index.columns) &&
-    holdsIncludes(covering, index) &&
+    startsWith(covering.columns, index.columns) &&
+    startsWith(covering.keyOptions, index.keyOptions) &&
+    holdsColumns(covering, index.include) &&
     covering.using === index.using &&
     covering.predicate === index.predicate;
   if (!covers) {
     return false;
   }
   // Two indexes that cover each other: report only one of them.
-  const mutual = sameList(covering.columns, index.columns) && holdsIncludes(index, covering);
+  const mutual = sameList(covering.columns, index.columns) && holdsColumns(index, covering.include);
   return !mutual || index.name > covering.name || covering.primary || covering.unique;
 }
 
@@ -88,6 +87,7 @@ function toIndexInfo(row: Row): IndexInfo {
     name: cell.text(row, 'name'),
     columns: cell.textArray(row, 'columns'),
     include: cell.textArray(row, 'include_columns'),
+    keyOptions: cell.textArray(row, 'key_options'),
     using: cell.text(row, 'using'),
     unique: cell.boolean(row, 'unique'),
     primary: cell.boolean(row, 'primary'),
@@ -367,33 +367,33 @@ export class IndexHealthCalc {
                 t.relname AS table,
                 ix.relname AS name,
                 ARRAY(
-                    SELECT concat_ws(
-                        ' ',
-                        pg_get_indexdef(i.indexrelid, k, true),
-                        i.indclass[k - 1],
-                        i.indcollation[k - 1],
-                        i.indoption[k - 1]
-                    )
+                    SELECT pg_get_indexdef(i.indexrelid, k, true)
                     FROM generate_series(1, i.indnkeyatts) AS k
                     ORDER BY k
                 ) AS columns,
+                ARRAY(
+                    SELECT concat_ws(' ', i.indclass[k - 1], i.indcollation[k - 1], i.indoption[k - 1])
+                    FROM generate_series(1, i.indnkeyatts) AS k
+                    ORDER BY k
+                ) AS key_options,
                 ARRAY(
                     SELECT pg_get_indexdef(i.indexrelid, k, true)
                     FROM generate_series(i.indnkeyatts + 1, i.indnatts) AS k
                     ORDER BY k
                 ) AS include_columns,
-                regexp_replace(pg_get_indexdef(i.indexrelid), '.* USING ([^ ]*) \\(.*', '\\1') AS using,
+                am.amname AS using,
                 indisunique AS unique,
                 indisprimary AS primary,
                 indisvalid AS valid,
-                pg_get_expr(i.indpred, i.indrelid) AS predicate,
-                pg_get_indexdef(i.indexrelid) AS definition
+                pg_get_expr(i.indpred, i.indrelid) AS predicate
             FROM
                 pg_index i
             INNER JOIN
                 pg_class t ON t.oid = i.indrelid
             INNER JOIN
                 pg_class ix ON ix.oid = i.indexrelid
+            INNER JOIN
+                pg_am am ON am.oid = ix.relam
             LEFT JOIN
                 pg_stat_user_indexes ui ON ui.indexrelid = i.indexrelid
             WHERE

@@ -20,18 +20,26 @@ function toRecord(columns: ReadonlyMap<string, ReadonlySet<string>>): Record<str
 }
 
 /** The column usage of a statement, with unqualified columns placed through `catalog`. */
-async function usageOf(sql: string, catalog: Record<string, string[]> = {}): Promise<ColumnUsage> {
+async function usageOf(
+  sql: string,
+  catalog: Record<string, string[]> = {},
+  canonical: Record<string, string> = {}
+): Promise<ColumnUsage> {
   const { stmts } = await parseSql(sql);
   const stmt = AstNode.from(stmts[0]?.stmt);
   if (!stmt) {
     throw new Error(`no statement in ${sql}`);
   }
-  return await collectColumns(stmt, new CatalogColumns(catalogExecutor(catalog)));
+  return await collectColumns(stmt, new CatalogColumns(catalogExecutor(catalog, undefined, canonical)));
 }
 
 /** The used and condition columns of a statement, sorted by column name. */
-async function columnsOf(sql: string, catalog: Record<string, string[]> = {}): Promise<Columns> {
-  const usage = await usageOf(sql, catalog);
+async function columnsOf(
+  sql: string,
+  catalog: Record<string, string[]> = {},
+  canonical: Record<string, string> = {}
+): Promise<Columns> {
+  const usage = await usageOf(sql, catalog, canonical);
   return { used: toRecord(usage.used), conditions: toRecord(usage.conditions) };
 }
 
@@ -328,4 +336,34 @@ test('an ORDER BY position after a composite expansion credits no column', async
   });
 
   expect(conditions).toEqual({});
+});
+
+test('same-named tables in two schemas stay apart', async () => {
+  await expect(
+    columnsOf('SELECT a.x FROM s1.items a JOIN s2.items b ON a.id = b.id WHERE b.y = 1', {
+      's1.items': ['x', 'id'],
+      's2.items': ['id', 'y'],
+    })
+  ).resolves.toEqual({
+    used: { 's1.items': ['id', 'x'], 's2.items': ['id', 'y'] },
+    conditions: { 's1.items': ['id'], 's2.items': ['id', 'y'] },
+  });
+});
+
+test('a three-part column reference is credited to its schema-qualified table', async () => {
+  const { used } = await columnsOf('SELECT s2.items.y FROM s2.items WHERE s2.items.id = 1', {
+    's2.items': ['id', 'y'],
+  });
+
+  expect(used).toEqual({ 's2.items': ['id', 'y'] });
+});
+
+test('a schema-qualified table that is on the search path is keyed by its bare canonical name', async () => {
+  const { used } = await columnsOf(
+    "SELECT o.id FROM public.orders o WHERE o.status = 'x'",
+    { 'public.orders': ['id', 'status'] },
+    { 'public.orders': 'orders' }
+  );
+
+  expect(used).toEqual({ orders: ['id', 'status'] });
 });

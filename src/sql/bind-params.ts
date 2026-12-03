@@ -424,20 +424,19 @@ function spliceParams(text: string, replacements: ReadonlyMap<number, Sql>): str
   return text.replaceAll(PARAM_PATTERN, (param: string, offset: number) => replacements.get(offset) ?? param);
 }
 
+/** The table parameter is a canonical key: SQL name text that to_regclass accepts; schema and table are matched, never the bare name. */
 const STATS_QUERY = `
-            SELECT
-                udt_schema as type_schema,
-                udt_name as type_name,
-                most_common_vals as common_vals,
-                most_common_freqs as common_freqs,
-                histogram_bounds
-            FROM pg_stats
-            JOIN information_schema.columns
-                ON pg_stats.schemaname = information_schema.columns.table_schema
-                AND pg_stats.tablename = information_schema.columns.table_name
-                AND pg_stats.attname = information_schema.columns.column_name
-            WHERE pg_stats.tablename = {}
-            AND pg_stats.attname = {}
+            SELECT col.udt_schema AS type_schema,
+                   col.udt_name AS type_name,
+                   s.most_common_vals AS common_vals,
+                   s.most_common_freqs AS common_freqs,
+                   s.histogram_bounds
+            FROM pg_catalog.pg_class c
+            JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+            JOIN pg_catalog.pg_stats s ON s.schemaname = n.nspname AND s.tablename = c.relname
+            JOIN information_schema.columns col
+              ON col.table_schema = s.schemaname AND col.table_name = s.tablename AND col.column_name = s.attname
+            WHERE c.oid = pg_catalog.to_regclass({}) AND s.attname = {}
             `;
 
 /** Replaces parameter placeholders with values based on column statistics. */
@@ -614,7 +613,13 @@ export class SqlBindParams {
       aliasVisitor.visit(stmt);
       return {
         tableColumns: await this.extractStmtColumns(stmt),
-        aliases: new Map([...aliasVisitor.aliases].map(([alias, table]) => [alias.toLowerCase(), table])),
+        // tableColumns is keyed by canonical names, so the alias targets are mapped to them
+        aliases: new Map(
+          [...aliasVisitor.aliases].map(([alias, table]) => [
+            alias.toLowerCase(),
+            this.catalogColumns.canonicalName(table),
+          ])
+        ),
       };
     } catch {
       log('WARNING', 'Error extracting columns from query');

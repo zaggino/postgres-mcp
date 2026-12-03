@@ -10,7 +10,6 @@ import * as cell from '../sql/cells.ts';
 import { TableAliasVisitor } from '../sql/column-collector.ts';
 import { readPgStatStatements, requireHypopg } from '../sql/extension-utils.ts';
 import { IndexDefinition } from '../sql/index-definition.ts';
-import { identifier } from '../sql/literal.ts';
 import { AstNode, parseSql } from '../sql/pg-ast.ts';
 import type { SqlExecutor } from '../sql/safe-sql.ts';
 import { SafeSqlDriver, queryRows } from '../sql/safe-sql.ts';
@@ -442,11 +441,14 @@ export abstract class IndexTuningBase {
       return cached;
     }
 
+    // The table is a canonical key (SQL name text that to_regclass accepts), so the stats are matched on schema and table.
     const statsQuery = `
-          SELECT COALESCE(SUM(avg_width), 0) AS total_width,
-                 COALESCE(SUM(n_distinct), 0) AS total_distinct
-          FROM pg_stats
-          WHERE tablename = {} AND attname = ANY({})
+          SELECT COALESCE(SUM(s.avg_width), 0) AS total_width,
+                 COALESCE(SUM(s.n_distinct), 0) AS total_distinct
+          FROM pg_catalog.pg_class c
+          JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+          JOIN pg_catalog.pg_stats s ON s.schemaname = n.nspname AND s.tablename = c.relname
+          WHERE c.oid = pg_catalog.to_regclass({}) AND s.attname = ANY({})
           `;
     const result = await SafeSqlDriver.executeParamQuery(this.sqlDriver, statsQuery, [table, columns]);
     // An aggregate without GROUP BY always returns one row
@@ -549,9 +551,9 @@ export abstract class IndexTuningBase {
 
     let size: number;
     try {
-      // to_regclass takes the quoted identifier as text and gives NULL for a missing table.
+      // The table is a canonical key, SQL name text that to_regclass takes as it is; it gives NULL for a missing table.
       const query = 'SELECT pg_total_relation_size(to_regclass({})) AS rel_size';
-      const result = await SafeSqlDriver.executeParamQuery(this.sqlDriver, query, [identifier(table).toSql()]);
+      const result = await SafeSqlDriver.executeParamQuery(this.sqlDriver, query, [table]);
 
       const relSize = cell.nullableInteger(cell.single(result), 'rel_size');
       size = relSize ?? (await this.estimateTableSize(table));
@@ -566,9 +568,9 @@ export abstract class IndexTuningBase {
   /** Estimate the size of a table if we can't get it from the database. */
   async estimateTableSize(table: string): Promise<number> {
     try {
-      const result = await SafeSqlDriver.executeParamQuery(this.sqlDriver, 'SELECT count(*) as row_count FROM {}', [
-        identifier(table),
-      ]);
+      // The table is a canonical key, SQL name text inlined as a relation name (not through `{}` placeholders, which a
+      // quoted name could contain); restricted mode validates the statement anyway.
+      const result = await queryRows(this.sqlDriver, `SELECT count(*) AS row_count FROM ${table}`);
       const rowCount = cell.integer(cell.single(result), 'row_count');
       // Rough estimate: assume 1KB per row
       return rowCount * 1024;

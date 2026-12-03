@@ -1,6 +1,7 @@
 import { beforeAll, expect, test, vi } from 'vitest';
 
 import { ExplainPlanArtifact } from '../../../src/artifacts.ts';
+import type { ExistingIndex } from '../../../src/index/dta-calc.ts';
 import { DatabaseTuningAdvisor } from '../../../src/index/dta-calc.ts';
 import type { IndexConfiguration, QueryWeight } from '../../../src/index/index-opt-base.ts';
 import { IndexRecommendation, IndexTuningBase } from '../../../src/index/index-opt-base.ts';
@@ -155,7 +156,7 @@ test('generate candidates creates single-column candidates', async () => {
   const dta = createAdvisor(driver);
 
   const queries = [await queryWeight("SELECT * FROM users WHERE name = 'Alice'")];
-  const candidates = await dta.generateCandidates(queries, new Set());
+  const candidates = await dta.generateCandidates(queries, []);
 
   expect(tableColumns(candidates)).toContainEqual(['users', ['name']]);
 });
@@ -172,7 +173,7 @@ async function usersCandidates(...queries: string[]): Promise<(string | string[]
   });
   const dta = createAdvisor(createDriver(sequential([rows(...CATALOG.users.map(column))])));
   const weights = await Promise.all(queries.map(queryWeight));
-  return tableColumns(await dta.generateCandidates(weights, new Set()));
+  return tableColumns(await dta.generateCandidates(weights, []));
 }
 
 test('generate candidates puts filter columns before ORDER BY-only columns', async () => {
@@ -231,7 +232,7 @@ test('analyze workload recommends indexes for the workload tables', async () => 
     if (query.includes('hypopg_reset')) {
       return [];
     }
-    if (query.includes('FROM information_schema.columns c')) {
+    if (query.includes('pg_catalog.unnest')) {
       return rows({
         table_name: 'users',
         column_name: 'id',
@@ -276,7 +277,7 @@ test('a recommended index on a long text column keeps its long text reason throu
     if (query.includes('EXPLAIN')) {
       return rows({ 'QUERY PLAN': [{ Plan: { 'Total Cost': query.includes('COSTS TRUE') ? 80 : 100 } }] });
     }
-    if (query.includes('FROM information_schema.columns c')) {
+    if (query.includes('pg_catalog.unnest')) {
       return rows({
         table_name: 'users',
         column_name: 'name',
@@ -316,6 +317,11 @@ test('analyze workload rejects on a failing database and tolerates invalid SQL',
   const columns = await dta.sqlBindParams.extractColumns('INVALID SQL');
   expect(toRecord(columns)).toEqual({});
 });
+
+/** An existing index as pg_indexes describes it, on the table with canonical key `tableKey`. */
+function existingIndex(definition: string, tableKey: string): ExistingIndex {
+  return { schema: 'public', table: tableKey, name: 'existing_idx', definition, tableKey };
+}
 
 test('index exists compares table, type and columns of existing definitions', () => {
   const dta = createAdvisor();
@@ -373,14 +379,23 @@ test('index exists compares table, type and columns of existing definitions', ()
 
   const results = testCases.map(([description, candidate, existingDef]) => [
     description,
-    dta.indexExists(candidate, new Set([existingDef])),
+    dta.indexExists(candidate, [existingIndex(existingDef, candidate.table)]),
   ]);
   expect(results).toEqual(testCases.map(([description, , , expected]) => [description, expected]));
 
   // A definition the parser rejects raises, whether or not it would match
-  const existing = new Set(['CREATE INDEX users_name_email_idx ON users USING btree (name, email)']);
+  const existing = [existingIndex('CREATE INDEX users_name_email_idx ON users USING btree (name, email)', 'users')];
   expect(() => dta.indexExists(new IndexRecommendation('users', ['name', '(']), existing)).toThrow(/syntax error/u);
   expect(() => dta.indexExists(new IndexRecommendation('users', ['address', '(']), existing)).toThrow(/syntax error/u);
+});
+
+test('an index on a same-named table in another schema does not count as an existing index', () => {
+  const dta = createAdvisor();
+  const candidate = new IndexRecommendation('users', ['name']);
+  const definition = 'CREATE INDEX users_name_idx ON other.users USING btree (name)';
+
+  expect(dta.indexExists(candidate, [existingIndex(definition, 'other.users')])).toBe(false);
+  expect(dta.indexExists(candidate, [existingIndex(definition, 'users')])).toBe(true);
 });
 
 test('index size estimation handles positive, negative and zero ndistinct', () => {
@@ -482,8 +497,8 @@ test('filterLongTextColumns quotes table and column names in the catalog lookup'
   await dta.filterLongTextColumns([new IndexRecommendation("o'brien", ["it's"])], 100);
 
   const query = String(driver.executeResultSet.mock.calls[0]?.[0]);
-  expect(query).toContain("c.table_name IN ('o''brien')");
-  expect(query).toContain("c.column_name IN ('it''s')");
+  expect(query).toContain("o''brien");
+  expect(query).toContain("it''s");
 });
 
 test('workload analysis asks for ANALYZE when no table has been analyzed', async () => {

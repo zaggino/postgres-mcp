@@ -1,5 +1,5 @@
 import type { CandidateScope, CatalogColumns, UnresolvedColumn } from './catalog-columns.ts';
-import { addColumn } from './catalog-columns.ts';
+import { addColumn, writtenTableName } from './catalog-columns.ts';
 import type { AstNode } from './pg-ast.ts';
 import { Visitor } from './pg-ast.ts';
 
@@ -54,7 +54,10 @@ export class TableAliasVisitor extends Visitor {
       this.tables.add(relname);
     }
     if (aliasname !== undefined) {
-      this.aliases.set(aliasname, relname ?? 'None');
+      this.aliases.set(
+        aliasname,
+        relname === undefined ? 'None' : writtenTableName(node.string('schemaname'), relname)
+      );
     }
   }
 
@@ -79,9 +82,19 @@ export class TableAliasVisitor extends Visitor {
   }
 }
 
-/** The tables a query level reads, and its table aliases resolved to table names. */
+/** A table in a FROM clause: how it was written, and whether an alias hides its name. */
+interface TableEntry {
+  readonly schema: string | undefined;
+  readonly relname: string;
+  /** `writtenTableName` of the schema and relname: the table's key until the catalog gives its canonical name. */
+  readonly written: string;
+  readonly aliased: boolean;
+}
+
+/** The tables a query level reads, and its table aliases resolved to written table names. */
 interface Scope {
   readonly aliases: ReadonlyMap<string, string>;
+  readonly entries: readonly TableEntry[];
   /** The tables an unqualified column of this level can belong to, and whether something else could produce it. */
   readonly candidate: CandidateScope;
   /** Derived-table aliases and CTE names (and aliases of CTEs and other FROM items that are no table) in this scope. */
@@ -102,7 +115,7 @@ function scopeOf(fromItems: readonly AstNode[], ctes: ReadonlySet<string>, setOp
   let opaque = setOperation;
   const aliases = new Map<string, string>();
   const derived = new Set<string>();
-  const tables = new Set<string>();
+  const entries: TableEntry[] = [];
   const add = (item: AstNode | undefined): void => {
     if (item === undefined) {
       return;
@@ -124,9 +137,11 @@ function scopeOf(fromItems: readonly AstNode[], ctes: ReadonlySet<string>, setOp
       relname !== undefined &&
       !(item.string('schemaname') === undefined && ctes.has(relname))
     ) {
-      tables.add(relname);
+      const schema = item.string('schemaname');
+      const written = writtenTableName(schema, relname);
+      entries.push({ schema, relname, written, aliased: aliasname !== undefined });
       if (aliasname !== undefined) {
-        aliases.set(aliasname, relname);
+        aliases.set(aliasname, written);
       }
     } else {
       // A CTE reference, a subquery, a function or a table function: its columns come from elsewhere.
@@ -142,25 +157,43 @@ function scopeOf(fromItems: readonly AstNode[], ctes: ReadonlySet<string>, setOp
   for (const item of fromItems) {
     add(item);
   }
-  return { aliases, candidate: { tables: [...tables], opaque }, derived };
+  return {
+    aliases,
+    entries,
+    candidate: { tables: [...new Set(entries.map((entry) => entry.written))], opaque },
+    derived,
+  };
 }
 
 /**
- * The table a column qualifier names: the innermost scope of `scopes` (innermost last) that has it as a table alias or
- * a table decides, so a correlated reference reaches the enclosing query's table. Undefined for a derived-table or CTE
- * name, whose columns are collected in its own subquery's scope, and for a qualifier no scope knows.
+ * The written name of the table a column qualifier names (`[t]` for `t.col`, `[s, t]` for `s.t.col`): the innermost
+ * scope of `scopes` (innermost last) that has it decides, so a correlated reference reaches the enclosing query's table.
+ * `t` is a table alias, else a table of the level whose relname is `t`, whether or not its FROM item names a schema
+ * (Postgres accepts `orders.col` for `FROM public.orders`). `s.t` is an unaliased table written with exactly that schema
+ * and relname; an unqualified FROM item `t` is not matched, although Postgres accepts `s.t.col` for it when `t` resolves
+ * into `s`, because that needs the catalog. Undefined for a derived-table or CTE name, whose columns are collected in
+ * its own subquery's scope, and for a qualifier no scope knows.
  */
-function tableForQualifier(scopes: readonly Scope[], qualifier: string): string | undefined {
+function tableForQualifier(scopes: readonly Scope[], qualifier: readonly string[]): string | undefined {
+  const [first, second] = qualifier;
   for (const scope of scopes.toReversed()) {
-    const aliased = scope.aliases.get(qualifier);
-    if (aliased !== undefined) {
-      return aliased;
-    }
-    if (scope.candidate.tables.includes(qualifier)) {
-      return qualifier;
-    }
-    if (scope.derived.has(qualifier)) {
-      return undefined;
+    if (second === undefined) {
+      const aliased = first === undefined ? undefined : scope.aliases.get(first);
+      if (aliased !== undefined) {
+        return aliased;
+      }
+      const table = scope.entries.find((entry) => entry.relname === first);
+      if (table) {
+        return table.written;
+      }
+      if (first !== undefined && scope.derived.has(first)) {
+        return undefined;
+      }
+    } else {
+      const table = scope.entries.find((entry) => !entry.aliased && entry.schema === first && entry.relname === second);
+      if (table) {
+        return table.written;
+      }
     }
   }
   return undefined;
@@ -422,7 +455,7 @@ class ColumnWalk {
     // A column outside every SelectStmt (in an UPDATE, say) is not collected.
     const scope = level.scopes.at(-1);
     const fields = node.nodes('fields').map((field) => (field.is('String') ? (field.string('sval') ?? '') : '*'));
-    const [first, second] = fields;
+    const [first, second, third] = fields;
     if (!scope || first === undefined || first === '*') {
       return;
     }
@@ -433,11 +466,19 @@ class ColumnWalk {
       }
     } else if (fields.length === 2 && second !== undefined && second !== '*') {
       // Qualified column (e.g., u.name), possibly of an enclosing query (a correlated reference).
-      const table = tableForQualifier(level.scopes, first);
-      if (table !== undefined) {
-        for (const found of sinks) {
-          addColumn(found.columns, table, second);
-        }
+      this.credit(level, [first], second, sinks);
+    } else if (fields.length === 3 && second !== undefined && third !== undefined && third !== '*') {
+      // Schema-qualified column (s.t.name).
+      this.credit(level, [first, second], third, sinks);
+    }
+  }
+
+  /** Records `column` under the table `qualifier` names, when a scope has one. */
+  private credit(level: Level, qualifier: readonly string[], column: string, sinks: readonly Found[]): void {
+    const table = tableForQualifier(level.scopes, qualifier);
+    if (table !== undefined) {
+      for (const found of sinks) {
+        addColumn(found.columns, table, column);
       }
     }
   }

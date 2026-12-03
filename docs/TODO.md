@@ -146,10 +146,6 @@ In unrestricted mode, SQL that ends its own transaction (`COMMIT; SELECT ...`) h
 
 `QueryValidator` in `src/sql/query-validator.ts` walks the tree through `classifyField` (`src/sql/pg-ast.ts`), but the rule checks it calls (`nameParts`, `stringConstant`, `constantStringArgument`, `checkExplain`) still decode their nodes from raw JSON with `asWrappedNode` and `isJsonObject`. The walk and the rules therefore read the tree two ways. Port them to `AstNode` accessors, but not naively: `nameParts` throws on a name part that is not a `String` node, while `nodes()` and `strings()` drop such parts silently, so a direct port would loosen a restricted-mode check.
 
-## 2026-11-29 · Minor · Bug · The advisor's table size ignores the table's schema
-
-`getTableSize` in `src/index/index-opt-base.ts` looks up `to_regclass` with the bare `relname` the column collectors return (`DatabaseTuningAdvisor` in `src/index/dta-calc.ts`), so a workload table outside the connection's `search_path`, or a schema-qualified one that shares its name with another table, gets NULL or the wrong table's size. The advisor then falls back to the row-count estimate or the 10 MB default. Carry the schema through the collectors to the size lookup. `STATS_QUERY` in `src/sql/bind-params.ts` filters `pg_stats` by table name only, so with two schemas holding the same table name an arbitrary one's statistics and type are used.
-
 ## 2026-11-29 · Minor · Refactor · Bind parameters from the parse tree instead of regexes
 
 `SqlBindParams` (`src/sql/bind-params.ts`) parses the query but binds `$n` by regex over the text (identifier classes, escaping, clause scanning, case folding). A visitor over `ParamRef` nodes (with `location`, a UTF-8 byte offset to map to a string index) and their `A_Expr`/`BETWEEN`/`IN` parents would give table, column and operator per parameter, delete the regex layer, and fix `IN ($1, $2)`, whose parameters never match a column today (`precedingContext` cuts at `(` and `,`) and always get a generic value.
@@ -157,10 +153,6 @@ In unrestricted mode, SQL that ends its own transaction (`COMMIT; SELECT ...`) h
 ## 2026-11-29 · Minor · Tests · SqlBindParams tests spy on its internals
 
 The `replace parameters` tests in `tests/unit/index/dta-calc.test.ts` spy on `extractStmtColumns`/`identifyParameterColumn`/`getColumnStatistics` and hand-build `ColumnStats`; move them to `tests/unit/sql/bind-params.test.ts` on the `statsDriver` seam and make those methods private.
-
-## 2026-11-29 · Minor · Bug · The catalog column lookup keys tables by bare name
-
-Collectors drop the schema, so two tables of the same name in different schemas are conflated, and a table outside `search_path` is unknown to `CatalogColumns` (handled only by the single-candidate fallback).
 
 ## 2026-11-30 · Minor · Security · DDL between the shadow check and the query is not seen
 

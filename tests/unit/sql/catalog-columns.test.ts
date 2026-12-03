@@ -92,3 +92,11 @@ test('after a failed catalog read the catalog is not queried again', async () =>
 
   expect(sentQueries(executor.executeResultSet).filter(isCatalogQuery)).toHaveLength(1);
 });
+
+test('a table the catalog cannot resolve keeps its written, quoted name', async () => {
+  const catalog = new CatalogColumns(catalogExecutor({}));
+
+  await expect(resolveColumns(catalog, 'SELECT 1 FROM "Mixed" WHERE total > 10')).resolves.toEqual({
+    '"Mixed"': ['total'],
+  });
+});

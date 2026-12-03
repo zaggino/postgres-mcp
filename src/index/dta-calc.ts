@@ -2,10 +2,9 @@ import { mergeColumns } from '../sql/catalog-columns.ts';
 import * as cell from '../sql/cells.ts';
 import type { ColumnUsage } from '../sql/column-collector.ts';
 import { collectColumns } from '../sql/column-collector.ts';
-import { literal } from '../sql/literal.ts';
 import { AstNode, loadParser, parseSqlSync } from '../sql/pg-ast.ts';
 import type { SqlExecutor } from '../sql/safe-sql.ts';
-import { queryRows } from '../sql/safe-sql.ts';
+import { queryRows, SafeSqlDriver } from '../sql/safe-sql.ts';
 import type { Row } from '../sql/sql-driver.ts';
 import type { IndexConfiguration, QueryWeight } from './index-opt-base.ts';
 import { IndexRecommendation, IndexTuningBase } from './index-opt-base.ts';
@@ -131,10 +130,13 @@ export interface ExistingIndex {
   table: string;
   name: string;
   definition: string;
+  /** The canonical key of the table, null when the catalog cannot resolve it. */
+  tableKey: string | null;
 }
 
 function toExistingIndex(row: Row): ExistingIndex {
   return {
+    tableKey: cell.nullableText(row, 'table_key'),
     schema: cell.text(row, 'schema'),
     table: cell.text(row, 'table'),
     name: cell.text(row, 'name'),
@@ -206,9 +208,7 @@ export class DatabaseTuningAdvisor extends IndexTuningBase {
 
   /** Generate index recommendations with a greedy search from no indexes, under a time cutoff. */
   protected override async generateRecommendations(queryWeights: readonly QueryWeight[]): Promise<IndexConfiguration> {
-    const existingIndexDefs = new Set((await this.getExistingIndexes()).map((idx) => idx.definition));
-
-    const allCandidates = await this.generateCandidates(queryWeights, existingIndexDefs);
+    const allCandidates = await this.generateCandidates(queryWeights, await this.getExistingIndexes());
 
     if (this.checkTime()) {
       return [new Set(), Number.POSITIVE_INFINITY];
@@ -222,7 +222,7 @@ export class DatabaseTuningAdvisor extends IndexTuningBase {
   /** Generates index candidates from queries, with batch creation. */
   async generateCandidates(
     workload: readonly QueryWeight[],
-    existingDefs: ReadonlySet<string>
+    existing: readonly ExistingIndex[]
   ): Promise<IndexRecommendation[]> {
     // The parser must be loaded before the synchronous index comparison.
     await loadParser();
@@ -261,7 +261,7 @@ export class DatabaseTuningAdvisor extends IndexTuningBase {
     }
 
     // filter out duplicates with existing indexes
-    const filteredCandidates = candidates.filter((c) => !this.indexExists(c, existingDefs));
+    const filteredCandidates = candidates.filter((c) => !this.indexExists(c, existing));
 
     // filter out candidates with columns not used in query conditions
     const usedColumnCandidates = this.filterCandidatesByQueryConditions(usages, filteredCandidates);
@@ -426,34 +426,38 @@ export class DatabaseTuningAdvisor extends IndexTuningBase {
     }
 
     const pairs = [...tableColumns.values()];
-    const tablesArray = pairs.map(([table]) => literal(table)).join(',');
-    const columnsArray = pairs.map(([, col]) => literal(col)).join(',');
 
-    // Column types and their length limits from the catalog
+    // Column types and their length limits from the catalog. A candidate's table is a canonical key (SQL name text that
+    // to_regclass accepts), so the catalog is matched on schema and table, and p.table_name echoes the key.
     const typeQuery = `
-            SELECT
-                c.table_name,
-                c.column_name,
-                c.data_type,
-                c.character_maximum_length,
-                pg_stats.avg_width,
-                CASE
-                    WHEN c.data_type = 'text' THEN true
-                    WHEN (c.data_type = 'character varying' OR c.data_type = 'varchar' OR
-                         c.data_type = 'character' OR c.data_type = 'char') AND
-                         (c.character_maximum_length IS NULL OR c.character_maximum_length > ${maxTextLength})
-                    THEN true
-                    ELSE false
-                END as potential_long_text
-            FROM information_schema.columns c
-            LEFT JOIN pg_stats ON
-                pg_stats.tablename = c.table_name AND
-                pg_stats.attname = c.column_name
-            WHERE c.table_name IN (${tablesArray})
-            AND c.column_name IN (${columnsArray})
+            SELECT p.table_name,
+                   p.column_name,
+                   col.data_type,
+                   col.character_maximum_length,
+                   s.avg_width,
+                   CASE
+                       WHEN col.data_type = 'text' THEN true
+                       WHEN (col.data_type = 'character varying' OR col.data_type = 'varchar' OR
+                            col.data_type = 'character' OR col.data_type = 'char') AND
+                            (col.character_maximum_length IS NULL OR col.character_maximum_length > ${maxTextLength})
+                       THEN true
+                       ELSE false
+                   END AS potential_long_text
+            FROM ROWS FROM (pg_catalog.unnest({}::text[]), pg_catalog.unnest({}::text[])) AS p(table_name, column_name)
+            JOIN pg_catalog.pg_class c ON c.oid = pg_catalog.to_regclass(p.table_name)
+            JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+            JOIN information_schema.columns col
+              ON col.table_schema = n.nspname AND col.table_name = c.relname AND col.column_name = p.column_name
+            LEFT JOIN pg_catalog.pg_stats s
+              ON s.schemaname = n.nspname AND s.tablename = c.relname AND s.attname = p.column_name
         `;
 
-    const result = (await queryRows(this.sqlDriver, typeQuery)).map(toLongTextRow);
+    const result = (
+      await SafeSqlDriver.executeParamQuery(this.sqlDriver, typeQuery, [
+        pairs.map(([table]) => table),
+        pairs.map(([, col]) => col),
+      ])
+    ).map(toLongTextRow);
 
     if (result.length === 0) {
       return [];
@@ -493,7 +497,8 @@ export class DatabaseTuningAdvisor extends IndexTuningBase {
         SELECT schemaname as schema,
                tablename as table,
                indexname as name,
-               indexdef as definition
+               indexdef as definition,
+               pg_catalog.to_regclass(pg_catalog.quote_ident(schemaname) || '.' || pg_catalog.quote_ident(tablename))::text AS table_key
         FROM pg_indexes
         WHERE schemaname NOT IN ('pg_catalog', 'information_schema')
         ORDER BY schemaname, tablename, indexname
@@ -507,10 +512,14 @@ export class DatabaseTuningAdvisor extends IndexTuningBase {
    * the database, by parsing the index definitions and comparing their
    * structure. The parser must be loaded (`loadParser()`) beforehand.
    */
-  indexExists(index: IndexRecommendation, existingDefs: ReadonlySet<string>): boolean {
+  indexExists(index: IndexRecommendation, existing: readonly ExistingIndex[]): boolean {
     const candidateInfo = this.extractIndexInfo(DatabaseTuningAdvisor.parseFirstStatement(index.definition));
 
-    for (const existingDef of existingDefs) {
+    for (const { definition: existingDef, tableKey } of existing) {
+      // The candidate's table is a canonical key; an index of a same-named table in another schema is not the same index
+      if (tableKey !== index.table) {
+        continue;
+      }
       // Skip if it's obviously not an index
       const upper = existingDef.toUpperCase();
       if (!(upper.includes('CREATE INDEX') || upper.includes('CREATE UNIQUE INDEX'))) {

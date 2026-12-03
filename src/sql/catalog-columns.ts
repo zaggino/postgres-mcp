@@ -18,6 +18,7 @@ type Sql = string;
  */
 const COLUMNS_QUERY: Sql = `
   SELECT t.name AS table_name,
+         c.oid AS oid,
          c.oid::pg_catalog.regclass::text AS canonical,
          n.nspname AS schema_name,
          c.relname AS relname,
@@ -92,11 +93,15 @@ export interface FoundColumns {
   readonly unresolved: readonly UnresolvedColumn[];
 }
 
-/** A table the catalog resolved: `key` is its canonical name (`c.oid::regclass::text`), and the other two are matched in catalog queries. */
+/**
+ * A table the catalog resolved: `key` is its canonical name (`c.oid::regclass::text`), and `oid` identifies it in
+ * catalog queries, so none has to match it again by name.
+ */
 export interface CatalogTable {
   readonly key: string;
   readonly schema: string;
   readonly relname: string;
+  readonly oid: number;
 }
 
 /** What the catalog says about a table: its identity and its column names. */
@@ -122,9 +127,9 @@ export class CatalogColumns {
 
   /**
    * The canonical name of a written table name: its own when the catalog does not know the table. Valid only for names
-   * a previous `resolve` or `table` call loaded; for any other name it is the name itself.
+   * `resolve` has loaded; for any other name it is the name itself.
    */
-  canonicalName(written: string): string {
+  private canonicalName(written: string): string {
     return this.cache.get(written)?.key ?? written;
   }
 
@@ -180,9 +185,24 @@ export class CatalogColumns {
    * catalog has no such table or the read failed.
    */
   async table(key: string): Promise<CatalogTable | undefined> {
-    await this.loadTables([key]);
-    const info = this.cache.get(key);
-    return info ? { key: info.key, schema: info.schema, relname: info.relname } : undefined;
+    return (await this.tables([key])).get(key);
+  }
+
+  /**
+   * The tables of `keys` (written names or canonical keys), loading the ones not cached in one query: each key the
+   * catalog resolves, to its table. A key it does not know, or any key once a read failed, is absent.
+   */
+  async tables(keys: Iterable<string>): Promise<Map<string, CatalogTable>> {
+    const wanted = [...new Set(keys)];
+    await this.loadTables(wanted);
+    const found = new Map<string, CatalogTable>();
+    for (const key of wanted) {
+      const info = this.cache.get(key);
+      if (info) {
+        found.set(key, { key: info.key, schema: info.schema, relname: info.relname, oid: info.oid });
+      }
+    }
+    return found;
   }
 
   /** Reads the tables of `names` (written names) not cached yet in one query; a failed query is remembered. */
@@ -202,6 +222,7 @@ export class CatalogColumns {
             key: cell.text(row, 'canonical'),
             schema: cell.text(row, 'schema_name'),
             relname: cell.text(row, 'relname'),
+            oid: cell.integer(row, 'oid'),
             columns: new Set(),
           };
           found.set(name, info);

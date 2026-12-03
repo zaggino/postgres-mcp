@@ -34,13 +34,12 @@ type TableColumns = ReadonlyMap<string, Iterable<string>>;
 /** The tables, columns and aliases of the query being bound; alias keys are lowercased. */
 interface Scope {
   tableColumns: Map<string, Set<string>>;
+  /** Qualifier to table key: each table's relname, overwritten by the aliases. */
   aliases: ReadonlyMap<string, string>;
-  /** The relname of each table of `tableColumns`, by key. */
-  relnames: ReadonlyMap<string, string>;
 }
 
 function emptyScope(): Scope {
-  return { tableColumns: new Map(), aliases: new Map(), relnames: new Map() };
+  return { tableColumns: new Map(), aliases: new Map() };
 }
 
 /** What the text before a parameter says about the comparison it takes part in. */
@@ -401,7 +400,7 @@ function numericReplacement(stats: ColumnStats, context: OperatorContext): Sql {
 
 /** The column named in a BETWEEN, spelled as the collector spells it, with its table when the query's scope has it. */
 function findBetweenColumn(scope: Scope, columnRef: string): { colName: string; tableName: string | undefined } {
-  const { tableColumns, aliases, relnames } = scope;
+  const { tableColumns, aliases } = scope;
   const spelled = (columns: Iterable<string>, wanted: string) =>
     [...columns].find((name) => name.toLowerCase() === wanted) ?? wanted;
 
@@ -409,8 +408,7 @@ function findBetweenColumn(scope: Scope, columnRef: string): { colName: string; 
     const [alias = '', wanted = ''] = columnRef.toLowerCase().split('.');
     const target = (aliases.get(alias) ?? alias).toLowerCase();
     for (const [table, columns] of tableColumns) {
-      // The qualifier is an alias or key of the table, or the relname of a table written with its schema
-      if (table.toLowerCase() === target || (!aliases.has(alias) && relnames.get(table)?.toLowerCase() === alias)) {
+      if (table.toLowerCase() === target) {
         return { tableName: table, colName: spelled(columns, wanted) };
       }
     }
@@ -624,26 +622,21 @@ export class SqlBindParams {
       }
       const aliasVisitor = new TableAliasVisitor();
       aliasVisitor.visit(stmt);
-      // The catalog reads the tables here, which `canonicalName` below needs.
       const tableColumns = await this.extractStmtColumns(stmt);
-      const relnames = new Map<string, string>();
+      const resolved = await this.catalogColumns.tables([...tableColumns.keys(), ...aliasVisitor.aliases.values()]);
+      // tableColumns is keyed by canonical names, so the qualifiers map to them: a table's relname (the first of that
+      // name wins), then the aliases, which hide the relname of their table
+      const aliases = new Map<string, string>();
       for (const key of tableColumns.keys()) {
-        const table = await this.catalogColumns.table(key);
-        if (table) {
-          relnames.set(key, table.relname);
+        const relname = resolved.get(key)?.relname.toLowerCase();
+        if (relname !== undefined && !aliases.has(relname)) {
+          aliases.set(relname, key);
         }
       }
-      return {
-        tableColumns,
-        // tableColumns is keyed by canonical names, so the alias targets are mapped to them
-        aliases: new Map(
-          [...aliasVisitor.aliases].map(([alias, table]) => [
-            alias.toLowerCase(),
-            this.catalogColumns.canonicalName(table),
-          ])
-        ),
-        relnames,
-      };
+      for (const [alias, table] of aliasVisitor.aliases) {
+        aliases.set(alias.toLowerCase(), resolved.get(table)?.key ?? table);
+      }
+      return { tableColumns, aliases };
     } catch {
       log('WARNING', 'Error extracting columns from query');
       return emptyScope();

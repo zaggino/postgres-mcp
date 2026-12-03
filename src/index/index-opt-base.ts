@@ -557,15 +557,9 @@ export abstract class IndexTuningBase {
     const ref = await this.catalogColumns.table(table);
     if (ref) {
       try {
-        const query = `
-          SELECT pg_catalog.pg_total_relation_size(c.oid) AS rel_size
-          FROM pg_catalog.pg_class c
-          JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
-          WHERE n.nspname = {} AND c.relname = {}
-          `;
-        const result = await SafeSqlDriver.executeParamQuery(this.sqlDriver, query, [ref.schema, ref.relname]);
-        const [row] = result;
-        size = (row && cell.nullableInteger(row, 'rel_size')) ?? DEFAULT_TABLE_SIZE_BYTES;
+        const query = 'SELECT pg_catalog.pg_total_relation_size({}::pg_catalog.oid) AS rel_size';
+        const result = await SafeSqlDriver.executeParamQuery(this.sqlDriver, query, [ref.oid]);
+        size = cell.nullableInteger(cell.single(result), 'rel_size') ?? DEFAULT_TABLE_SIZE_BYTES;
       } catch (error) {
         log('WARNING', `Error getting table size for ${table}: ${errorMessage(error)}`);
       }

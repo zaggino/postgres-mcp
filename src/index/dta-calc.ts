@@ -29,7 +29,6 @@ export interface DatabaseTuningAdvisorOptions {
 
 export interface IndexInfo {
   columns: string[];
-  table: string;
   type: string;
   unique: boolean;
 }
@@ -239,7 +238,8 @@ export class DatabaseTuningAdvisor extends IndexTuningBase {
     }
 
     // filter out duplicates with the existing indexes of the candidates' tables
-    const existing = await this.getExistingIndexes(await this.resolveTables(candidates.map((c) => c.table)));
+    const tables = await this.catalogColumns.tables(candidates.map((c) => c.table));
+    const existing = await this.getExistingIndexes([...tables.values()]);
     const filteredCandidates = candidates.filter((c) => !this.indexExists(c, existing.get(c.table) ?? []));
 
     // filter out candidates with columns not used in query conditions
@@ -405,14 +405,14 @@ export class DatabaseTuningAdvisor extends IndexTuningBase {
     }
 
     // Pairs of a table the catalog does not know are left out of the query
-    const tables = await this.resolveTables(candidates.map((c) => c.table));
-    const byKey = new Map(tables.map((table) => [table.key, table]));
+    const tables = await this.catalogColumns.tables(candidates.map((c) => c.table));
     const pairs = [...tableColumns.values()].flatMap(([key, column]) => {
-      const table = byKey.get(key);
+      const table = tables.get(key);
       return table ? [{ table, column }] : [];
     });
+    // A candidate on an unresolved table passes the filter; with no table resolved, every candidate passes
     if (pairs.length === 0) {
-      return [];
+      return candidates;
     }
 
     // Column types and their length limits from the catalog, matched on the schema and table name the catalog
@@ -480,18 +480,6 @@ export class DatabaseTuningAdvisor extends IndexTuningBase {
     });
   }
 
-  /** The distinct tables of `keys` the catalog resolves, in first-seen order. */
-  private async resolveTables(keys: Iterable<string>): Promise<CatalogTable[]> {
-    const tables: CatalogTable[] = [];
-    for (const key of new Set(keys)) {
-      const table = await this.catalogColumns.table(key);
-      if (table) {
-        tables.push(table);
-      }
-    }
-    return tables;
-  }
-
   /** The index definitions of each of `tables`, by the table's key; only those tables are queried. */
   async getExistingIndexes(tables: readonly CatalogTable[]): Promise<Map<string, string[]>> {
     const definitions = new Map<string, string[]>();
@@ -499,41 +487,31 @@ export class DatabaseTuningAdvisor extends IndexTuningBase {
       return definitions;
     }
     const query = `
-        SELECT p.table_key, pg_catalog.pg_get_indexdef(x.indexrelid) AS definition
-        FROM ROWS FROM (pg_catalog.unnest({}::text[]), pg_catalog.unnest({}::text[]), pg_catalog.unnest({}::text[]))
-             AS p(table_key, schema_name, relname)
-        JOIN pg_catalog.pg_namespace n ON n.nspname = p.schema_name
-        JOIN pg_catalog.pg_class c ON c.relnamespace = n.oid AND c.relname = p.relname
-        JOIN pg_catalog.pg_index x ON x.indrelid = c.oid
-        ORDER BY p.table_key, definition
+        SELECT x.indrelid::pg_catalog.int8 AS relid, pg_catalog.pg_get_indexdef(x.indexrelid) AS definition
+        FROM pg_catalog.pg_index x
+        WHERE x.indrelid = ANY({}::pg_catalog.oid[])
+        ORDER BY 1, 2
         `;
-    const rows = await SafeSqlDriver.executeParamQuery(this.sqlDriver, query, [
-      tables.map((table) => table.key),
-      tables.map((table) => table.schema),
-      tables.map((table) => table.relname),
-    ]);
+    const rows = await SafeSqlDriver.executeParamQuery(this.sqlDriver, query, [tables.map((table) => table.oid)]);
+    const keys = new Map(tables.map((table) => [table.oid, table.key]));
     for (const row of rows) {
-      const key = cell.text(row, 'table_key');
-      definitions.set(key, [...(definitions.get(key) ?? []), cell.text(row, 'definition')]);
+      const key = keys.get(Number(cell.int8(row, 'relid')));
+      if (key !== undefined) {
+        definitions.set(key, [...(definitions.get(key) ?? []), cell.text(row, 'definition')]);
+      }
     }
     return definitions;
   }
 
   /**
-   * Check if an index with the same table, columns, and type is among the
-   * `definitions` of the candidate's table, by parsing them and comparing their
-   * structure. The parser must be loaded (`loadParser()`) beforehand.
+   * Check if an index with the same columns and type is among the `definitions` (`pg_get_indexdef` of the
+   * candidate's table's indexes), by parsing them and comparing their structure. The parser must be loaded
+   * (`loadParser()`) beforehand.
    */
   indexExists(index: IndexRecommendation, definitions: readonly string[]): boolean {
     const candidateInfo = this.extractIndexInfo(DatabaseTuningAdvisor.parseFirstStatement(index.definition));
 
     for (const existingDef of definitions) {
-      // Skip if it's obviously not an index
-      const upper = existingDef.toUpperCase();
-      if (!(upper.includes('CREATE INDEX') || upper.includes('CREATE UNIQUE INDEX'))) {
-        continue;
-      }
-
       const existingInfo = this.extractIndexInfo(DatabaseTuningAdvisor.parseFirstStatement(existingDef));
 
       if (this.isSameIndex(candidateInfo, existingInfo)) {
@@ -558,11 +536,6 @@ export class DatabaseTuningAdvisor extends IndexTuningBase {
       throw new TypeError(`Not an index statement: ${node?.type}`);
     }
 
-    const tableName = node.node('relation')?.string('relname');
-    if (tableName === undefined) {
-      throw new TypeError('Index statement has no table name');
-    }
-
     const columns: string[] = [];
     for (const idxElem of node.nodes('indexParams')) {
       const name = idxElem.string('name');
@@ -576,7 +549,6 @@ export class DatabaseTuningAdvisor extends IndexTuningBase {
     }
 
     return {
-      table: tableName.toLowerCase(),
       columns: columns.map((col) => col.toLowerCase()),
       // oxlint-disable-next-line typescript/prefer-nullish-coalescing -- an empty access method falls back to btree, as upstream's `or` does
       type: (node.string('accessMethod') || 'btree').toLowerCase(),
@@ -617,10 +589,6 @@ export class DatabaseTuningAdvisor extends IndexTuningBase {
 
   /** Check if two indexes are functionally equivalent. */
   isSameIndex(index1: IndexInfo, index2: IndexInfo): boolean {
-    if (index1.table !== index2.table) {
-      return false;
-    }
-
     if (index1.type !== index2.type) {
       return false;
     }

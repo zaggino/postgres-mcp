@@ -373,3 +373,12 @@ test('a schema-qualified reference does not match a table hidden behind an alias
 
   expect(used).toEqual({ 's2.items': ['id'] });
 });
+
+test('a one-part qualifier does not match the relname of an aliased table', async () => {
+  const { used } = await columnsOf('SELECT 1 FROM a.t AS x JOIN b.t ON x.id = b.t.id WHERE t.c = 1', {
+    'a.t': ['id', 'c'],
+    'b.t': ['id', 'c'],
+  });
+
+  expect(used).toEqual({ 'a.t': ['id'], 'b.t': ['c', 'id'] });
+});

@@ -162,8 +162,8 @@ function scopeOf(fromItems: readonly AstNode[], ctes: ReadonlySet<string>, setOp
 /**
  * The written name of the table a column qualifier names (`t` for `t.col`, `s` and `t` for `s.t.col`): the innermost
  * scope of `scopes` (innermost last) that has it decides, so a correlated reference reaches the enclosing query's table.
- * `t` is a table alias, else a table of the level whose relname is `t`, whether or not its FROM item names a schema
- * (Postgres accepts `orders.col` for `FROM public.orders`). `s.t` is an unaliased table written with exactly that schema
+ * `t` is a table alias, else an unaliased table of the level whose relname is `t`, whether or not its FROM item names a
+ * schema (Postgres accepts `orders.col` for `FROM public.orders`, and hides an aliased table's name behind its alias). `s.t` is an unaliased table written with exactly that schema
  * and relname; an unqualified FROM item `t` is not matched, although Postgres accepts `s.t.col` for it when `t` resolves
  * into `s`, because that needs the catalog. Undefined for a derived-table or CTE name, whose columns are collected in
  * its own subquery's scope, and for a qualifier no scope knows.
@@ -173,7 +173,7 @@ function tableForQualifier(scopes: readonly Scope[], relname: string, schema?: s
     if (schema === undefined) {
       const table =
         scope.entries.find((entry) => entry.alias === relname) ??
-        scope.entries.find((entry) => entry.relname === relname);
+        scope.entries.find((entry) => entry.alias === undefined && entry.relname === relname);
       if (table) {
         return table.written;
       }
@@ -459,25 +459,13 @@ class ColumnWalk {
       }
     } else if (fields.length === 2 || fields.length === 3) {
       // Qualified column (u.name, or s.t.name), possibly of an enclosing query (a correlated reference).
-      const [schema, relname] = fields.length === 2 ? [undefined, fields[0]] : [fields[0], fields[1]];
-      if (relname !== undefined) {
-        this.credit(level, relname, schema, column, sinks);
-      }
-    }
-  }
-
-  /** Records `column` under the table `relname` (and `schema`) names, when a scope has one. */
-  private credit(
-    level: Level,
-    relname: string,
-    schema: string | undefined,
-    column: string,
-    sinks: readonly Found[]
-  ): void {
-    const table = tableForQualifier(level.scopes, relname, schema);
-    if (table !== undefined) {
-      for (const found of sinks) {
-        addColumn(found.columns, table, column);
+      const relname = fields.at(-2);
+      const schema = fields.length === 3 ? fields.at(-3) : undefined;
+      const table = relname === undefined ? undefined : tableForQualifier(level.scopes, relname, schema);
+      if (table !== undefined) {
+        for (const found of sinks) {
+          addColumn(found.columns, table, column);
+        }
       }
     }
   }

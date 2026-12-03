@@ -250,7 +250,14 @@ function withRecommendableIndex(): QueryHandler {
     if (text.includes('pg_catalog.pg_attribute')) {
       return [
         rowsResult([
-          { table_name: 'users', canonical: 'users', schema_name: 'public', relname: 'users', column_name: 'name' },
+          {
+            table_name: 'users',
+            oid: 16_384,
+            canonical: 'users',
+            schema_name: 'public',
+            relname: 'users',
+            column_name: 'name',
+          },
         ]),
       ];
     }

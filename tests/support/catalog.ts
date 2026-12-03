@@ -14,6 +14,9 @@ interface CatalogOptions {
   readonly schemas?: Readonly<Record<string, string>>;
 }
 
+/** The oid of the first table of a fake catalog; the others follow in order. */
+export const FIRST_OID = 16_384;
+
 /** The relname of a written table name: its last part, unquoted. */
 function relnameOf(table: string): string {
   return (table.split('.').at(-1) ?? table).replaceAll('"', '');
@@ -24,9 +27,10 @@ export function catalogRows(
   catalog: Readonly<Record<string, readonly string[]>>,
   { canonical = {}, schemas = {} }: CatalogOptions = {}
 ): FakeResult {
-  return Object.entries(catalog).flatMap(([table, columns]) =>
+  return Object.entries(catalog).flatMap(([table, columns], index) =>
     columns.map((column) => ({
       table_name: table,
+      oid: FIRST_OID + index,
       canonical: canonical[table] ?? table,
       schema_name: schemas[table] ?? 'public',
       relname: relnameOf(table),

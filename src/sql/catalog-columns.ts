@@ -37,10 +37,20 @@ export function mergeColumns(maps: readonly ReadonlyMap<string, ReadonlySet<stri
   return merged;
 }
 
-/** An unqualified column and the tables of the scope it appears in, one of which owns it; the catalog says which. */
+/** The tables of one query level an unqualified column could belong to. */
+export interface CandidateScope {
+  readonly tables: readonly string[];
+  /** The level also reads a derived table or a CTE, whose output columns the catalog does not know. */
+  readonly opaque: boolean;
+}
+
+/**
+ * An unqualified column and the scopes of the query levels around it, innermost first: the first level with a table
+ * that has the column owns it, as in Postgres. The catalog says which.
+ */
 export interface UnresolvedColumn {
   readonly column: string;
-  readonly tables: readonly string[];
+  readonly scopes: readonly CandidateScope[];
 }
 
 /** Columns found in a statement: the qualified ones by table, and the unqualified ones the catalog places. */
@@ -65,9 +75,7 @@ export class CatalogColumns {
   }
 
   /**
-   * The found `columns` plus each unresolved column added to every candidate table that has it. A column no candidate
-   * table has (an output column of a derived table, say) is dropped, unless exactly one candidate has unknown columns
-   * (a table the catalog does not show, or a catalog that cannot be read): it gets the column.
+   * The found `columns` plus each unresolved column added to the tables that own it (`owners`).
    */
   async resolve({ columns, unresolved }: FoundColumns): Promise<Map<string, Set<string>>> {
     const resolved = new Map<string, Set<string>>();
@@ -80,9 +88,9 @@ export class CatalogColumns {
       return resolved;
     }
 
-    await this.load(new Set(unresolved.flatMap((entry) => entry.tables)));
-    for (const { column, tables } of unresolved) {
-      for (const table of this.owners(column, tables)) {
+    await this.load(new Set(unresolved.flatMap((entry) => entry.scopes.flatMap((scope) => scope.tables))));
+    for (const { column, scopes } of unresolved) {
+      for (const table of this.owners(column, scopes)) {
         addColumn(resolved, table, column);
       }
     }
@@ -90,16 +98,27 @@ export class CatalogColumns {
   }
 
   /**
-   * The candidates that have `column` according to the catalog. When none does, the one candidate whose columns are
-   * unknown (not visible to the catalog, or the read failed), if there is exactly one.
+   * The tables of the innermost scope where the catalog shows `column`. A scope where no table has it ends the search
+   * when something in it may produce the column: the one table whose columns are unknown (not visible to the catalog,
+   * or the read failed) then gets it, even beside a derived table that may be the real owner, and with several such
+   * tables, or a derived table or CTE, nothing does (an output column of a derived table, say). Otherwise the search
+   * goes on to the enclosing scope.
    */
-  private owners(column: string, candidates: readonly string[]): string[] {
-    const known = candidates.filter((table) => this.cache.get(table)?.has(column));
-    if (known.length > 0) {
-      return known;
+  private owners(column: string, scopes: readonly CandidateScope[]): readonly string[] {
+    for (const { tables, opaque } of scopes) {
+      const known = tables.filter((table) => this.cache.get(table)?.has(column));
+      if (known.length > 0) {
+        return known;
+      }
+      const unknown = tables.filter((table) => !this.cache.get(table));
+      if (unknown.length === 1) {
+        return unknown;
+      }
+      if (unknown.length > 0 || opaque) {
+        return [];
+      }
     }
-    const unknown = candidates.filter((table) => !this.cache.get(table));
-    return unknown.length === 1 ? unknown : [];
+    return [];
   }
 
   /** Reads the columns of the tables not cached yet in one query; a failed query is remembered. */

@@ -16,5 +16,8 @@ export async function runStdio(createMcpServer: ServerFactory, onClientGone: () 
   server.server.onclose = handleClientGone;
   process.stdin.once('end', handleClientGone);
   process.stdin.once('close', handleClientGone);
+  // StdioServerTransport writes replies with no stdout error listener, so a reply to a client that closed stdout (EPIPE)
+  // would crash the process past shutdown. `on`, not `once`: a later write fails the same way while shutdown runs.
+  process.stdout.on('error', handleClientGone);
   await server.connect(new StdioServerTransport());
 }

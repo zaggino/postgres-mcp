@@ -299,6 +299,8 @@ export class DatabaseRegistry {
   /** Pools taken out of service while a call was still running; shutdown closes them too. */
   readonly #retired = new Set<IdlePool>();
   readonly #sources: SourceState[];
+  /** Aborted by `closeAll`: cancels every call in flight and every later one, so shutdown need not wait for them. */
+  readonly #closing = new AbortController();
   #catalog: Map<string, CatalogEntry>;
   #discovering: Promise<void> | null = null;
 
@@ -353,7 +355,8 @@ export class DatabaseRegistry {
       pool = new IdlePool(uri, this.#poolFactory, this.#idleMinutes);
       this.#pools.set(name, pool);
     }
-    return await pool.use((conn) => fn(this.#createDriver(conn, uri, { signal, readOnly })));
+    const callSignal = signal ? AbortSignal.any([signal, this.#closing.signal]) : this.#closing.signal;
+    return await pool.use((conn) => fn(this.#createDriver(conn, uri, { signal: callSignal, readOnly })));
   }
 
   /** Why discovery may have missed a name: the servers whose last run failed. */
@@ -424,7 +427,12 @@ export class DatabaseRegistry {
       });
   }
 
+  /**
+   * Cancels every call in flight, then closes every pool. The registry is unusable afterwards: each later call is
+   * cancelled before it sends anything.
+   */
   async closeAll(): Promise<void> {
+    this.#closing.abort();
     const pools = [
       ...this.#pools.values(),
       ...this.#retired,
@@ -499,7 +507,9 @@ export class DatabaseRegistry {
 
     try {
       state.pool ??= new IdlePool(serverUri, this.#poolFactory, this.#idleMinutes);
-      const rows = await state.pool.use((conn) => queryRows(this.#createDriver(conn, serverUri), DISCOVERY_QUERY));
+      const rows = await state.pool.use((conn) =>
+        queryRows(this.#createDriver(conn, serverUri, { signal: this.#closing.signal }), DISCOVERY_QUERY)
+      );
 
       const found = new Map<string, UriSpec>();
       for (const row of rows) {

@@ -6,7 +6,7 @@ import { AccessMode, getSqlDriver } from '../../src/sql/driver-factory.ts';
 import { getPostgresVersion, resetPostgresVersionCache } from '../../src/sql/extension-utils.ts';
 import type { SqlExecutor } from '../../src/sql/safe-sql.ts';
 import { queryRows } from '../../src/sql/safe-sql.ts';
-import { DbConnPool } from '../../src/sql/sql-driver.ts';
+import { DbConnPool, QueryCancelledError } from '../../src/sql/sql-driver.ts';
 import { fakeExecutor } from '../support/fake-executor.ts';
 import type { QueryHandler } from '../support/fake-pool.ts';
 import { createFakePool, noRowsResult, rowsResult } from '../support/fake-pool.ts';
@@ -429,6 +429,28 @@ test('closeAll also closes a pool retired while its call is still running', asyn
   expect(retired?.end).toHaveBeenCalledOnce();
   release(undefined);
   await running;
+});
+
+test('closeAll cancels a statement still running, so its call fails and the pool closes', async () => {
+  let fake: FakePool | undefined;
+  const poolFactory = () => {
+    fake = createFakePool(({ text }) => (text.includes('pg_sleep') && fake ? fake.hang() : [noRowsResult]));
+    return fake.pool;
+  };
+  const reg = registry({ poolFactory, databases: [APP_DB] });
+  const running = reg.use('app', (driver) => queryRows(driver, 'SELECT pg_sleep(60)'));
+  const settled = running.then(
+    () => null,
+    (error: unknown) => error
+  );
+  await vi.advanceTimersByTimeAsync(0);
+  expect(fake?.cancel).not.toHaveBeenCalled();
+
+  await reg.closeAll();
+
+  await expect(settled).resolves.toBeInstanceOf(QueryCancelledError);
+  expect(fake?.cancel).toHaveBeenCalledOnce();
+  expect(fake?.end).toHaveBeenCalledOnce();
 });
 
 test('the discovery query passes restricted-mode validation', async () => {

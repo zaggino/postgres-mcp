@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
+import type { Shutdown } from '../../src/main.ts';
 import { main } from '../../src/main.ts';
 import { AccessMode, getSqlDriver } from '../../src/sql/driver-factory.ts';
 import { SafeSqlDriver } from '../../src/sql/safe-sql.ts';
@@ -7,7 +8,12 @@ import { DbConnPool, SqlDriver } from '../../src/sql/sql-driver.ts';
 import { connectClient } from '../support/mcp-client.ts';
 import { stubTransports } from '../support/transports.ts';
 
+const started: Shutdown[] = [];
+
 afterEach(() => {
+  for (const shutdown of started.splice(0)) {
+    shutdown.removeSignalHandlers();
+  }
   vi.restoreAllMocks();
   vi.unstubAllEnvs();
 });
@@ -28,7 +34,7 @@ describe('command line access mode', () => {
     vi.stubEnv('MCP_APP_DATABASE_URI', 'postgresql://user:password@localhost/db');
     const transports = stubTransports();
 
-    await main(['--database=app', '--access-mode=restricted'], transports);
+    started.push(await main(['--database=app', '--access-mode=restricted'], transports));
 
     const factory = transports.stdio.mock.calls[0]?.[0];
     if (!factory) {

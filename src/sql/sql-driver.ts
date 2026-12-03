@@ -244,7 +244,7 @@ export function maskError(error: unknown, uri: string | undefined): string {
 
 const CANCEL_REQUEST_CODE = 80_877_102;
 const SSL_REQUEST_CODE = 80_877_103;
-/** How long a cancel connection may stay open, so a blackholed host cannot hold it. */
+/** How long a cancel exchange may take in all, so a blackholed or slow host cannot hold its socket. */
 const CANCEL_TIMEOUT_MS = 5000;
 const APPLICATION_NAME = 'postgres-mcp';
 /** How long a call waits for a free client when all of the pool's connections are busy. */
@@ -309,7 +309,8 @@ function cancelTarget(client: pg.PoolClient): CancelTarget | undefined {
     port: client.port,
     processID: backend.processID,
     secretKey: backend.secretKey,
-    ssl: typeof ssl === 'object' && ssl !== null ? ssl : ssl === true,
+    // pg encrypts on any truthy ssl, a string left over from a connection string included.
+    ssl: typeof ssl === 'object' && ssl !== null ? ssl : Boolean(ssl),
     sslNegotiation: direct ? 'direct' : 'postgres',
   };
 }
@@ -356,29 +357,44 @@ export function sendCancelRequest(target: CancelTarget): Promise<void> {
   const message = cancelRequestMessage(target);
   const { host, port, ssl } = target;
   return new Promise<void>((resolve) => {
-    // The timeout keeps a blackholed host from holding the socket.
-    const watch = (socket: net.Socket): void => {
-      socket.setTimeout(CANCEL_TIMEOUT_MS, () => {
-        socket.destroy();
-      });
-      socket.once('error', (error) => {
-        logLine(`Error sending cancel request: ${error.message}`);
-        resolve();
-      });
-      socket.once('close', () => {
-        resolve();
-      });
+    /** The outermost socket of the exchange: the TCP socket, then the TLS socket wrapping it. */
+    let live: net.Socket | undefined;
+    let failed = false;
+    // A deadline for the whole exchange, so neither a blackholed host nor one that trickles bytes can hold the socket.
+    const deadline = setTimeout(() => {
+      live?.destroy();
+    }, CANCEL_TIMEOUT_MS);
+    const finish = (): void => {
+      clearTimeout(deadline);
+      resolve();
     };
-    const sendOverTls = (socket: tls.TLSSocket): void => {
-      watch(socket);
-      socket.once('secureConnect', () => {
-        socket.end(message);
-      });
+    const fail = (error: unknown): void => {
+      if (!failed) {
+        failed = true;
+        logLine(`Error sending cancel request: ${errorMessage(error)}`);
+      }
+      live?.destroy();
+      finish();
+    };
+    const watch = <S extends net.Socket>(socket: S): S => {
+      live = socket;
+      socket.on('error', fail);
+      socket.once('close', finish);
+      return socket;
+    };
+    const sendOverTls = (options: tls.ConnectionOptions): void => {
+      try {
+        const socket = watch(tls.connect(options));
+        socket.once('secureConnect', () => {
+          socket.end(message);
+        });
+      } catch (error) {
+        fail(error);
+      }
     };
 
-    if (host.startsWith('/') || ssl === false) {
-      const socket = host.startsWith('/') ? net.connect(`${host}/.s.PGSQL.${port}`) : net.connect(port, host);
-      watch(socket);
+    if (host.startsWith('/') || !ssl) {
+      const socket = watch(host.startsWith('/') ? net.connect(`${host}/.s.PGSQL.${port}`) : net.connect(port, host));
       socket.once('connect', () => {
         socket.end(message);
       });
@@ -386,21 +402,21 @@ export function sendCancelRequest(target: CancelTarget): Promise<void> {
     }
     const options = cancelTlsOptions(target);
     if (target.sslNegotiation === 'direct') {
-      sendOverTls(tls.connect({ ...options, port, ALPNProtocols: ['postgresql'] }));
+      sendOverTls({ ...options, port, ALPNProtocols: ['postgresql'] });
       return;
     }
-    const socket = net.connect(port, host);
-    watch(socket);
+    const socket = watch(net.connect(port, host));
     socket.once('connect', () => {
       socket.write(sslRequestMessage());
     });
     socket.once('data', (data) => {
-      if (data.toString('latin1', 0, 1) !== 'S') {
+      // The whole reply must be `S`: bytes after it would reach the TLS layer unauthenticated.
+      if (data.toString('latin1') !== 'S') {
         log('WARNING', 'Cannot cancel query: the server refused TLS for the cancel request');
         socket.destroy();
         return;
       }
-      sendOverTls(tls.connect({ ...options, socket }));
+      sendOverTls({ ...options, socket });
     });
   });
 }

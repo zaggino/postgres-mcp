@@ -505,6 +505,13 @@ test('a cancel on a TLS connection asks for TLS first and never sends the backen
   expect(received.toString('hex')).toBe('0000000804d2162f');
 });
 
+test('a cancel on a TLS connection is not sent when the reply to its SSLRequest carries more than S', async () => {
+  const received = await bytesReceivedByCancel({ rejectUnauthorized: false }, 'postgres', (socket) => {
+    socket.write('Sx');
+  });
+  expect(received.toString('hex')).toBe('0000000804d2162f');
+});
+
 test('a cancel on a direct-TLS connection starts with a TLS handshake instead of an SSLRequest', async () => {
   const received = await bytesReceivedByCancel(true, 'direct', (socket) => {
     socket.destroy();

@@ -206,3 +206,57 @@ test('an alias named after a column does not hide the column in WHERE', async ()
   expect(toRecord(filters)).toEqual({ users: ['name'] });
   expect(toRecord(equalities)).toEqual({ users: ['name'] });
 });
+
+test('an unqualified column of the enclosing query in a correlated subquery is credited to the outer table', async () => {
+  const { conditions } = await columnsOf('SELECT o.a FROM orders o WHERE EXISTS (SELECT 1 FROM items WHERE oid = id)', {
+    orders: ['a', 'id'],
+    items: ['oid'],
+  });
+
+  expect(conditions).toEqual({ orders: ['id'], items: ['oid'] });
+});
+
+test('an unqualified column the subquery table has is not credited to the outer table too', async () => {
+  const { conditions } = await columnsOf('SELECT o.a FROM orders o WHERE EXISTS (SELECT 1 FROM items WHERE oid = id)', {
+    orders: ['a', 'id'],
+    items: ['id', 'oid'],
+  });
+
+  expect(conditions).toEqual({ items: ['id', 'oid'] });
+});
+
+test('an output column of a derived table in a subquery is not credited to the outer table', async () => {
+  const { conditions } = await columnsOf(
+    'SELECT t.a FROM t WHERE EXISTS (SELECT 1 FROM (SELECT u.b AS id FROM u) d WHERE id = 5)',
+    { t: ['a', 'id'], u: ['b'] }
+  );
+
+  expect(conditions).toEqual({});
+});
+
+test('the tables inside a FROM subquery are no candidates for the outer unqualified columns', async () => {
+  const { conditions } = await columnsOf('SELECT x FROM (SELECT inner_t.y FROM inner_t) d JOIN t ON true WHERE k = 1', {
+    inner_t: ['y', 'k'],
+    t: ['x', 'k'],
+  });
+
+  expect(conditions).toEqual({ t: ['k'] });
+});
+
+test('a CTE defined inside a FROM subquery does not hide an outer table of the same name', async () => {
+  const { used } = await columnsOf('SELECT c.v FROM (WITH c AS (SELECT 1 AS v) SELECT c.v FROM c) d, c');
+
+  expect(used).toEqual({ c: ['v'] });
+});
+
+test('a qualifier in a FROM subquery not marked LATERAL skips the sibling FROM items', async () => {
+  const { used } = await columnsOf('SELECT (SELECT 1 FROM (SELECT t.f FROM v) z, u t) FROM t');
+
+  expect(used).toEqual({ t: ['f'] });
+});
+
+test('a qualifier in a LATERAL subquery reaches the sibling FROM items', async () => {
+  const { used } = await columnsOf('SELECT 1 FROM u t2, LATERAL (SELECT t2.f) z');
+
+  expect(used).toEqual({ u: ['f'] });
+});

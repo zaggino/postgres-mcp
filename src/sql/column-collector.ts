@@ -61,8 +61,10 @@ export class TableAliasVisitor extends Visitor {
 /** The tables a query level reads, and its table aliases resolved to table names. */
 interface Scope {
   readonly aliases: ReadonlyMap<string, string>;
-  /** Derived-table aliases and CTE names (and aliases of CTEs) in this scope. */
+  /** Derived-table aliases and CTE names (and aliases of CTEs and other FROM items that are no table) in this scope. */
   readonly derived: ReadonlySet<string>;
+  /** The level also reads something other than a table (a subquery, a CTE, a function), whose columns are unknown. */
+  readonly opaque: boolean;
   readonly tables: ReadonlySet<string>;
 }
 
@@ -72,15 +74,49 @@ function cteNamesOf(withClause: AstNode | undefined): string[] {
 }
 
 /**
- * The tables and table aliases under `roots`, such as a SelectStmt's FROM items. Each root is walked on its own, so the
- * tables keep root order (one walk over the list would reach a top-level table before a subquery's). `ctes` are the CTE names visible at that level.
+ * The tables and table aliases a SelectStmt's FROM items name, in FROM order. Joins and TABLESAMPLE are entered;
+ * subqueries, CTEs and functions are not: they name no table of this level. `ctes` are the CTE names visible there.
  */
-function scopeOf(roots: readonly AstNode[], ctes: ReadonlySet<string>): Scope {
-  const aliasVisitor = new TableAliasVisitor(ctes);
-  for (const root of roots) {
-    aliasVisitor.visit(root);
+function scopeOf(fromItems: readonly AstNode[], ctes: ReadonlySet<string>): Scope {
+  const aliases = new Map<string, string>();
+  const derived = new Set<string>();
+  const tables = new Set<string>();
+  let opaque = false;
+  const add = (item: AstNode | undefined): void => {
+    if (item === undefined) {
+      return;
+    }
+    const aliasname = item.node('alias')?.string('aliasname');
+    const relname = item.string('relname');
+    if (item.is('JoinExpr')) {
+      add(item.node('larg'));
+      add(item.node('rarg'));
+    } else if (item.is('RangeTableSample')) {
+      add(item.node('relation'));
+    } else if (
+      item.is('RangeVar') &&
+      relname !== undefined &&
+      !(item.string('schemaname') === undefined && ctes.has(relname))
+    ) {
+      tables.add(relname);
+      if (aliasname !== undefined) {
+        aliases.set(aliasname, relname);
+      }
+    } else {
+      // A CTE reference, a subquery, a function or a table function: its columns come from elsewhere.
+      opaque = true;
+      if (item.is('RangeVar') && relname !== undefined) {
+        derived.add(relname);
+      }
+      if (aliasname !== undefined) {
+        derived.add(aliasname);
+      }
+    }
+  };
+  for (const item of fromItems) {
+    add(item);
   }
-  return { tables: aliasVisitor.tables, aliases: aliasVisitor.aliases, derived: aliasVisitor.derived };
+  return { aliases, derived, opaque, tables };
 }
 
 /**
@@ -219,10 +255,6 @@ class ColumnWalk {
       this.select(node, step.level);
     } else if (node.is('ColumnRef')) {
       this.columnRef(node, step.level, sinks);
-    } else if (node.is('JoinExpr')) {
-      // The ON condition of a join is a condition and a filter; the joined items are not.
-      this.walkAll(stepsAt(step.level, [node.node('larg'), node.node('rarg')], sinks));
-      this.walkAll(stepsAt(step.level, [node.node('quals')], [...sinks, this.conditions, this.filters]));
     } else if (sinks.includes(this.filters) && comparesForEquality(node)) {
       // Only a column that is itself an operand is compared for equality, not one inside an operand's expression.
       for (const child of node.children()) {
@@ -249,6 +281,9 @@ class ColumnWalk {
     const own = cteNamesOf(select.node('withClause'));
     const ctes = own.length === 0 ? outer.ctes : new Set([...outer.ctes, ...own]);
     const level: Level = { scopes: [...outer.scopes, scopeOf(select.nodes('fromClause'), ctes)], ctes };
+    // The other fields sit beside this level: set-operation arms, VALUES and LIMIT see its CTEs, and so do the
+    // subqueries in its FROM that are not LATERAL.
+    const beside: Level = { scopes: outer.scopes, ctes };
     const plain = [this.used];
     const condition = [...plain, this.conditions];
     const filter = [...condition, this.filters];
@@ -271,7 +306,9 @@ class ColumnWalk {
       return (name === undefined ? undefined : aliases.get(name)) ?? node;
     };
     walk([select.node('whereClause')], filter);
-    walk(select.nodes('fromClause'), plain);
+    for (const item of select.nodes('fromClause')) {
+      this.fromItem(item, level, beside);
+    }
     walk(select.nodes('groupClause'), plain);
     walk(select.nodes('distinctClause').map(outputFirst), plain);
     walk(select.nodes('windowClause'), plain);
@@ -281,9 +318,7 @@ class ColumnWalk {
       condition
     );
 
-    // The other fields sit beside this level: set-operation arms, VALUES and LIMIT see its CTEs, and the WITH clause
-    // sees the CTEs around it (the walk adds its own per CTE body).
-    const beside: Level = { scopes: outer.scopes, ctes };
+    // The WITH clause sees the CTEs around it (the walk adds its own per CTE body).
     for (const field of Object.keys(select.fields)) {
       if (NESTED_ONLY_FIELDS.has(field)) {
         // `operand` gives one node, a list of nodes or nothing; the steps want a list.
@@ -293,7 +328,29 @@ class ColumnWalk {
     }
   }
 
-  /** A column reference; a single name is placed by the catalog among the tables of its level. */
+  /**
+   * A FROM item of `level`. The ON condition of a join is a condition and a filter; the joined items are not. A
+   * subquery not marked LATERAL sees the levels around this one but not its sibling FROM items, as in Postgres.
+   */
+  private fromItem(item: AstNode, level: Level, beside: Level): void {
+    if (item.is('JoinExpr')) {
+      for (const side of [item.node('larg'), item.node('rarg')]) {
+        if (side) {
+          this.fromItem(side, level, beside);
+        }
+      }
+      this.walkAll(stepsAt(level, [item.node('quals')], [this.used, this.conditions, this.filters]));
+    } else {
+      // A function in FROM sees its siblings whether or not it is marked LATERAL.
+      const seesSiblings = !item.is('RangeSubselect') || item.fields.lateral === true;
+      this.walk({ node: item, level: seesSiblings ? level : beside, sinks: [this.used] });
+    }
+  }
+
+  /**
+   * A column reference. A single name is placed by the catalog among the tables of its level, or of the innermost level
+   * around it that has the column.
+   */
   private columnRef(node: AstNode, level: Level, sinks: readonly Found[]): void {
     // A column outside every SelectStmt (in an UPDATE, say) is not collected.
     const scope = level.scopes.at(-1);
@@ -303,9 +360,9 @@ class ColumnWalk {
       return;
     }
     if (fields.length === 1) {
-      const tables = [...scope.tables];
+      const scopes = level.scopes.toReversed().map(({ tables, opaque }) => ({ tables: [...tables], opaque }));
       for (const found of sinks) {
-        found.unresolved.push({ column: first, tables });
+        found.unresolved.push({ column: first, scopes });
       }
     } else if (fields.length === 2 && second !== undefined && second !== '*') {
       // Qualified column (e.g., u.name), possibly of an enclosing query (a correlated reference).

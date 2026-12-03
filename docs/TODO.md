@@ -18,10 +18,6 @@ Its agent instructions require the file itself to be updated in the same change 
 
 The fallback plan built in `src/explain/explain-plan.ts` has no `Node Type`, so `ExplainPlanArtifact` in `src/artifacts.ts` cannot be created from it.
 
-## 2026-11-26 · Minor · Security · Publishing has no approval gate
-
-The `main` environment that `.github/workflows/release-please.yml` publishes from only restricts deployments to the `main` branch, so merging a release PR (or dispatching the workflow with `publish`) publishes to npm without a second person's approval. Required reviewers cannot simply be added to `main`: the `release-please` job uses it too and would then wait for approval on every push. Move the `publish` job to its own environment (and the npm trusted publisher with it) with required reviewers, "Prevent self-review" on and admin bypass off, or the person who triggers a run can approve it alone. (Creating `v*` tags, which the publish guard trusts, is already limited to admins by the "release tags: creation" ruleset.)
-
 ## 2026-11-26 · Minor · Tooling · `promise-function-async` and `strict-boolean-expressions` are switched off
 
 `oxlint.config.ts` switches off `typescript/promise-function-async` (50 findings) and `typescript/strict-boolean-expressions` (40) because some of their fixes change behaviour.
@@ -170,14 +166,6 @@ In unrestricted mode, SQL that ends its own transaction (`COMMIT; SELECT ...`) h
 
 The `replace parameters` tests in `tests/unit/index/dta-calc.test.ts` spy on `extractStmtColumns`/`identifyParameterColumn`/`getColumnStatistics` and hand-build `ColumnStats`; move them to `tests/unit/sql/bind-params.test.ts` on the `statsDriver` seam and make those methods private.
 
-## 2026-11-29 · Minor · Bug · Unqualified outer columns in a correlated subquery are dropped
-
-An unqualified column inside a subquery gets only the subquery's tables as candidates, so an outer column referenced without a qualifier is lost.
-
-## 2026-11-29 · Minor · Bug · A scope's tables include those of its FROM subqueries
-
-`scopeOf` walks FROM items with the unbounded `TableAliasVisitor`, so `FROM (SELECT … FROM inner_t) d JOIN t` lists `inner_t` as a candidate for outer unqualified columns, and a nested WITH's names apply to every RangeVar visited later in that walk. Remedy: replace `TableAliasVisitor` with a function over the FROM items that stops at `RangeSubselect` and `SelectStmt`; it is the last `Visitor` subclass, so `Visitor` could go too.
-
 ## 2026-11-29 · Minor · Bug · The catalog column lookup keys tables by bare name
 
 Collectors drop the schema, so two tables of the same name in different schemas are conflated, and a table outside `search_path` is unknown to `CatalogColumns` (handled only by the single-candidate fallback).
@@ -189,10 +177,6 @@ The precheck (`shadowPrecheck` in `src/sql/shadow-check.ts`, run by `ClientExecu
 ## 2026-11-30 · Minor · Performance · The shadow precheck adds a round trip to every restricted statement
 
 `SafeSqlDriver` in `src/sql/safe-sql.ts` sends `shadowPrecheck` (`src/sql/shadow-check.ts`) before every restricted statement, including each internal query of the health checks and every `EXPLAIN` the index advisor sends, and again for each query an `executeTable` transform sends through its nested `SafeSqlDriver`. The operator list always holds the implicit comparison set, and the unseen-cast, domain CHECK and range arms take no names, so they never skip; the type arm is a recursive query over `pg_type`, and the `trusted_owner` CTE calls `pg_has_role` once per role. Remembering the names already cleared on the call's `ClientExecutor` (`src/sql/sql-driver.ts`) for the rest of its transaction would remove the repeats.
-
-## 2026-11-30 · Minor · Bug · A non-LATERAL FROM subquery resolves qualifiers against its sibling FROM items
-
-`ColumnWalk.select` (`src/sql/column-collector.ts`) walks a FROM subquery with the enclosing level's scope on the chain, so a qualifier inside it can resolve to a sibling FROM item: in `SELECT (SELECT 1 FROM (SELECT t.f FROM v) z, u t) FROM t`, `t.f` is credited to `u`. Postgres lets only a LATERAL subquery see its siblings; a non-LATERAL one should see the levels around the FROM but not the FROM itself.
 
 ## 2026-11-30 · Minor · Bug · A WITH on a data-modifying statement is invisible to its SELECT
 
@@ -225,3 +209,7 @@ Since domain CHECKs moved to a name-independent arm, `typeArm` in `src/sql/shado
 ## 2026-12-03 · Minor · Bug · An ordinal ORDER BY or DISTINCT ON item credits no column
 
 `ColumnWalk.select` (`src/sql/column-collector.ts`) resolves a single name in ORDER BY and DISTINCT ON to the target-list expression of that name, but not a position: in `SELECT lower(email) FROM users ORDER BY 1` the integer constant names the first output column, whose `users.email` is then not recorded as a condition, so the advisor ignores the sort. Resolve a positive integer constant to the target-list entry at that position.
+
+## 2026-12-03 · Minor · Refactor · `TableAliasVisitor` and `Visitor` serve only whole-statement table lists
+
+The column collector builds each level's scope from its FROM items (`scopeOf` in `src/sql/column-collector.ts`), so `TableAliasVisitor` there and the pglast-style `Visitor` it extends (`src/sql/pg-ast.ts`) remain only for `isAnalyzableStmt` (`src/index/index-opt-base.ts`), which lists every table of a statement, and `SqlBindParams.parseScope` (`src/sql/bind-params.ts`) and its test helper, which read every alias. Replace both with a plain recursive walk over the tree and delete `Visitor`.

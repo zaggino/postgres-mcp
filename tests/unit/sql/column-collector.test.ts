@@ -260,3 +260,33 @@ test('a qualifier in a LATERAL subquery reaches the sibling FROM items', async (
 
   expect(used).toEqual({ u: ['f'] });
 });
+
+test('an unqualified column in a LATERAL subquery skips the FROM items after it', async () => {
+  const { conditions } = await columnsOf(
+    'SELECT 1 FROM outer_t o WHERE EXISTS (SELECT 1 FROM LATERAL (SELECT 1 WHERE x > 0) s, inner_t i)',
+    { outer_t: ['x'], inner_t: ['x'] }
+  );
+
+  expect(conditions).toEqual({ outer_t: ['x'] });
+});
+
+test('a name a column alias gives a table is not credited to an outer table', async () => {
+  const { conditions } = await columnsOf(
+    'SELECT 1 FROM outer_t WHERE EXISTS (SELECT 1 FROM inner_t AS i(x) WHERE x = 1)',
+    {
+      outer_t: ['x'],
+      inner_t: ['a'],
+    }
+  );
+
+  expect(conditions).toEqual({});
+});
+
+test('an ORDER BY name of a set operation in a subquery is not credited to an outer table', async () => {
+  const { conditions } = await columnsOf(
+    'SELECT 1 FROM outer_t t WHERE EXISTS (SELECT u.a FROM u UNION SELECT v.a FROM v ORDER BY a)',
+    { outer_t: ['a'], u: ['a'], v: ['a'] }
+  );
+
+  expect(conditions).toEqual({});
+});

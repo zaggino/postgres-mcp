@@ -100,8 +100,9 @@ export class CatalogColumns {
   /**
    * The tables of the innermost scope where the catalog shows `column`. A scope where no table has it ends the search
    * when something in it may produce the column: the one table whose columns are unknown (not visible to the catalog,
-   * or the read failed) then gets it, and with several such tables, or a derived table or CTE, nothing does (an output
-   * column of a derived table, say). Otherwise the search goes on to the enclosing scope.
+   * or the read failed) then gets it, even beside a derived table that may be the real owner, and with several such
+   * tables, or a derived table or CTE, nothing does (an output column of a derived table, say). Otherwise the search
+   * goes on to the enclosing scope.
    */
   private owners(column: string, scopes: readonly CandidateScope[]): readonly string[] {
     for (const { tables, opaque } of scopes) {

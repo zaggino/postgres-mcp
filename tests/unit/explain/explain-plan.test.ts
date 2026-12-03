@@ -228,6 +228,18 @@ describe(ExplainPlanTool, () => {
     expect(result).toHaveProperty('value', expect.stringContaining('No results'));
   });
 
+  it('reports a missing plan when EXPLAIN with hypothetical indexes returns none', async () => {
+    const { driver, executeResultSet } = createDriver();
+    executeResultSet.mockResolvedValue(cell({ 'QUERY PLAN': [] }));
+
+    const result = await new ExplainPlanTool(driver).explainWithHypotheticalIndexes('SELECT * FROM users', [
+      new IndexDefinition('users', ['name']),
+    ]);
+
+    expect(result).toBeInstanceOf(ErrorResult);
+    expect(result).toHaveProperty('value', 'Failed to generate a valid explain plan with the hypothetical indexes');
+  });
+
   it('replaces bind variables for LIKE queries even on PostgreSQL 16', async () => {
     bindParams.replacement = "SELECT * FROM users WHERE name LIKE '%John%'";
     const { driver, executeResultSet } = createDriver();

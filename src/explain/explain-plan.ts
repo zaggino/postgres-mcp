@@ -173,7 +173,7 @@ export class ExplainPlanTool {
     }
   }
 
-  /** Generate an explain plan for a query with the specified indexes enabled. */
+  /** Generate an explain plan for a query with the specified indexes enabled; undefined when EXPLAIN returned none. */
   async generateExplainPlanWithHypotheticalIndexes(
     queryText: string,
     indexes: readonly IndexDefinition[],
@@ -199,14 +199,8 @@ export class ExplainPlanTool {
       // The driver resets the session after the call, which drops these hypothetical indexes.
       const planResult = await queryRows(this.sqlDriver, explainPlanQuery);
 
-      // Extract the plan
       const planData = queryPlan(planResult);
-      if (Array.isArray(planData) && planData.length > 0) {
-        return planData[0];
-      }
-
-      // Return empty plan if no result
-      return { Plan: { 'Total Cost': Number.POSITIVE_INFINITY } };
+      return Array.isArray(planData) ? (planData[0] as unknown) : undefined;
     } catch (error) {
       logLine(`Error getting explain plan: ${errorMessage(error)}`);
       throw error;

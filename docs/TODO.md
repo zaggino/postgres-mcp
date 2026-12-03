@@ -170,10 +170,6 @@ In unrestricted mode, SQL that ends its own transaction (`COMMIT; SELECT ...`) h
 
 The `replace parameters` tests in `tests/unit/index/dta-calc.test.ts` spy on `extractStmtColumns`/`identifyParameterColumn`/`getColumnStatistics` and hand-build `ColumnStats`; move them to `tests/unit/sql/bind-params.test.ts` on the `statsDriver` seam and make those methods private.
 
-## 2026-11-29 · Minor · Bug · Target-list aliases are shared across query levels
-
-The target-list alias map of `ColumnWalk` (`src/sql/column-collector.ts`) is keyed by name only for the whole statement, so in `SELECT a AS x FROM t WHERE k IN (SELECT b AS x FROM u) ORDER BY x` the inner `x` overwrites the outer before ORDER BY, and the condition columns drop `a`. Any subquery walked before a clause has its aliases recorded first: a select-list subquery's before the outer WHERE (`SELECT a, (SELECT max(b) AS a FROM u) FROM t WHERE a = 1` loses `t.a` as a condition), a FROM subquery's before the outer HAVING and ORDER BY (`SELECT * FROM (SELECT a AS x FROM t) s ORDER BY x`). Keying aliases by the level that defines them also removes the ORDER BY special case and `aliasNamed` in `ColumnWalk`, and the step that expands an alias without recording it as used.
-
 ## 2026-11-29 · Minor · Bug · Unqualified outer columns in a correlated subquery are dropped
 
 An unqualified column inside a subquery gets only the subquery's tables as candidates, so an outer column referenced without a qualifier is lost.
@@ -194,10 +190,6 @@ The precheck (`shadowPrecheck` in `src/sql/shadow-check.ts`, run by `ClientExecu
 
 `SafeSqlDriver` in `src/sql/safe-sql.ts` sends `shadowPrecheck` (`src/sql/shadow-check.ts`) before every restricted statement, including each internal query of the health checks and every `EXPLAIN` the index advisor sends, and again for each query an `executeTable` transform sends through its nested `SafeSqlDriver`. The operator list always holds the implicit comparison set, and the unseen-cast, domain CHECK and range arms take no names, so they never skip; the type arm is a recursive query over `pg_type`, and the `trusted_owner` CTE calls `pg_has_role` once per role. Remembering the names already cleared on the call's `ClientExecutor` (`src/sql/sql-driver.ts`) for the rest of its transaction would remove the repeats.
 
-## 2026-11-30 · Minor · Bug · A target-list alias named after a column hides that column
-
-`ColumnWalk.columnRef` (`src/sql/column-collector.ts`) skips every single-name reference that matches a target-list alias, in any clause, so `SELECT lower(name) AS name FROM users` and `SELECT id AS id FROM t WHERE id = 1` never record `name` or `id` as used or as a condition, and the advisor cannot propose an index on them. Postgres resolves such a name as the input column everywhere except ORDER BY (and GROUP BY when no column matches); only those clauses should treat it as an alias.
-
 ## 2026-11-30 · Minor · Bug · A non-LATERAL FROM subquery resolves qualifiers against its sibling FROM items
 
 `ColumnWalk.select` (`src/sql/column-collector.ts`) walks a FROM subquery with the enclosing level's scope on the chain, so a qualifier inside it can resolve to a sibling FROM item: in `SELECT (SELECT 1 FROM (SELECT t.f FROM v) z, u t) FROM t`, `t.f` is credited to `u`. Postgres lets only a LATERAL subquery see its siblings; a non-LATERAL one should see the levels around the FROM but not the FROM itself.
@@ -216,15 +208,11 @@ The `WithClause` branch of `ColumnWalk.walk` (`src/sql/column-collector.ts`) add
 
 ## 2026-11-30 · Minor · Refactor · The column collector models one column role as four parallel sinks
 
-`ColumnWalk` in `src/sql/column-collector.ts` records columns into four `Found` sinks (`used`, `conditions`, `filters`, `equalities`), although equalities are a subset of filters, which are a subset of conditions. The walk asks which clause it is in by sink identity (`sinks.includes(this.filters)`), alias expansion drops sinks by a deny-list that a new sink must be added to, `collectColumns` resolves the same names through the catalog four times, and `generateCandidates` in `src/index/dta-calc.ts` merges the sets back and rebuilds the order in `orderIndexColumns`. Record one role per column instead (equality, filter, sort, used; strongest wins), clamp equality to filter in alias expansion, resolve once, and rank by lookup. An alias expanded with `used: false` can yield a condition column that is not in `used`; keep `used` as a separate flag if that must survive.
+`ColumnWalk` in `src/sql/column-collector.ts` records columns into four `Found` sinks (`used`, `conditions`, `filters`, `equalities`), although equalities are a subset of filters, which are a subset of conditions. The walk asks which clause it is in by sink identity (`sinks.includes(this.filters)`), `collectColumns` resolves the same names through the catalog four times, and `generateCandidates` in `src/index/dta-calc.ts` merges the sets back and rebuilds the order in `orderIndexColumns`. Record one role per column instead (equality, filter, sort, used; strongest wins), resolve once, and rank by lookup.
 
 ## 2026-11-30 · Minor · Refactor · Advisor candidates are generated from columns no condition uses
 
 `generateCandidates` in `src/index/dta-calc.ts` builds every combination of a table's used columns and only then drops, in `filterCandidatesByQueryConditions`, each candidate with a column outside the conditions. Keeping only condition columns before `combinations` gives the same candidates without the wasted ones, and reduces `filterCandidatesByQueryConditions` (called directly by a test in `tests/unit/index/dta-calc.test.ts`) to that predicate.
-
-## 2026-11-30 · Minor · Refactor · The column walk keeps a breadth-first queue only for alias precedence
-
-`ColumnWalk.walk` in `src/sql/column-collector.ts` walks a FIFO queue, and `select()` returns the steps of the fields beside a level so they are reached in breadth-first order. The order no longer reaches the index candidates; it only decides which target-list alias wins when two share a name, and keying aliases by level ("Target-list aliases are shared across query levels") would remove that too. Then the walk can be plain recursion, with `select()` recursing directly.
 
 ## 2026-11-30 · Minor · Security · Allowlisted function names reach superuser-owned extension overloads
 

@@ -152,8 +152,11 @@ test('$n placeholders are ignored and the compared columns are collected', async
   });
 });
 
+/** Every column the stats tests bind, in the one table `t`; every other query answers with the stats `row`. */
+const STATS_CATALOG = { t: ['id', 'price', 'n', 'name', 'größe', 'age', 'span'] };
+
 function statsDriver(row: Row): SqlExecutor {
-  return fakeExecutor(() => [row]);
+  return catalogExecutor(STATS_CATALOG, () => [row]);
 }
 
 test('columns inside bare SQL/JSON structs are collected', async () => {
@@ -323,4 +326,18 @@ test('BETWEEN and AND keep the case and spacing they were written in', async () 
   const result = await bind.replaceParameters('SELECT * FROM t WHERE a BETWEEN  $1\n  AND $2');
 
   expect(result).toBe('SELECT * FROM t WHERE a BETWEEN  10\n  AND 100');
+});
+
+test('a BETWEEN column qualified by the relname of a schema-qualified table is bound from its statistics', async () => {
+  const row = { type_schema: 'pg_catalog', type_name: 'int8', common_vals: '{1000}', common_freqs: [0.5] };
+  const bind = bindParams(
+    catalogExecutor({ 's.t': ['n'] }, () => [{ ...row, histogram_bounds: null }], {
+      canonical: { 's.t': 's.t' },
+      schemas: { 's.t': 's' },
+    })
+  );
+
+  await expect(bind.replaceParameters('SELECT 1 FROM s.t WHERE t.n BETWEEN $1 AND $2')).resolves.toBe(
+    `SELECT 1 FROM s.t WHERE t.n BETWEEN '950'::"pg_catalog"."int8" AND '1050'::"pg_catalog"."int8"`
+  );
 });

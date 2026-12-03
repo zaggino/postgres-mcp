@@ -34,7 +34,12 @@ type TableColumns = ReadonlyMap<string, Iterable<string>>;
 /** The tables, columns and aliases of the query being bound; alias keys are lowercased. */
 interface Scope {
   tableColumns: Map<string, Set<string>>;
+  /** Qualifier to table key: each table's relname, overwritten by the aliases. */
   aliases: ReadonlyMap<string, string>;
+}
+
+function emptyScope(): Scope {
+  return { tableColumns: new Map(), aliases: new Map() };
 }
 
 /** What the text before a parameter says about the comparison it takes part in. */
@@ -424,20 +429,17 @@ function spliceParams(text: string, replacements: ReadonlyMap<number, Sql>): str
   return text.replaceAll(PARAM_PATTERN, (param: string, offset: number) => replacements.get(offset) ?? param);
 }
 
+/** The parameters are the schema and table name the catalog resolved, and the column: schema and table are matched, never the bare name. */
 const STATS_QUERY = `
-            SELECT
-                udt_schema as type_schema,
-                udt_name as type_name,
-                most_common_vals as common_vals,
-                most_common_freqs as common_freqs,
-                histogram_bounds
-            FROM pg_stats
-            JOIN information_schema.columns
-                ON pg_stats.schemaname = information_schema.columns.table_schema
-                AND pg_stats.tablename = information_schema.columns.table_name
-                AND pg_stats.attname = information_schema.columns.column_name
-            WHERE pg_stats.tablename = {}
-            AND pg_stats.attname = {}
+            SELECT col.udt_schema AS type_schema,
+                   col.udt_name AS type_name,
+                   s.most_common_vals AS common_vals,
+                   s.most_common_freqs AS common_freqs,
+                   s.histogram_bounds
+            FROM pg_catalog.pg_stats s
+            JOIN information_schema.columns col
+              ON col.table_schema = s.schemaname AND col.table_name = s.tablename AND col.column_name = s.attname
+            WHERE s.schemaname = {} AND s.tablename = {} AND s.attname = {}
             `;
 
 /** Replaces parameter placeholders with values based on column statistics. */
@@ -546,7 +548,15 @@ export class SqlBindParams {
 
   private async loadColumnStatistics(tableName: string, columnName: string): Promise<ColumnStats | null> {
     try {
-      const [row] = await SafeSqlDriver.executeParamQuery(this.sqlDriver, STATS_QUERY, [tableName, columnName]);
+      const table = await this.catalogColumns.table(tableName);
+      if (!table) {
+        return null;
+      }
+      const [row] = await SafeSqlDriver.executeParamQuery(this.sqlDriver, STATS_QUERY, [
+        table.schema,
+        table.relname,
+        columnName,
+      ]);
       return row ? toColumnStats(row) : null;
     } catch (error) {
       log('WARNING', `Error getting column statistics for ${tableName}.${columnName}: ${errorMessage(error)}`);
@@ -608,17 +618,28 @@ export class SqlBindParams {
       const { stmts } = await parseSql(query);
       const stmt = AstNode.from(stmts[0]?.stmt);
       if (!stmt?.is('SelectStmt')) {
-        return { tableColumns: new Map(), aliases: new Map() };
+        return emptyScope();
       }
       const aliasVisitor = new TableAliasVisitor();
       aliasVisitor.visit(stmt);
-      return {
-        tableColumns: await this.extractStmtColumns(stmt),
-        aliases: new Map([...aliasVisitor.aliases].map(([alias, table]) => [alias.toLowerCase(), table])),
-      };
+      const tableColumns = await this.extractStmtColumns(stmt);
+      const resolved = await this.catalogColumns.tables([...tableColumns.keys(), ...aliasVisitor.aliases.values()]);
+      // tableColumns is keyed by canonical names, so the qualifiers map to them: a table's relname (the first of that
+      // name wins), then the aliases, which hide the relname of their table
+      const aliases = new Map<string, string>();
+      for (const key of tableColumns.keys()) {
+        const relname = resolved.get(key)?.relname.toLowerCase();
+        if (relname !== undefined && !aliases.has(relname)) {
+          aliases.set(relname, key);
+        }
+      }
+      for (const [alias, table] of aliasVisitor.aliases) {
+        aliases.set(alias.toLowerCase(), resolved.get(table)?.key ?? table);
+      }
+      return { tableColumns, aliases };
     } catch {
       log('WARNING', 'Error extracting columns from query');
-      return { tableColumns: new Map(), aliases: new Map() };
+      return emptyScope();
     }
   }
 

@@ -1224,8 +1224,8 @@ describeWithPostgres('database tuning advisor', (postgres) => {
         'size'
       );
 
-      const unrestricted = await new DatabaseTuningAdvisor(sqlDriver).getTableSize('Size Test');
-      const restricted = await new DatabaseTuningAdvisor(new SafeSqlDriver(sqlDriver, [])).getTableSize('Size Test');
+      const unrestricted = await new DatabaseTuningAdvisor(sqlDriver).getTableSize('"Size Test"');
+      const restricted = await new DatabaseTuningAdvisor(new SafeSqlDriver(sqlDriver, [])).getTableSize('"Size Test"');
 
       expect(expected).toBeGreaterThan(0);
       expect(unrestricted).toBe(expected);
@@ -1254,6 +1254,102 @@ describeWithPostgres('database tuning advisor', (postgres) => {
       }
     } finally {
       await queryRows(sqlDriver, 'DROP TABLE IF EXISTS cc_orders; DROP TABLE IF EXISTS cc_users');
+    }
+  });
+
+  test('credits a schema-qualified column reference to its table, unrestricted and restricted', async () => {
+    await queryRows(
+      sqlDriver,
+      `DROP SCHEMA IF EXISTS dta_q CASCADE;
+       CREATE SCHEMA dta_q;
+       CREATE TABLE dta_q.items (id integer, y integer, z integer)`
+    );
+    try {
+      const sql = 'SELECT dta_q.items.z FROM dta_q.items WHERE dta_q.items.y = 5 AND id = 1';
+
+      for (const driver of [sqlDriver, new SafeSqlDriver(sqlDriver, [])]) {
+        const columns = await new SqlBindParams(driver, new CatalogColumns(driver)).extractColumns(sql);
+        expect(Object.fromEntries([...columns].map(([table, cols]) => [table, [...cols].sort()]))).toEqual({
+          'dta_q.items': ['id', 'y', 'z'],
+        });
+      }
+    } finally {
+      await queryRows(sqlDriver, 'DROP SCHEMA IF EXISTS dta_q CASCADE');
+    }
+  });
+
+  test('recommends an index on the same-named table of the schema the workload reads, unrestricted and restricted', async () => {
+    await queryRows(
+      sqlDriver,
+      `DROP SCHEMA IF EXISTS dta_s1 CASCADE;
+       DROP SCHEMA IF EXISTS dta_s2 CASCADE;
+       CREATE SCHEMA dta_s1;
+       CREATE SCHEMA dta_s2;
+       CREATE TABLE dta_s1."Items" (id integer, y integer, note text);
+       CREATE TABLE dta_s2."Items" (id integer, y integer, note text);
+       INSERT INTO dta_s1."Items" SELECT i, i, 'n' FROM generate_series(1, 5) AS i;
+       INSERT INTO dta_s2."Items" SELECT i, i % 1000, 'note ' || i FROM generate_series(1, 20000) AS i;
+       CREATE INDEX ON dta_s1."Items" (y);
+       ANALYZE dta_s1."Items";
+       ANALYZE dta_s2."Items"`
+    );
+    try {
+      const queries = ['SELECT id, note FROM dta_s2."Items" WHERE y = $1'];
+
+      for (const driver of [sqlDriver, new SafeSqlDriver(sqlDriver, [])]) {
+        await queryRows(sqlDriver, 'SELECT hypopg_reset()');
+        const dta = new DatabaseTuningAdvisor(driver, { budgetMb: 100, maxRuntimeSeconds: 120, maxIndexWidth: 3 });
+        const session = await dta.analyzeWorkload({ queryList: queries, minCalls: 1, minAvgTimeMs: 0 });
+
+        const onS2 = session.recommendations.filter((rec) => rec.table === 'dta_s2."Items"');
+        expect(onS2.map((rec) => rec.columns)).toEqual([['y']]);
+        expect(onS2[0]?.definition).toContain('ON dta_s2."Items"');
+        expect(session.recommendations.some((rec) => rec.table.startsWith('dta_s1'))).toBe(false);
+      }
+    } finally {
+      await queryRows(sqlDriver, 'DROP SCHEMA IF EXISTS dta_s1 CASCADE; DROP SCHEMA IF EXISTS dta_s2 CASCADE');
+    }
+  });
+
+  test('recommends indexes for a role without USAGE on another schema that has indexes', async () => {
+    await queryRows(
+      sqlDriver,
+      `DROP SCHEMA IF EXISTS dta_priv CASCADE;
+       DROP SCHEMA IF EXISTS dta_pub CASCADE;
+       DROP ROLE IF EXISTS dta_limited;
+       CREATE SCHEMA dta_priv;
+       CREATE TABLE dta_priv.secrets (id integer, owner_id integer);
+       CREATE INDEX ON dta_priv.secrets (owner_id);
+       REVOKE ALL ON SCHEMA dta_priv FROM PUBLIC;
+       CREATE SCHEMA dta_pub;
+       CREATE TABLE dta_pub.items (id integer, y integer);
+       INSERT INTO dta_pub.items SELECT i, i % 1000 FROM generate_series(1, 20000) AS i;
+       ANALYZE dta_pub.items;
+       CREATE ROLE dta_limited LOGIN PASSWORD 'dta_limited_pw';
+       GRANT USAGE ON SCHEMA dta_pub TO dta_limited;
+       GRANT SELECT ON dta_pub.items TO dta_limited;`
+    );
+    const url = new URL(postgres.connectionString());
+    url.username = 'dta_limited';
+    url.password = 'dta_limited_pw';
+    const limited = new SqlDriver({ engineUrl: url.toString() });
+    try {
+      for (const driver of [limited, new SafeSqlDriver(limited, [])]) {
+        const dta = new DatabaseTuningAdvisor(driver, { budgetMb: 100, maxRuntimeSeconds: 120, maxIndexWidth: 3 });
+        const session = await dta.analyzeWorkload({
+          queryList: ['SELECT id FROM dta_pub.items WHERE y = $1'],
+          minCalls: 1,
+          minAvgTimeMs: 0,
+        });
+
+        expect(session.recommendations.map((rec) => [rec.table, rec.columns])).toEqual([['dta_pub.items', ['y']]]);
+      }
+    } finally {
+      await limited.conn?.close();
+      await queryRows(
+        sqlDriver,
+        'DROP SCHEMA IF EXISTS dta_priv CASCADE; DROP SCHEMA IF EXISTS dta_pub CASCADE; DROP ROLE IF EXISTS dta_limited'
+      );
     }
   });
 });

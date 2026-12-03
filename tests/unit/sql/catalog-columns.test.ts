@@ -3,7 +3,7 @@ import { beforeAll, expect, test } from 'vitest';
 import { CatalogColumns } from '../../../src/sql/catalog-columns.ts';
 import { collectColumns } from '../../../src/sql/column-collector.ts';
 import { AstNode, loadParser, parseSql } from '../../../src/sql/pg-ast.ts';
-import { catalogExecutor, isCatalogQuery } from '../../support/catalog.ts';
+import { catalogExecutor, FIRST_OID, isCatalogQuery } from '../../support/catalog.ts';
 import { fakeExecutor, sentQueries } from '../../support/fake-executor.ts';
 
 beforeAll(async () => {
@@ -91,4 +91,36 @@ test('after a failed catalog read the catalog is not queried again', async () =>
   await resolveColumns(catalog, 'SELECT 1 FROM items WHERE qty > 10');
 
   expect(sentQueries(executor.executeResultSet).filter(isCatalogQuery)).toHaveLength(1);
+});
+
+test('a table the catalog cannot resolve keeps its written, quoted name', async () => {
+  const catalog = new CatalogColumns(catalogExecutor({}));
+
+  await expect(resolveColumns(catalog, 'SELECT 1 FROM "Mixed" WHERE total > 10')).resolves.toEqual({
+    '"Mixed"': ['total'],
+  });
+});
+
+test('a table is looked up by written name or canonical key, and read once', async () => {
+  const executor = catalogExecutor({ 's2.items': ['id'] }, () => [], {
+    canonical: { 's2.items': '"S2".items' },
+    schemas: { 's2.items': 'S2' },
+  });
+  const catalog = new CatalogColumns(executor);
+
+  const written = await catalog.table('s2.items');
+  const canonical = await catalog.table('"S2".items');
+
+  expect(written).toEqual({ key: '"S2".items', schema: 'S2', relname: 'items', oid: FIRST_OID });
+  expect(canonical).toEqual(written);
+  expect(sentQueries(executor.executeResultSet).filter(isCatalogQuery)).toHaveLength(1);
+});
+
+test('a table the catalog does not have or cannot read gives no identity', async () => {
+  await expect(new CatalogColumns(catalogExecutor({})).table('missing')).resolves.toBeUndefined();
+
+  const failing = fakeExecutor(() => {
+    throw new Error('permission denied');
+  });
+  await expect(new CatalogColumns(failing).table('orders')).resolves.toBeUndefined();
 });

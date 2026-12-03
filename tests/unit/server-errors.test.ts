@@ -248,9 +248,23 @@ function withRecommendableIndex(): QueryHandler {
       return [rowsResult([{ 'QUERY PLAN': [{ Plan: plan }] }])];
     }
     if (text.includes('pg_catalog.pg_attribute')) {
-      return [rowsResult([{ table_name: 'users', column_name: 'name' }])];
+      return [
+        rowsResult([
+          {
+            table_name: 'users',
+            oid: 16_384,
+            canonical: 'users',
+            schema_name: 'public',
+            relname: 'users',
+            column_name: 'name',
+          },
+        ]),
+      ];
     }
-    if (text.includes('FROM information_schema.columns c')) {
+    if (text.includes('pg_get_indexdef')) {
+      return [rowsResult([])];
+    }
+    if (text.includes('AS potential_long_text')) {
       return [
         rowsResult([
           {

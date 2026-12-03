@@ -10,7 +10,6 @@ import * as cell from '../sql/cells.ts';
 import { TableAliasVisitor } from '../sql/column-collector.ts';
 import { readPgStatStatements, requireHypopg } from '../sql/extension-utils.ts';
 import { IndexDefinition } from '../sql/index-definition.ts';
-import { identifier } from '../sql/literal.ts';
 import { AstNode, parseSql } from '../sql/pg-ast.ts';
 import type { SqlExecutor } from '../sql/safe-sql.ts';
 import { SafeSqlDriver, queryRows } from '../sql/safe-sql.ts';
@@ -442,19 +441,26 @@ export abstract class IndexTuningBase {
       return cached;
     }
 
-    const statsQuery = `
-          SELECT COALESCE(SUM(avg_width), 0) AS total_width,
-                 COALESCE(SUM(n_distinct), 0) AS total_distinct
-          FROM pg_stats
-          WHERE tablename = {} AND attname = ANY({})
+    // The stats are matched on the schema and table name the catalog resolved; a table it does not know has none.
+    const ref = await this.catalogColumns.table(table);
+    let stats = { totalWidth: 0, totalDistinct: 0 };
+    if (ref) {
+      const statsQuery = `
+          SELECT COALESCE(SUM(s.avg_width), 0) AS total_width,
+                 COALESCE(SUM(s.n_distinct), 0) AS total_distinct
+          FROM pg_catalog.pg_stats s
+          WHERE s.schemaname = {} AND s.tablename = {} AND s.attname = ANY({})
           `;
-    const result = await SafeSqlDriver.executeParamQuery(this.sqlDriver, statsQuery, [table, columns]);
-    // An aggregate without GROUP BY always returns one row
-    const first = cell.single(result);
-    const sizeEstimate = this.estimateIndexSizeInternal({
-      totalWidth: cell.integer(first, 'total_width'),
-      totalDistinct: cell.numeric(first, 'total_distinct'),
-    });
+      const result = await SafeSqlDriver.executeParamQuery(this.sqlDriver, statsQuery, [
+        ref.schema,
+        ref.relname,
+        columns,
+      ]);
+      // An aggregate without GROUP BY always returns one row
+      const first = cell.single(result);
+      stats = { totalWidth: cell.integer(first, 'total_width'), totalDistinct: cell.numeric(first, 'total_distinct') };
+    }
+    const sizeEstimate = this.estimateIndexSizeInternal(stats);
     this.sizeEstimateCache.set(cacheKey, sizeEstimate);
     return sizeEstimate;
   }
@@ -547,36 +553,19 @@ export abstract class IndexTuningBase {
       return cached;
     }
 
-    let size: number;
-    try {
-      // to_regclass takes the quoted identifier as text and gives NULL for a missing table.
-      const query = 'SELECT pg_total_relation_size(to_regclass({})) AS rel_size';
-      const result = await SafeSqlDriver.executeParamQuery(this.sqlDriver, query, [identifier(table).toSql()]);
-
-      const relSize = cell.nullableInteger(cell.single(result), 'rel_size');
-      size = relSize ?? (await this.estimateTableSize(table));
-    } catch (error) {
-      log('WARNING', `Error getting table size for ${table}: ${errorMessage(error)}`);
-      size = await this.estimateTableSize(table);
+    let size = DEFAULT_TABLE_SIZE_BYTES;
+    const ref = await this.catalogColumns.table(table);
+    if (ref) {
+      try {
+        const query = 'SELECT pg_catalog.pg_total_relation_size({}::pg_catalog.oid) AS rel_size';
+        const result = await SafeSqlDriver.executeParamQuery(this.sqlDriver, query, [ref.oid]);
+        size = cell.nullableInteger(cell.single(result), 'rel_size') ?? DEFAULT_TABLE_SIZE_BYTES;
+      } catch (error) {
+        log('WARNING', `Error getting table size for ${table}: ${errorMessage(error)}`);
+      }
     }
     this.tableSizeCache.set(table, size);
     return size;
-  }
-
-  /** Estimate the size of a table if we can't get it from the database. */
-  async estimateTableSize(table: string): Promise<number> {
-    try {
-      const result = await SafeSqlDriver.executeParamQuery(this.sqlDriver, 'SELECT count(*) as row_count FROM {}', [
-        identifier(table),
-      ]);
-      const rowCount = cell.integer(cell.single(result), 'row_count');
-      // Rough estimate: assume 1KB per row
-      return rowCount * 1024;
-    } catch (error) {
-      log('WARNING', `Error estimating table size for ${table}: ${errorMessage(error)}`);
-    }
-
-    return DEFAULT_TABLE_SIZE_BYTES;
   }
 
   /** Generate index recommendations and the workload cost with them. */

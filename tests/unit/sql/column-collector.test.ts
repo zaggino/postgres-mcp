@@ -78,25 +78,7 @@ test('a correlated reference two levels down is credited to the outermost table'
   expect(conditions).toEqual({ a: ['id', 'k'], b: ['a_id', 'id'], c: ['b_id', 'k'] });
 });
 
-test('column aliases in HAVING and ORDER BY count as the columns they name', async () => {
-  await expect(
-    columnsOf(`
-      SELECT u.name, u.age, COUNT(o.id) as order_count , o.order_date as begin_order_date, o.status as order_status
-      FROM users u
-      LEFT JOIN orders o ON u.id = o.user_id
-      WHERE u.status = 'active'
-      GROUP BY u.name
-      HAVING order_count > 5
-      ORDER BY order_count DESC
-    `)
-  ).resolves.toEqual({
-    used: { users: ['age', 'id', 'name', 'status'], orders: ['id', 'order_date', 'status', 'user_id'] },
-    // o.id comes from HAVING COUNT(o.id) > 5; order_count itself is no column
-    conditions: { users: ['id', 'status'], orders: ['id', 'user_id'] },
-  });
-});
-
-test('a complex query with aliases in several conditions collects the underlying columns', async () => {
+test('a complex query with an ORDER BY alias collects the underlying columns', async () => {
   await expect(
     columnsOf(`
       SELECT
@@ -107,13 +89,14 @@ test('a complex query with aliases in several conditions collects the underlying
           SUM(o.total) as revenue
       FROM users u
       LEFT JOIN orders o ON u.id = o.user_id
-      WHERE u.status = 'active' AND join_year > 2020
+      WHERE u.status = 'active' AND EXTRACT(YEAR FROM u.created_at) > 2020
       GROUP BY u.name, u.email, join_year
-      HAVING order_count > 10 AND revenue > 1000
+      HAVING COUNT(o.id) > 10
       ORDER BY revenue DESC
     `)
   ).resolves.toEqual({
     used: { users: ['created_at', 'email', 'id', 'name', 'status'], orders: ['id', 'total', 'user_id'] },
+    // o.total comes from ORDER BY revenue, which is SUM(o.total)
     conditions: { users: ['created_at', 'id', 'status'], orders: ['id', 'total', 'user_id'] },
   });
 });
@@ -154,29 +137,8 @@ test('only columns a filter compares with =, IN or = ANY count as equalities', a
   expect(toRecord(equalities)).toEqual({ users: ['id'], orders: ['region', 'shop', 'status', 'user_id'] });
 });
 
-test('a column alias compared for equality counts its expression as a filter but not as an equality', async () => {
-  const { filters, equalities } = await usageOf(
-    'SELECT o.user_id, COUNT(o.id) AS order_count FROM orders o GROUP BY o.user_id HAVING order_count = 5'
-  );
-
-  expect(toRecord(filters)).toEqual({ orders: ['id'] });
-  expect(toRecord(equalities)).toEqual({});
-});
-
-test('a column alias in HAVING counts as a filter and one in ORDER BY does not', async () => {
-  const { filters } = await usageOf(`
-    SELECT o.user_id, COUNT(o.id) AS order_count, MAX(o.total) AS top
-    FROM orders o
-    GROUP BY o.user_id
-    HAVING order_count > 5
-    ORDER BY top DESC
-  `);
-
-  expect(toRecord(filters)).toEqual({ orders: ['id'] });
-});
-
-test('an ORDER BY on a column alias counts as the column it names', async () => {
-  const { conditions } = await columnsOf(`
+test('an ORDER BY on a column alias counts as a condition on the column it names, not as a filter', async () => {
+  const { conditions, filters } = await usageOf(`
     SELECT u.name, COUNT(o.id) as order_count
     FROM users u
     LEFT JOIN orders o ON u.id = o.user_id
@@ -186,7 +148,8 @@ test('an ORDER BY on a column alias counts as the column it names', async () => 
   `);
 
   // o.id comes from ORDER BY order_count, which is COUNT(o.id)
-  expect(conditions).toEqual({ users: ['id', 'status'], orders: ['id', 'user_id'] });
+  expect(toRecord(conditions)).toEqual({ users: ['id', 'status'], orders: ['id', 'user_id'] });
+  expect(toRecord(filters)).toEqual({ users: ['id', 'status'], orders: ['user_id'] });
 });
 
 test('the ON conditions of a three-way join count as conditions', async () => {
@@ -220,6 +183,26 @@ test('the columns of LIMIT and OFFSET subqueries are collected', async () => {
   expect(used).toEqual({ t: ['a', 'b'] });
 });
 
-test('an alias whose expression names the alias is not expanded forever', async () => {
-  await expect(columnsOf('SELECT x + 1 AS x FROM t WHERE x > 0', { t: ['x'] })).resolves.toBeDefined();
+test('a DISTINCT ON name reads the output column of that name before the input column', async () => {
+  const { used } = await columnsOf('SELECT DISTINCT ON (x) y AS x FROM t ORDER BY x', { t: ['x', 'y'] });
+
+  expect(used).toEqual({ t: ['y'] });
+});
+
+test('a subquery alias does not replace the outer ORDER BY alias of the same name', async () => {
+  const { conditions } = await columnsOf('SELECT a AS x FROM t WHERE k IN (SELECT b AS x FROM u) ORDER BY x', {
+    t: ['a', 'k'],
+    u: ['b'],
+  });
+
+  expect(conditions).toEqual({ t: ['a', 'k'] });
+});
+
+test('an alias named after a column does not hide the column in WHERE', async () => {
+  const { filters, equalities } = await usageOf("SELECT lower(name) AS name FROM users WHERE name = 'x'", {
+    users: ['name'],
+  });
+
+  expect(toRecord(filters)).toEqual({ users: ['name'] });
+  expect(toRecord(equalities)).toEqual({ users: ['name'] });
 });

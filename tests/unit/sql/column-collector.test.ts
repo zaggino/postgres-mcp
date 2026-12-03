@@ -321,3 +321,11 @@ test('the table list does not count a CTE of a data-modifying statement nested i
 
   expect([...visitor.tables]).toEqual([]);
 });
+
+test('an ORDER BY position after a composite expansion credits no column', async () => {
+  const { conditions } = await columnsOf('SELECT (u).*, lower(name) FROM users u ORDER BY 2', {
+    users: ['email', 'name'],
+  });
+
+  expect(conditions).toEqual({});
+});

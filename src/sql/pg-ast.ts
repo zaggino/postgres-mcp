@@ -98,7 +98,7 @@ const STRUCT_FIELD_TYPES: ReadonlyMap<string, ReadonlyMap<string, string>> = new
   // validator rejects it before reaching its fields.
   ['IndexStmt', new Map([['relation', 'RangeVar']])],
   // For the column collector, which scopes the CTEs of a WITH on a data-modifying statement. They grant nothing in
-  // restricted mode: none of these statements is on the node allowlist.
+  // restricted mode: none of these statements is on the node allowlist. Allowlisting one means revisiting its entry.
   ['InsertStmt', new Map([['withClause', 'WithClause']])],
   ['UpdateStmt', new Map([['withClause', 'WithClause']])],
   ['DeleteStmt', new Map([['withClause', 'WithClause']])],

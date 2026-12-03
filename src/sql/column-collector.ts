@@ -264,10 +264,15 @@ function targetAt(targets: readonly AstNode[], index: number | undefined): AstNo
     return undefined;
   }
   const upTo = targets.slice(0, index).map((target) => target.node('val'));
-  const star = upTo.some(
-    (value) => value?.is('ColumnRef') && value.nodes('fields').some((field) => field.is('A_Star'))
-  );
-  return upTo.length === index && !star ? upTo.at(-1) : undefined;
+  return upTo.length === index && !upTo.some(isStar) ? upTo.at(-1) : undefined;
+}
+
+/** Whether a select-list expression is a star: `*`, `t.*` or `(expr).*`. */
+function isStar(value: AstNode | undefined): boolean {
+  if (value?.is('ColumnRef')) {
+    return value.nodes('fields').some((part) => part.is('A_Star'));
+  }
+  return value?.is('A_Indirection') === true && value.nodes('indirection').some((part) => part.is('A_Star'));
 }
 
 /**

@@ -5,8 +5,16 @@ FROM postgres:${PG_VERSION}
 RUN apt-get update && apt-get install -y \
   build-essential \
   git \
+  openssl \
   postgresql-server-dev-${PG_MAJOR} \
   && rm -rf /var/lib/apt/lists/*
+
+# A self-signed server certificate, so tests can connect over TLS (`sslmode=no-verify`); plain connections still work
+RUN mkdir -p /etc/postgresql-tls \
+  && openssl req -new -x509 -days 3650 -nodes -subj "/CN=localhost" \
+    -keyout /etc/postgresql-tls/server.key -out /etc/postgresql-tls/server.crt \
+  && chown -R postgres:postgres /etc/postgresql-tls \
+  && chmod 600 /etc/postgresql-tls/server.key
 
 # A HypoPG release tag, so a HypoPG change cannot alter the tests unseen
 ARG HYPOPG_VERSION=1.4.5

@@ -5,13 +5,14 @@ import { expect, test, vi } from 'vitest';
 
 import { queryRows } from '../../../src/sql/safe-sql.ts';
 import { DISCARD_ALL, HYPOPG_RESET_FUNCTIONS } from '../../../src/sql/session.ts';
-import type { PoolLike } from '../../../src/sql/sql-driver.ts';
+import type { CancelTarget, PoolLike } from '../../../src/sql/sql-driver.ts';
 import {
   createPoolFactory,
   DbConnPool,
   CallRefusedError,
   poolConfig,
   QueryCancelledError,
+  sendCancelRequest,
   SqlDriver,
 } from '../../../src/sql/sql-driver.ts';
 import type { QueryHandler } from '../../support/fake-pool.ts';
@@ -439,4 +440,82 @@ test('poolConfig keeps an application_name given in the URI', () => {
 
 test('poolConfig keeps an application_name given by PGAPPNAME', () => {
   expect(poolConfig('postgresql://user:pass@localhost/db', { PGAPPNAME: 'mine' }).application_name).toBeUndefined();
+});
+
+/**
+ * Sends a cancel request for backend 1234 (key 5678) to a local TCP server and returns every byte the server received
+ * on that connection; `onFirstData` is how the server answers the first bytes.
+ */
+async function bytesReceivedByCancel(
+  ssl: CancelTarget['ssl'],
+  sslNegotiation: CancelTarget['sslNegotiation'],
+  onFirstData?: (socket: Socket) => void
+): Promise<Buffer> {
+  let received: Promise<Buffer> = Promise.resolve(Buffer.alloc(0));
+  const server = createNetServer((socket) => {
+    const chunks: Buffer[] = [];
+    received = new Promise((resolve) => {
+      socket.on('data', (chunk: Buffer) => {
+        chunks.push(chunk);
+        if (chunks.length === 1) {
+          onFirstData?.(socket);
+        }
+      });
+      socket.on('error', () => {
+        // A server that drops the connection may see it reset; the bytes received so far still count.
+      });
+      socket.on('close', () => {
+        resolve(Buffer.concat(chunks));
+      });
+    });
+  });
+  await new Promise<void>((resolve) => {
+    server.listen(0, '127.0.0.1', resolve);
+  });
+  const address = server.address();
+  if (address === null || typeof address === 'string') {
+    throw new Error('expected a TCP address');
+  }
+  try {
+    await sendCancelRequest({
+      host: '127.0.0.1',
+      port: address.port,
+      processID: 1234,
+      secretKey: 5678,
+      ssl,
+      sslNegotiation,
+    });
+    return await received;
+  } finally {
+    await new Promise((resolve) => {
+      server.close(resolve);
+    });
+  }
+}
+
+test('a cancel on a plain connection sends the CancelRequest with the backend key', async () => {
+  const received = await bytesReceivedByCancel(false, 'postgres');
+  expect(received.toString('hex')).toBe('0000001004d2162e000004d20000162e');
+});
+
+test('a cancel on a TLS connection asks for TLS first and never sends the backend key when it is refused', async () => {
+  const received = await bytesReceivedByCancel({ rejectUnauthorized: false }, 'postgres', (socket) => {
+    socket.write('N');
+  });
+  expect(received.toString('hex')).toBe('0000000804d2162f');
+});
+
+test('a cancel on a TLS connection is not sent when the reply to its SSLRequest carries more than S', async () => {
+  const received = await bytesReceivedByCancel({ rejectUnauthorized: false }, 'postgres', (socket) => {
+    socket.write('Sx');
+  });
+  expect(received.toString('hex')).toBe('0000000804d2162f');
+});
+
+test('a cancel on a direct-TLS connection starts with a TLS handshake instead of an SSLRequest', async () => {
+  const received = await bytesReceivedByCancel(true, 'direct', (socket) => {
+    socket.destroy();
+  });
+  // 0x16 is a TLS handshake record; an SSLRequest or a CancelRequest would start with a zero length byte.
+  expect(received[0]).toBe(0x16);
 });

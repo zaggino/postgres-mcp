@@ -25,13 +25,13 @@ describeWithPostgres('statement timeout and cancellation', ({ connectionString }
   const registries: DatabaseRegistry[] = [];
   let admin: pg.Pool;
 
-  function makeClient(statementTimeoutSeconds = 0): Promise<Client> {
+  function makeClient(statementTimeoutSeconds = 0, uri = connectionString()): Promise<Client> {
     const registry = new DatabaseRegistry({
       accessMode: AccessMode.UNRESTRICTED,
       idleMinutes: 0,
       statementTimeoutSeconds,
       trustedRoles: [],
-      databases: [{ name: 'app', source: 'cli', uri: { uri: connectionString() } }],
+      databases: [{ name: 'app', source: 'cli', uri: { uri } }],
       servers: [],
     });
     registries.push(registry);
@@ -93,6 +93,29 @@ describeWithPostgres('statement timeout and cancellation', ({ connectionString }
     const client = await makeClient();
     const controller = new AbortController();
     const { call, fragment } = await startSleep(client, '30.1', controller.signal);
+    const settled = call.catch(() => null);
+
+    controller.abort();
+    await settled;
+
+    await vi.waitFor(
+      async () => {
+        await expect(backends(fragment, true)).resolves.toBe(0);
+      },
+      { timeout: 5000 }
+    );
+  });
+
+  test('aborting a tool call on a TLS connection cancels its statement in Postgres', async () => {
+    const client = await makeClient(0, `${connectionString()}?sslmode=no-verify`);
+    const controller = new AbortController();
+    const { call, fragment } = await startSleep(client, '30.4', controller.signal);
+    const { rows } = await admin.query<{ ssl: boolean }>(
+      `SELECT s.ssl FROM pg_stat_activity a JOIN pg_stat_ssl s USING (pid)
+       WHERE a.application_name = 'postgres-mcp' AND a.pid <> pg_backend_pid() AND a.query LIKE $1`,
+      [`%${fragment}%`]
+    );
+    expect(rows).toEqual([{ ssl: true }]);
     const settled = call.catch(() => null);
 
     controller.abort();

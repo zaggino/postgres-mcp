@@ -1,9 +1,10 @@
 import net from 'node:net';
+import tls from 'node:tls';
 
 import pg from 'pg';
 
 import { errorMessage } from '../errors.ts';
-import { logLine } from '../log.ts';
+import { log, logLine } from '../log.ts';
 import type { QueuedPool } from './connection-queue.ts';
 import { PoolClosedError, queuedPool } from './connection-queue.ts';
 import type { SessionOptions } from './session.ts';
@@ -242,6 +243,9 @@ export function maskError(error: unknown, uri: string | undefined): string {
 }
 
 const CANCEL_REQUEST_CODE = 80_877_102;
+const SSL_REQUEST_CODE = 80_877_103;
+/** How long a cancel exchange may take in all, so a blackholed or slow host cannot hold its socket. */
+const CANCEL_TIMEOUT_MS = 5000;
 const APPLICATION_NAME = 'postgres-mcp';
 /** How long a call waits for a free client when all of the pool's connections are busy. */
 const POOL_WAIT_TIMEOUT_MS = 30_000;
@@ -273,10 +277,21 @@ export function poolConfig(connectionString: string, env: NodeJS.ProcessEnv = pr
   };
 }
 
-/** Sends a protocol CancelRequest for a backend on a fresh socket; resolves once the socket closes. */
-function sendCancelRequest(client: pg.PoolClient): Promise<void> {
-  // processID and secretKey are set on the client at runtime but missing from @types/pg, so they are read
-  // through this one narrow view; both are null until the backend has sent its key data.
+/** What a CancelRequest needs from a connection: where its backend is, its key, and how the connection was encrypted. */
+export interface CancelTarget {
+  host: string;
+  port: number;
+  processID: number;
+  secretKey: number;
+  /** The connection's TLS settings as pg holds them: `false` for none, `true` for defaults, or tls.connect options. */
+  ssl: boolean | tls.ConnectionOptions;
+  sslNegotiation: 'postgres' | 'direct';
+}
+
+/** The cancel target of a pg client, or undefined (logged) while the backend has not sent its key data. */
+function cancelTarget(client: pg.PoolClient): CancelTarget | undefined {
+  // processID, secretKey and sslNegotiation are set on the client at runtime but missing from @types/pg, and ssl is
+  // typed boolean though it holds the TLS options object, so they are read through this one narrow view.
   const backend: object = client;
   if (
     !('processID' in backend) ||
@@ -285,31 +300,123 @@ function sendCancelRequest(client: pg.PoolClient): Promise<void> {
     typeof backend.secretKey !== 'number'
   ) {
     logLine('Cannot cancel query: backend key unavailable');
-    return Promise.resolve();
+    return undefined;
   }
-  const { processID, secretKey } = backend;
+  const ssl = 'ssl' in backend ? backend.ssl : false;
+  const direct = 'sslNegotiation' in backend && backend.sslNegotiation === 'direct';
+  return {
+    host: client.host,
+    port: client.port,
+    processID: backend.processID,
+    secretKey: backend.secretKey,
+    // pg encrypts on any truthy ssl, a string left over from a connection string included.
+    ssl: typeof ssl === 'object' && ssl !== null ? ssl : Boolean(ssl),
+    sslNegotiation: direct ? 'direct' : 'postgres',
+  };
+}
+
+function cancelRequestMessage({ processID, secretKey }: CancelTarget): Buffer {
   const message = Buffer.alloc(16);
   message.writeInt32BE(16, 0);
   message.writeInt32BE(CANCEL_REQUEST_CODE, 4);
   message.writeInt32BE(processID, 8);
   message.writeInt32BE(secretKey, 12);
+  return message;
+}
 
-  const { host, port } = client;
+function sslRequestMessage(): Buffer {
+  const message = Buffer.alloc(8);
+  message.writeInt32BE(8, 0);
+  message.writeInt32BE(SSL_REQUEST_CODE, 4);
+  return message;
+}
+
+/** The tls.connect options pg's own TLS upgrade uses for this target, so the cancel connection is verified the same way. */
+function cancelTlsOptions({ host, ssl }: CancelTarget): tls.ConnectionOptions {
+  const options: tls.ConnectionOptions = { host };
+  if (typeof ssl === 'object') {
+    Object.assign(options, ssl);
+    // pg makes `key` non-enumerable so it never shows up in logs; Object.assign skips it.
+    if ('key' in ssl) {
+      options.key = ssl.key;
+    }
+  }
+  // SNI must not be an IP address (RFC 6066, section 3).
+  if (net.isIP(host) === 0) {
+    options.servername = host;
+  }
+  return options;
+}
+
+/**
+ * Sends a protocol CancelRequest for a backend on a fresh connection; resolves once it closes and never rejects. A TLS
+ * connection's request goes over TLS with the same settings, so its backend key is never sent in the clear; when that
+ * fails the request is not sent. A Unix socket, which Postgres never encrypts, and a plain connection send it as is.
+ */
+export function sendCancelRequest(target: CancelTarget): Promise<void> {
+  const message = cancelRequestMessage(target);
+  const { host, port, ssl } = target;
   return new Promise<void>((resolve) => {
-    const socket = host.startsWith('/') ? net.connect(`${host}/.s.PGSQL.${port}`) : net.connect(port, host);
-    // Sent unencrypted, as libpq and pg do (see docs/TODO.md); the timeout keeps a blackholed host from holding the socket.
-    socket.setTimeout(5000, () => {
-      socket.destroy();
-    });
+    /** The outermost socket of the exchange: the TCP socket, then the TLS socket wrapping it. */
+    let live: net.Socket | undefined;
+    let failed = false;
+    // A deadline for the whole exchange, so neither a blackholed host nor one that trickles bytes can hold the socket.
+    const deadline = setTimeout(() => {
+      live?.destroy();
+    }, CANCEL_TIMEOUT_MS);
+    const finish = (): void => {
+      clearTimeout(deadline);
+      resolve();
+    };
+    const fail = (error: unknown): void => {
+      if (!failed) {
+        failed = true;
+        logLine(`Error sending cancel request: ${errorMessage(error)}`);
+      }
+      live?.destroy();
+      finish();
+    };
+    const watch = <S extends net.Socket>(socket: S): S => {
+      live = socket;
+      socket.on('error', fail);
+      socket.once('close', finish);
+      return socket;
+    };
+    const sendOverTls = (options: tls.ConnectionOptions): void => {
+      try {
+        const socket = watch(tls.connect(options));
+        socket.once('secureConnect', () => {
+          socket.end(message);
+        });
+      } catch (error) {
+        fail(error);
+      }
+    };
+
+    if (host.startsWith('/') || !ssl) {
+      const socket = watch(host.startsWith('/') ? net.connect(`${host}/.s.PGSQL.${port}`) : net.connect(port, host));
+      socket.once('connect', () => {
+        socket.end(message);
+      });
+      return;
+    }
+    const options = cancelTlsOptions(target);
+    if (target.sslNegotiation === 'direct') {
+      sendOverTls({ ...options, port, ALPNProtocols: ['postgresql'] });
+      return;
+    }
+    const socket = watch(net.connect(port, host));
     socket.once('connect', () => {
-      socket.end(message);
+      socket.write(sslRequestMessage());
     });
-    socket.once('error', (error) => {
-      logLine(`Error sending cancel request: ${error.message}`);
-      resolve();
-    });
-    socket.once('close', () => {
-      resolve();
+    socket.once('data', (data) => {
+      // The whole reply must be `S`: bytes after it would reach the TLS layer unauthenticated.
+      if (data.toString('latin1') !== 'S') {
+        log('WARNING', 'Cannot cancel query: the server refused TLS for the cancel request');
+        socket.destroy();
+        return;
+      }
+      sendOverTls({ ...options, socket });
     });
   });
 }
@@ -340,8 +447,12 @@ function pgPool(config: pg.PoolConfig): PoolLike {
           client.release(destroy);
         },
         async cancel() {
+          const target = cancelTarget(client);
+          if (!target) {
+            return;
+          }
           try {
-            await sendCancelRequest(client);
+            await sendCancelRequest(target);
           } catch (error) {
             logLine(`Error cancelling query: ${errorMessage(error)}`);
           }

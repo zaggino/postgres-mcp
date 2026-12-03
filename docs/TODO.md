@@ -68,10 +68,6 @@ Untested so far: `--idle-minutes` and config `idleMinutes` above 35791 are rejec
 
 The port is covered: `tests/unit/list-databases.test.ts` labels a `:5433` server and `tests/unit/database-registry.test.ts` a `?port=6543` one. The database is not: every discovery test either leaves it out or uses `/postgres`, which equals the default, so a bug in `serverUriWithDefaults` that always replaced the database would pass. Add a case with an explicit non-default database (for example `postgresql://u:p@h:6543/other`: discovery connects to `other`) and one for the trailing-slash form `postgresql://u:p@h:6543/` (database becomes `postgres`, port kept).
 
-## 2026-11-27 · Minor · Security · Query cancel requests are sent without TLS
-
-`sendCancelRequest` in `src/sql/sql-driver.ts` sends the CancelRequest (backend pid and secret key) over plain TCP even when the connection uses TLS, as libpq and pg do; an observer on the network path can then cancel that connection's statements. Postgres 18 / protocol 3.2 allows cancel over TLS; send it over TLS when the connection uses it.
-
 ## 2026-11-27 · Minor · Bug · list_databases and discovery ignore cancellation
 
 `list_databases` in `src/server.ts` gets no call signal, and discovery triggered by an unknown name (`DatabaseRegistry.use`) runs before the call's driver exists, so cancelling either call leaves the discovery query running (bounded by the statement timeout).

@@ -112,6 +112,12 @@ export function describeWithPostgres(name: string, define: (context: PostgresCon
             'pg_stat_statements.track=all',
             '-c',
             'log_statement=all',
+            '-c',
+            'ssl=on',
+            '-c',
+            'ssl_cert_file=/etc/postgresql-tls/server.crt',
+            '-c',
+            'ssl_key_file=/etc/postgresql-tls/server.key',
           ])
           // The entrypoint starts a temporary server for init scripts first.
           .withWaitStrategy(Wait.forLogMessage(READY_MESSAGE, 2))

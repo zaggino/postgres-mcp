@@ -64,6 +64,34 @@ test('shutdown exits after the time limit when the pools do not close', async ()
   expect(exit).toHaveBeenCalledWith(0);
 });
 
+test('a SIGTERM while shutdown is closing the pools does not exit early', async () => {
+  const registry = emptyRegistry();
+  const { promise: closed, resolve: finishClose } = Promise.withResolvers<undefined>();
+  vi.spyOn(registry, 'closeAll').mockReturnValue(closed);
+  const exit = stubExit();
+  const shutdown = createShutdown(registry);
+
+  const running = shutdown.run();
+  await shutdown.run('SIGTERM');
+  expect(exit).not.toHaveBeenCalled();
+  finishClose(undefined);
+  await running;
+
+  expect(exit).toHaveBeenCalledExactlyOnceWith(0);
+});
+
+test('a second SIGINT while shutdown is closing the pools exits at once with 1', async () => {
+  const registry = emptyRegistry();
+  vi.spyOn(registry, 'closeAll').mockReturnValue(new Promise(() => {}));
+  const exit = stubExit();
+  const shutdown = createShutdown(registry);
+
+  void shutdown.run('SIGINT');
+  await shutdown.run('SIGINT');
+
+  expect(exit).toHaveBeenCalledWith(1);
+});
+
 test('SIGHUP after main closes the registry and exits with 129', async () => {
   const closeAll = vi.spyOn(DatabaseRegistry.prototype, 'closeAll');
   const exit = stubExit();

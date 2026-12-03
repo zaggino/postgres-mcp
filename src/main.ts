@@ -20,7 +20,11 @@ const SHUTDOWN_SIGNALS = ['SIGTERM', 'SIGINT', 'SIGHUP'] as const;
 
 /** The shutdown of one registry, created by `main`. */
 export interface Shutdown {
-  /** Cancels the calls in flight, closes the pools (at most `SHUTDOWN_TIMEOUT_MS`) and exits; a second call exits at once. */
+  /**
+   * Cancels the calls in flight, closes the pools (at most `SHUTDOWN_TIMEOUT_MS`) and exits. A later call while it runs
+   * is ignored, so a client that closes stdin and then sends SIGTERM does not cut off the cancel requests; only a
+   * second SIGINT (Ctrl+C) exits at once.
+   */
   readonly run: (signal?: NodeJS.Signals) => Promise<void>;
   /** Routes SIGTERM, SIGINT and SIGHUP to `run`. */
   readonly installSignalHandlers: () => void;
@@ -52,8 +56,12 @@ export function createShutdown(registry: DatabaseRegistry): Shutdown {
   let inProgress = false;
   const run = async (signal?: NodeJS.Signals): Promise<void> => {
     if (inProgress) {
-      log('WARNING', 'Forcing immediate exit');
-      process.exit(1);
+      if (signal === 'SIGINT') {
+        log('WARNING', 'Forcing immediate exit');
+        process.exit(1);
+      }
+      log('INFO', `Already shutting down; ignoring ${signal ?? 'client exit'}`);
+      return;
     }
     inProgress = true;
     if (signal) {
@@ -90,6 +98,10 @@ function warnIfExposed(http: HttpServerOptions, accessMode: AccessMode): void {
   }
 }
 
+/**
+ * Starts the server. The signal handlers it installs stay until the returned `Shutdown`'s `removeSignalHandlers` is
+ * called; a caller that runs `main` more than once (tests) removes them.
+ */
 export async function main(argv: string[], transports: Transports = defaultTransports): Promise<Shutdown> {
   const options = exitOnCliError(() => parseCli(argv));
   if (options === null) {

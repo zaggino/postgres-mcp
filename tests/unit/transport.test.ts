@@ -90,7 +90,12 @@ describe('transport host and port', () => {
 
 describe('stdio transport', () => {
   it('treats a stdout write error (the client closed stdout) as the client going away', async () => {
-    const before = new Set(process.stdout.listeners('error'));
+    const streams = [
+      [process.stdout, 'error'],
+      [process.stdin, 'end'],
+      [process.stdin, 'close'],
+    ] as const;
+    const before = streams.map(([stream, event]) => new Set(stream.listeners(event)));
     const server = new McpServer({ name: 'test', version: '0.0.0' });
     const onClientGone = vi.fn<() => void>();
     await runStdio(() => server, onClientGone);
@@ -103,9 +108,11 @@ describe('stdio transport', () => {
       expect(onClientGone).toHaveBeenCalledOnce();
     } finally {
       await server.close();
-      for (const listener of process.stdout.listeners('error')) {
-        if (!before.has(listener)) {
-          process.stdout.off('error', listener);
+      for (const [index, [stream, event]] of streams.entries()) {
+        for (const listener of stream.listeners(event)) {
+          if (!before[index]?.has(listener)) {
+            stream.off(event, listener);
+          }
         }
       }
     }

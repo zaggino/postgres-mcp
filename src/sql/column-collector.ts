@@ -191,8 +191,8 @@ function singleName(node: AstNode | undefined): string | undefined {
  * One recursive walk over a statement. Each SelectStmt is walked once, with the scopes of the levels around it; its
  * WHERE, JOIN, HAVING and ORDER BY count as conditions (all but ORDER BY also as filters), and its select list, other
  * FROM content, GROUP BY, DISTINCT and WINDOW as used only. A column a filter compares for equality
- * (`comparesForEquality`) is also an equality. A target-list alias is resolved only in its own level's ORDER BY, as
- * Postgres does; everywhere else a single name is an input column.
+ * (`comparesForEquality`) is also an equality. A target-list alias is resolved only in its own level's ORDER BY and
+ * DISTINCT ON, as Postgres does; everywhere else a single name is an input column.
  */
 class ColumnWalk {
   readonly used: Found = { columns: new Map(), unresolved: [] };
@@ -205,6 +205,7 @@ class ColumnWalk {
     this.walk({ node: stmt, level: OUTSIDE, sinks: [] });
   }
 
+  /** Walks each step in order. */
   private walkAll(steps: readonly Step[]): void {
     for (const step of steps) {
       this.walk(step);
@@ -264,18 +265,21 @@ class ColumnWalk {
       }
       walk([expression], plain);
     }
+    // ORDER BY and DISTINCT ON read a single name as the output column of that name first: its expression counts.
+    const outputFirst = (node: AstNode | undefined): AstNode | undefined => {
+      const name = singleName(node);
+      return (name === undefined ? undefined : aliases.get(name)) ?? node;
+    };
     walk([select.node('whereClause')], filter);
     walk(select.nodes('fromClause'), plain);
-    for (const clause of ['groupClause', 'distinctClause', 'windowClause']) {
-      walk(select.nodes(clause), plain);
-    }
+    walk(select.nodes('groupClause'), plain);
+    walk(select.nodes('distinctClause').map(outputFirst), plain);
+    walk(select.nodes('windowClause'), plain);
     walk([select.node('havingClause')], filter);
-    for (const sortItem of select.nodes('sortClause')) {
-      // A single name in ORDER BY is the output column of that name first; its expression counts instead.
-      const node = sortItem.node('node');
-      const name = singleName(node);
-      walk([(name === undefined ? undefined : aliases.get(name)) ?? node], condition);
-    }
+    walk(
+      select.nodes('sortClause').map((sortItem) => outputFirst(sortItem.node('node'))),
+      condition
+    );
 
     // The other fields sit beside this level: set-operation arms, VALUES and LIMIT see its CTEs, and the WITH clause
     // sees the CTEs around it (the walk adds its own per CTE body).

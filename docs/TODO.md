@@ -221,3 +221,7 @@ The function allowlist in `src/sql/allowlists.ts` is checked by name, and the sh
 ## 2026-12-01 · Minor · Refactor · The restricted-mode type arm could become a name-independent cast arm
 
 Since domain CHECKs moved to a name-independent arm, `typeArm` in `src/sql/shadow-check.ts` only refuses a named type that reaches the target of a cast function no trusted owner owns, and needs a recursive `pg_type` query, `UsedNames.types` and `#recordCallable` in `src/sql/query-validator.ts`, and refuses a qualified column named like such a type. Dropping the context and JSON filter from the unseen-cast arm, so that every call is refused while any cast function no trusted owner owns exists, refuses a strict superset and would delete all of that, but refuses every call in a database with an untrusted explicit cast instead of only the calls that name its type. Decide whether that trade is worth it.
+
+## 2026-12-03 · Minor · Bug · An ordinal ORDER BY or DISTINCT ON item credits no column
+
+`ColumnWalk.select` (`src/sql/column-collector.ts`) resolves a single name in ORDER BY and DISTINCT ON to the target-list expression of that name, but not a position: in `SELECT lower(email) FROM users ORDER BY 1` the integer constant names the first output column, whose `users.email` is then not recorded as a condition, so the advisor ignores the sort. Resolve a positive integer constant to the target-list entry at that position.

@@ -183,10 +183,10 @@ test('the columns of LIMIT and OFFSET subqueries are collected', async () => {
   expect(used).toEqual({ t: ['a', 'b'] });
 });
 
-test('an ORDER BY alias whose expression names the alias reads the column of that name', async () => {
-  const { conditions } = await columnsOf('SELECT x + 1 AS x FROM t ORDER BY x', { t: ['x'] });
+test('a DISTINCT ON name reads the output column of that name before the input column', async () => {
+  const { used } = await columnsOf('SELECT DISTINCT ON (x) y AS x FROM t ORDER BY x', { t: ['x', 'y'] });
 
-  expect(conditions).toEqual({ t: ['x'] });
+  expect(used).toEqual({ t: ['y'] });
 });
 
 test('a subquery alias does not replace the outer ORDER BY alias of the same name', async () => {

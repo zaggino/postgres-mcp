@@ -67,15 +67,15 @@ test('a cancel on a direct-TLS connection goes over TLS with ALPN postgresql', a
 test('a cancel to a server whose certificate fails verification never sends the backend key', async () => {
   const server = await startFakePostgres({ tls: 'postgres' });
   try {
-    // `ssl: true` verifies against the system CAs, which reject the self-signed fixture certificate.
+    // TLS options without a CA verify against the system CAs, which reject the self-signed fixture certificate.
     await sendCancelRequest({
       host: '127.0.0.1',
       port: server.port,
       ...sentByThisBackend,
-      ssl: true,
+      ssl: {},
       sslNegotiation: 'postgres',
     });
-    expect(server.cancels).toEqual([]);
+    expect({ sslRequests: server.sslRequests, cancels: server.cancels }).toEqual({ sslRequests: 1, cancels: [] });
   } finally {
     await server.close();
   }
@@ -86,8 +86,9 @@ test.skipIf(process.platform === 'win32')(
   'a cancel over a Unix socket is sent in the clear even with TLS options',
   async () => {
     const directory = mkdtempSync(path.join(tmpdir(), 'pg-cancel-'));
-    const server = await startFakePostgres({ tls: 'none', socketPath: path.join(directory, '.s.PGSQL.5432') });
+    let server: FakePostgres | undefined;
     try {
+      server = await startFakePostgres({ tls: 'none', socketPath: path.join(directory, '.s.PGSQL.5432') });
       await sendCancelRequest({
         host: directory,
         port: 5432,
@@ -99,7 +100,7 @@ test.skipIf(process.platform === 'win32')(
         { ...sentByThisBackend, tls: false, servername: undefined, alpnProtocol: undefined },
       ]);
     } finally {
-      await server.close();
+      await server?.close();
       rmSync(directory, { recursive: true, force: true });
     }
   }
@@ -150,8 +151,10 @@ async function bytesReceivedByCancel(
     });
     return await received;
   } finally {
-    await new Promise((resolve) => {
-      server.close(resolve);
+    await new Promise<void>((resolve) => {
+      server.close(() => {
+        resolve();
+      });
     });
   }
 }

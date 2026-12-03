@@ -30,7 +30,7 @@ async function usageOf(
   if (!stmt) {
     throw new Error(`no statement in ${sql}`);
   }
-  return await collectColumns(stmt, new CatalogColumns(catalogExecutor(catalog, undefined, canonical)));
+  return await collectColumns(stmt, new CatalogColumns(catalogExecutor(catalog, undefined, { canonical })));
 }
 
 /** The used and condition columns of a statement, sorted by column name. */
@@ -366,4 +366,10 @@ test('a schema-qualified table that is on the search path is keyed by its bare c
   );
 
   expect(used).toEqual({ orders: ['id', 'status'] });
+});
+
+test('a schema-qualified reference does not match a table hidden behind an alias', async () => {
+  const { used } = await columnsOf('SELECT s2.items.y FROM s2.items i WHERE i.id = 1', { 's2.items': ['id', 'y'] });
+
+  expect(used).toEqual({ 's2.items': ['id'] });
 });

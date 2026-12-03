@@ -1310,4 +1310,46 @@ describeWithPostgres('database tuning advisor', (postgres) => {
       await queryRows(sqlDriver, 'DROP SCHEMA IF EXISTS dta_s1 CASCADE; DROP SCHEMA IF EXISTS dta_s2 CASCADE');
     }
   });
+
+  test('recommends indexes for a role without USAGE on another schema that has indexes', async () => {
+    await queryRows(
+      sqlDriver,
+      `DROP SCHEMA IF EXISTS dta_priv CASCADE;
+       DROP SCHEMA IF EXISTS dta_pub CASCADE;
+       DROP ROLE IF EXISTS dta_limited;
+       CREATE SCHEMA dta_priv;
+       CREATE TABLE dta_priv.secrets (id integer, owner_id integer);
+       CREATE INDEX ON dta_priv.secrets (owner_id);
+       REVOKE ALL ON SCHEMA dta_priv FROM PUBLIC;
+       CREATE SCHEMA dta_pub;
+       CREATE TABLE dta_pub.items (id integer, y integer);
+       INSERT INTO dta_pub.items SELECT i, i % 1000 FROM generate_series(1, 20000) AS i;
+       ANALYZE dta_pub.items;
+       CREATE ROLE dta_limited LOGIN PASSWORD 'dta_limited_pw';
+       GRANT USAGE ON SCHEMA dta_pub TO dta_limited;
+       GRANT SELECT ON dta_pub.items TO dta_limited;`
+    );
+    const url = new URL(postgres.connectionString());
+    url.username = 'dta_limited';
+    url.password = 'dta_limited_pw';
+    const limited = new SqlDriver({ engineUrl: url.toString() });
+    try {
+      for (const driver of [limited, new SafeSqlDriver(limited, [])]) {
+        const dta = new DatabaseTuningAdvisor(driver, { budgetMb: 100, maxRuntimeSeconds: 120, maxIndexWidth: 3 });
+        const session = await dta.analyzeWorkload({
+          queryList: ['SELECT id FROM dta_pub.items WHERE y = $1'],
+          minCalls: 1,
+          minAvgTimeMs: 0,
+        });
+
+        expect(session.recommendations.map((rec) => [rec.table, rec.columns])).toEqual([['dta_pub.items', ['y']]]);
+      }
+    } finally {
+      await limited.conn?.close();
+      await queryRows(
+        sqlDriver,
+        'DROP SCHEMA IF EXISTS dta_priv CASCADE; DROP SCHEMA IF EXISTS dta_pub CASCADE; DROP ROLE IF EXISTS dta_limited'
+      );
+    }
+  });
 });

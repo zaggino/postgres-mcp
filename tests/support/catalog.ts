@@ -7,13 +7,31 @@ export function isCatalogQuery(query: string): boolean {
   return query.includes('pg_catalog.pg_attribute');
 }
 
-/** The rows `CatalogColumns` reads for a catalog of `table -> columns`; `canonical` maps a written name to its canonical one. */
+/** What the fake catalog says besides the columns: `canonical` maps a written name to its canonical one. */
+interface CatalogOptions {
+  readonly canonical?: Readonly<Record<string, string>>;
+  /** The schema of each table by written name; `public` for the others. */
+  readonly schemas?: Readonly<Record<string, string>>;
+}
+
+/** The relname of a written table name: its last part, unquoted. */
+function relnameOf(table: string): string {
+  return (table.split('.').at(-1) ?? table).replaceAll('"', '');
+}
+
+/** The rows `CatalogColumns` reads for a catalog of `table -> columns`. */
 export function catalogRows(
   catalog: Readonly<Record<string, readonly string[]>>,
-  canonical: Readonly<Record<string, string>> = {}
+  { canonical = {}, schemas = {} }: CatalogOptions = {}
 ): FakeResult {
   return Object.entries(catalog).flatMap(([table, columns]) =>
-    columns.map((column) => ({ table_name: table, canonical: canonical[table] ?? table, column_name: column }))
+    columns.map((column) => ({
+      table_name: table,
+      canonical: canonical[table] ?? table,
+      schema_name: schemas[table] ?? 'public',
+      relname: relnameOf(table),
+      column_name: column,
+    }))
   );
 }
 
@@ -21,9 +39,9 @@ export function catalogRows(
 export function catalogExecutor(
   catalog: Readonly<Record<string, readonly string[]>>,
   otherwise: RowHandler = () => [],
-  canonical: Readonly<Record<string, string>> = {}
+  options: CatalogOptions = {}
 ): SqlExecutor & ReturnType<typeof fakeExecutor> {
   return fakeExecutor((query, params) =>
-    isCatalogQuery(query) ? catalogRows(catalog, canonical) : otherwise(query, params)
+    isCatalogQuery(query) ? catalogRows(catalog, options) : otherwise(query, params)
   );
 }

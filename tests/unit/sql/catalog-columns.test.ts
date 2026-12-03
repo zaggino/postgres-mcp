@@ -100,3 +100,27 @@ test('a table the catalog cannot resolve keeps its written, quoted name', async 
     '"Mixed"': ['total'],
   });
 });
+
+test('a table is looked up by written name or canonical key, and read once', async () => {
+  const executor = catalogExecutor({ 's2.items': ['id'] }, () => [], {
+    canonical: { 's2.items': '"S2".items' },
+    schemas: { 's2.items': 'S2' },
+  });
+  const catalog = new CatalogColumns(executor);
+
+  const written = await catalog.table('s2.items');
+  const canonical = await catalog.table('"S2".items');
+
+  expect(written).toEqual({ key: '"S2".items', schema: 'S2', relname: 'items' });
+  expect(canonical).toEqual(written);
+  expect(sentQueries(executor.executeResultSet).filter(isCatalogQuery)).toHaveLength(1);
+});
+
+test('a table the catalog does not have or cannot read gives no identity', async () => {
+  await expect(new CatalogColumns(catalogExecutor({})).table('missing')).resolves.toBeUndefined();
+
+  const failing = fakeExecutor(() => {
+    throw new Error('permission denied');
+  });
+  await expect(new CatalogColumns(failing).table('orders')).resolves.toBeUndefined();
+});

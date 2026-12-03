@@ -35,6 +35,12 @@ type TableColumns = ReadonlyMap<string, Iterable<string>>;
 interface Scope {
   tableColumns: Map<string, Set<string>>;
   aliases: ReadonlyMap<string, string>;
+  /** The relname of each table of `tableColumns`, by key. */
+  relnames: ReadonlyMap<string, string>;
+}
+
+function emptyScope(): Scope {
+  return { tableColumns: new Map(), aliases: new Map(), relnames: new Map() };
 }
 
 /** What the text before a parameter says about the comparison it takes part in. */
@@ -395,7 +401,7 @@ function numericReplacement(stats: ColumnStats, context: OperatorContext): Sql {
 
 /** The column named in a BETWEEN, spelled as the collector spells it, with its table when the query's scope has it. */
 function findBetweenColumn(scope: Scope, columnRef: string): { colName: string; tableName: string | undefined } {
-  const { tableColumns, aliases } = scope;
+  const { tableColumns, aliases, relnames } = scope;
   const spelled = (columns: Iterable<string>, wanted: string) =>
     [...columns].find((name) => name.toLowerCase() === wanted) ?? wanted;
 
@@ -403,7 +409,8 @@ function findBetweenColumn(scope: Scope, columnRef: string): { colName: string; 
     const [alias = '', wanted = ''] = columnRef.toLowerCase().split('.');
     const target = (aliases.get(alias) ?? alias).toLowerCase();
     for (const [table, columns] of tableColumns) {
-      if (table.toLowerCase() === target) {
+      // The qualifier is an alias or key of the table, or the relname of a table written with its schema
+      if (table.toLowerCase() === target || (!aliases.has(alias) && relnames.get(table)?.toLowerCase() === alias)) {
         return { tableName: table, colName: spelled(columns, wanted) };
       }
     }
@@ -424,19 +431,17 @@ function spliceParams(text: string, replacements: ReadonlyMap<number, Sql>): str
   return text.replaceAll(PARAM_PATTERN, (param: string, offset: number) => replacements.get(offset) ?? param);
 }
 
-/** The table parameter is a canonical key: SQL name text that to_regclass accepts; schema and table are matched, never the bare name. */
+/** The parameters are the schema and table name the catalog resolved, and the column: schema and table are matched, never the bare name. */
 const STATS_QUERY = `
             SELECT col.udt_schema AS type_schema,
                    col.udt_name AS type_name,
                    s.most_common_vals AS common_vals,
                    s.most_common_freqs AS common_freqs,
                    s.histogram_bounds
-            FROM pg_catalog.pg_class c
-            JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
-            JOIN pg_catalog.pg_stats s ON s.schemaname = n.nspname AND s.tablename = c.relname
+            FROM pg_catalog.pg_stats s
             JOIN information_schema.columns col
               ON col.table_schema = s.schemaname AND col.table_name = s.tablename AND col.column_name = s.attname
-            WHERE c.oid = pg_catalog.to_regclass({}) AND s.attname = {}
+            WHERE s.schemaname = {} AND s.tablename = {} AND s.attname = {}
             `;
 
 /** Replaces parameter placeholders with values based on column statistics. */
@@ -545,7 +550,15 @@ export class SqlBindParams {
 
   private async loadColumnStatistics(tableName: string, columnName: string): Promise<ColumnStats | null> {
     try {
-      const [row] = await SafeSqlDriver.executeParamQuery(this.sqlDriver, STATS_QUERY, [tableName, columnName]);
+      const table = await this.catalogColumns.table(tableName);
+      if (!table) {
+        return null;
+      }
+      const [row] = await SafeSqlDriver.executeParamQuery(this.sqlDriver, STATS_QUERY, [
+        table.schema,
+        table.relname,
+        columnName,
+      ]);
       return row ? toColumnStats(row) : null;
     } catch (error) {
       log('WARNING', `Error getting column statistics for ${tableName}.${columnName}: ${errorMessage(error)}`);
@@ -607,12 +620,21 @@ export class SqlBindParams {
       const { stmts } = await parseSql(query);
       const stmt = AstNode.from(stmts[0]?.stmt);
       if (!stmt?.is('SelectStmt')) {
-        return { tableColumns: new Map(), aliases: new Map() };
+        return emptyScope();
       }
       const aliasVisitor = new TableAliasVisitor();
       aliasVisitor.visit(stmt);
+      // The catalog reads the tables here, which `canonicalName` below needs.
+      const tableColumns = await this.extractStmtColumns(stmt);
+      const relnames = new Map<string, string>();
+      for (const key of tableColumns.keys()) {
+        const table = await this.catalogColumns.table(key);
+        if (table) {
+          relnames.set(key, table.relname);
+        }
+      }
       return {
-        tableColumns: await this.extractStmtColumns(stmt),
+        tableColumns,
         // tableColumns is keyed by canonical names, so the alias targets are mapped to them
         aliases: new Map(
           [...aliasVisitor.aliases].map(([alias, table]) => [
@@ -620,10 +642,11 @@ export class SqlBindParams {
             this.catalogColumns.canonicalName(table),
           ])
         ),
+        relnames,
       };
     } catch {
       log('WARNING', 'Error extracting columns from query');
-      return { tableColumns: new Map(), aliases: new Map() };
+      return emptyScope();
     }
   }
 

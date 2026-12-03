@@ -1,10 +1,11 @@
+import type { CatalogTable } from '../sql/catalog-columns.ts';
 import { mergeColumns } from '../sql/catalog-columns.ts';
 import * as cell from '../sql/cells.ts';
 import type { ColumnUsage } from '../sql/column-collector.ts';
 import { collectColumns } from '../sql/column-collector.ts';
 import { AstNode, loadParser, parseSqlSync } from '../sql/pg-ast.ts';
 import type { SqlExecutor } from '../sql/safe-sql.ts';
-import { queryRows, SafeSqlDriver } from '../sql/safe-sql.ts';
+import { SafeSqlDriver } from '../sql/safe-sql.ts';
 import type { Row } from '../sql/sql-driver.ts';
 import type { IndexConfiguration, QueryWeight } from './index-opt-base.ts';
 import { IndexRecommendation, IndexTuningBase } from './index-opt-base.ts';
@@ -124,26 +125,6 @@ function toLongTextRow(row: Row): LongTextRow {
   };
 }
 
-/** An index of the database, as pg_indexes describes it. */
-export interface ExistingIndex {
-  schema: string;
-  table: string;
-  name: string;
-  definition: string;
-  /** The canonical key of the table, null when the catalog cannot resolve it. */
-  tableKey: string | null;
-}
-
-function toExistingIndex(row: Row): ExistingIndex {
-  return {
-    tableKey: cell.nullableText(row, 'table_key'),
-    schema: cell.text(row, 'schema'),
-    table: cell.text(row, 'table'),
-    name: cell.text(row, 'name'),
-    definition: cell.text(row, 'definition'),
-  };
-}
-
 /**
  * Classifies a catalog row of a column. avg_width from pg_stats is a
  * heuristic: a high value means the column likely contains long text.
@@ -208,7 +189,7 @@ export class DatabaseTuningAdvisor extends IndexTuningBase {
 
   /** Generate index recommendations with a greedy search from no indexes, under a time cutoff. */
   protected override async generateRecommendations(queryWeights: readonly QueryWeight[]): Promise<IndexConfiguration> {
-    const allCandidates = await this.generateCandidates(queryWeights, await this.getExistingIndexes());
+    const allCandidates = await this.generateCandidates(queryWeights);
 
     if (this.checkTime()) {
       return [new Set(), Number.POSITIVE_INFINITY];
@@ -220,10 +201,7 @@ export class DatabaseTuningAdvisor extends IndexTuningBase {
   }
 
   /** Generates index candidates from queries, with batch creation. */
-  async generateCandidates(
-    workload: readonly QueryWeight[],
-    existing: readonly ExistingIndex[]
-  ): Promise<IndexRecommendation[]> {
+  async generateCandidates(workload: readonly QueryWeight[]): Promise<IndexRecommendation[]> {
     // The parser must be loaded before the synchronous index comparison.
     await loadParser();
 
@@ -260,8 +238,9 @@ export class DatabaseTuningAdvisor extends IndexTuningBase {
       }
     }
 
-    // filter out duplicates with existing indexes
-    const filteredCandidates = candidates.filter((c) => !this.indexExists(c, existing));
+    // filter out duplicates with the existing indexes of the candidates' tables
+    const existing = await this.getExistingIndexes(await this.resolveTables(candidates.map((c) => c.table)));
+    const filteredCandidates = candidates.filter((c) => !this.indexExists(c, existing.get(c.table) ?? []));
 
     // filter out candidates with columns not used in query conditions
     const usedColumnCandidates = this.filterCandidatesByQueryConditions(usages, filteredCandidates);
@@ -425,12 +404,21 @@ export class DatabaseTuningAdvisor extends IndexTuningBase {
       }
     }
 
-    const pairs = [...tableColumns.values()];
+    // Pairs of a table the catalog does not know are left out of the query
+    const tables = await this.resolveTables(candidates.map((c) => c.table));
+    const byKey = new Map(tables.map((table) => [table.key, table]));
+    const pairs = [...tableColumns.values()].flatMap(([key, column]) => {
+      const table = byKey.get(key);
+      return table ? [{ table, column }] : [];
+    });
+    if (pairs.length === 0) {
+      return [];
+    }
 
-    // Column types and their length limits from the catalog. A candidate's table is a canonical key (SQL name text that
-    // to_regclass accepts), so the catalog is matched on schema and table, and p.table_name echoes the key.
+    // Column types and their length limits from the catalog, matched on the schema and table name the catalog
+    // resolved; p.table_key echoes the key.
     const typeQuery = `
-            SELECT p.table_name,
+            SELECT p.table_key AS table_name,
                    p.column_name,
                    col.data_type,
                    col.character_maximum_length,
@@ -443,19 +431,21 @@ export class DatabaseTuningAdvisor extends IndexTuningBase {
                        THEN true
                        ELSE false
                    END AS potential_long_text
-            FROM ROWS FROM (pg_catalog.unnest({}::text[]), pg_catalog.unnest({}::text[])) AS p(table_name, column_name)
-            JOIN pg_catalog.pg_class c ON c.oid = pg_catalog.to_regclass(p.table_name)
-            JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+            FROM ROWS FROM (pg_catalog.unnest({}::text[]), pg_catalog.unnest({}::text[]),
+                            pg_catalog.unnest({}::text[]), pg_catalog.unnest({}::text[]))
+                 AS p(table_key, schema_name, relname, column_name)
             JOIN information_schema.columns col
-              ON col.table_schema = n.nspname AND col.table_name = c.relname AND col.column_name = p.column_name
+              ON col.table_schema = p.schema_name AND col.table_name = p.relname AND col.column_name = p.column_name
             LEFT JOIN pg_catalog.pg_stats s
-              ON s.schemaname = n.nspname AND s.tablename = c.relname AND s.attname = p.column_name
+              ON s.schemaname = p.schema_name AND s.tablename = p.relname AND s.attname = p.column_name
         `;
 
     const result = (
       await SafeSqlDriver.executeParamQuery(this.sqlDriver, typeQuery, [
-        pairs.map(([table]) => table),
-        pairs.map(([, col]) => col),
+        pairs.map(({ table }) => table.key),
+        pairs.map(({ table }) => table.schema),
+        pairs.map(({ table }) => table.relname),
+        pairs.map(({ column }) => column),
       ])
     ).map(toLongTextRow);
 
@@ -490,36 +480,54 @@ export class DatabaseTuningAdvisor extends IndexTuningBase {
     });
   }
 
-  /** Get all existing indexes. */
-  async getExistingIndexes(): Promise<ExistingIndex[]> {
-    // TODO: we should get the indexes that are relevant to the query
+  /** The distinct tables of `keys` the catalog resolves, in first-seen order. */
+  private async resolveTables(keys: Iterable<string>): Promise<CatalogTable[]> {
+    const tables: CatalogTable[] = [];
+    for (const key of new Set(keys)) {
+      const table = await this.catalogColumns.table(key);
+      if (table) {
+        tables.push(table);
+      }
+    }
+    return tables;
+  }
+
+  /** The index definitions of each of `tables`, by the table's key; only those tables are queried. */
+  async getExistingIndexes(tables: readonly CatalogTable[]): Promise<Map<string, string[]>> {
+    const definitions = new Map<string, string[]>();
+    if (tables.length === 0) {
+      return definitions;
+    }
     const query = `
-        SELECT schemaname as schema,
-               tablename as table,
-               indexname as name,
-               indexdef as definition,
-               pg_catalog.to_regclass(pg_catalog.quote_ident(schemaname) || '.' || pg_catalog.quote_ident(tablename))::text AS table_key
-        FROM pg_indexes
-        WHERE schemaname NOT IN ('pg_catalog', 'information_schema')
-        ORDER BY schemaname, tablename, indexname
+        SELECT p.table_key, pg_catalog.pg_get_indexdef(x.indexrelid) AS definition
+        FROM ROWS FROM (pg_catalog.unnest({}::text[]), pg_catalog.unnest({}::text[]), pg_catalog.unnest({}::text[]))
+             AS p(table_key, schema_name, relname)
+        JOIN pg_catalog.pg_namespace n ON n.nspname = p.schema_name
+        JOIN pg_catalog.pg_class c ON c.relnamespace = n.oid AND c.relname = p.relname
+        JOIN pg_catalog.pg_index x ON x.indrelid = c.oid
+        ORDER BY p.table_key, definition
         `;
-    const result = await queryRows(this.sqlDriver, query);
-    return result.map(toExistingIndex);
+    const rows = await SafeSqlDriver.executeParamQuery(this.sqlDriver, query, [
+      tables.map((table) => table.key),
+      tables.map((table) => table.schema),
+      tables.map((table) => table.relname),
+    ]);
+    for (const row of rows) {
+      const key = cell.text(row, 'table_key');
+      definitions.set(key, [...(definitions.get(key) ?? []), cell.text(row, 'definition')]);
+    }
+    return definitions;
   }
 
   /**
-   * Check if an index with the same table, columns, and type already exists in
-   * the database, by parsing the index definitions and comparing their
+   * Check if an index with the same table, columns, and type is among the
+   * `definitions` of the candidate's table, by parsing them and comparing their
    * structure. The parser must be loaded (`loadParser()`) beforehand.
    */
-  indexExists(index: IndexRecommendation, existing: readonly ExistingIndex[]): boolean {
+  indexExists(index: IndexRecommendation, definitions: readonly string[]): boolean {
     const candidateInfo = this.extractIndexInfo(DatabaseTuningAdvisor.parseFirstStatement(index.definition));
 
-    for (const { definition: existingDef, tableKey } of existing) {
-      // The candidate's table is a canonical key; an index of a same-named table in another schema is not the same index
-      if (tableKey !== index.table) {
-        continue;
-      }
+    for (const existingDef of definitions) {
       // Skip if it's obviously not an index
       const upper = existingDef.toUpperCase();
       if (!(upper.includes('CREATE INDEX') || upper.includes('CREATE UNIQUE INDEX'))) {

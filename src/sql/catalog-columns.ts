@@ -8,16 +8,29 @@ import { SafeSqlDriver } from './safe-sql.ts';
 type Sql = string;
 
 /**
- * The columns of each name in `{}`, a `text[]` of table names as written in SQL. `to_regclass` resolves a name as
- * Postgres would for an unqualified or qualified reference, so a table outside the `search_path` is found by its
- * schema-qualified name. `canonical` is the name Postgres itself writes for the table: bare when it is on the
- * `search_path`, schema-qualified (and quoted where needed) otherwise. `column_name` is NULL for a table with no columns.
+ * The table and columns of each name in `{}`, a `text[]` of table names as written in SQL (or canonical regclass text).
+ * `parse_ident` splits a name into its parts, and the catalog is read directly, so nothing here raises: `to_regclass`
+ * raises `permission denied for schema` for a schema the role cannot use. An unqualified name resolves to the table
+ * `pg_table_is_visible` reports, which is the one `search_path` finds (a schema without USAGE is not on the effective
+ * path); a qualified name is matched by schema name, which needs no USAGE. `canonical` is the name Postgres itself writes
+ * for the table: bare when it is on the `search_path`, schema-qualified (and quoted where needed) otherwise.
+ * `column_name` is NULL for a table with no columns.
  */
 const COLUMNS_QUERY: Sql = `
-  SELECT t.name AS table_name, c.oid::pg_catalog.regclass::text AS canonical, a.attname AS column_name
+  SELECT t.name AS table_name,
+         c.oid::pg_catalog.regclass::text AS canonical,
+         n.nspname AS schema_name,
+         c.relname AS relname,
+         a.attname AS column_name
   FROM pg_catalog.unnest({}::text[]) AS t(name)
-  JOIN pg_catalog.pg_class c ON c.oid = pg_catalog.to_regclass(t.name)
+  CROSS JOIN LATERAL pg_catalog.parse_ident(t.name) AS p(parts)
+  JOIN pg_catalog.pg_class c ON c.relname = p.parts[pg_catalog.cardinality(p.parts)]
+  JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
   LEFT JOIN pg_catalog.pg_attribute a ON a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped
+  WHERE CASE
+          WHEN pg_catalog.cardinality(p.parts) = 1 THEN pg_catalog.pg_table_is_visible(c.oid)
+          ELSE pg_catalog.cardinality(p.parts) = 2 AND n.nspname = p.parts[1]
+        END
 `;
 
 const PLAIN_NAME = /^[a-z_][a-z0-9_$]*$/u;
@@ -25,8 +38,9 @@ const PLAIN_NAME = /^[a-z_][a-z0-9_$]*$/u;
 /**
  * A table name as written in SQL: each part stays bare when it is a plain lowercase identifier and is otherwise
  * double-quoted with embedded quotes doubled, joined with `.` when a schema is given. No keyword check is made, since
- * `to_regclass` accepts an unquoted keyword and a table the catalog resolves is keyed by its canonical regclass text
- * anyway. A table key is SQL name text that `to_regclass` accepts and that can be inlined as a relation name.
+ * `parse_ident` accepts an unquoted keyword and a table the catalog resolves is keyed by its canonical regclass text
+ * anyway. After resolution, a key the catalog could not resolve keeps this written name; it is inlined only into
+ * `IndexDefinition`'s DDL, which is pre-existing behaviour.
  */
 export function writtenTableName(schema: string | undefined, relname: string): string {
   const part = (name: string): string => (PLAIN_NAME.test(name) ? name : `"${name.replaceAll('"', '""')}"`);
@@ -78,9 +92,15 @@ export interface FoundColumns {
   readonly unresolved: readonly UnresolvedColumn[];
 }
 
-/** What the catalog says about a table: its canonical name and its column names. */
-interface TableInfo {
-  readonly canonical: string;
+/** A table the catalog resolved: `key` is its canonical name (`c.oid::regclass::text`), and the other two are matched in catalog queries. */
+export interface CatalogTable {
+  readonly key: string;
+  readonly schema: string;
+  readonly relname: string;
+}
+
+/** What the catalog says about a table: its identity and its column names. */
+interface TableInfo extends CatalogTable {
   readonly columns: Set<string>;
 }
 
@@ -91,7 +111,7 @@ interface TableInfo {
  */
 export class CatalogColumns {
   private readonly executor: SqlExecutor;
-  /** Written table name to what the catalog says; null when it has no such table. */
+  /** Written table name, and the canonical key of each resolved table, to what the catalog says; null when it has no such table. */
   private readonly cache = new Map<string, TableInfo | null>();
   /** Set once a read failed; the catalog is not queried again by this instance. */
   private failed = false;
@@ -100,9 +120,12 @@ export class CatalogColumns {
     this.executor = executor;
   }
 
-  /** The canonical name of a written table name: its own when the catalog does not know the table or was not read. */
+  /**
+   * The canonical name of a written table name: its own when the catalog does not know the table. Valid only for names
+   * a previous `resolve` or `table` call loaded; for any other name it is the name itself.
+   */
   canonicalName(written: string): string {
-    return this.cache.get(written)?.canonical ?? written;
+    return this.cache.get(written)?.key ?? written;
   }
 
   /**
@@ -152,8 +175,18 @@ export class CatalogColumns {
     return [];
   }
 
+  /**
+   * What the catalog says about a table, by written name or canonical key: read once per instance. Undefined when the
+   * catalog has no such table or the read failed.
+   */
+  async table(key: string): Promise<CatalogTable | undefined> {
+    await this.loadTables([key]);
+    const info = this.cache.get(key);
+    return info ? { key: info.key, schema: info.schema, relname: info.relname } : undefined;
+  }
+
   /** Reads the tables of `names` (written names) not cached yet in one query; a failed query is remembered. */
-  async loadTables(names: Iterable<string>): Promise<void> {
+  private async loadTables(names: Iterable<string>): Promise<void> {
     const missing = [...new Set(names)].filter((table) => !this.cache.has(table));
     if (missing.length === 0 || this.failed) {
       return;
@@ -163,12 +196,14 @@ export class CatalogColumns {
       const found = new Map<string, TableInfo>();
       for (const row of rows) {
         const name = cell.text(row, 'table_name');
-        if (!missing.includes(name)) {
-          continue;
-        }
         let info = found.get(name);
         if (!info) {
-          info = { canonical: cell.text(row, 'canonical'), columns: new Set() };
+          info = {
+            key: cell.text(row, 'canonical'),
+            schema: cell.text(row, 'schema_name'),
+            relname: cell.text(row, 'relname'),
+            columns: new Set(),
+          };
           found.set(name, info);
         }
         const column = cell.nullableText(row, 'column_name');
@@ -178,6 +213,12 @@ export class CatalogColumns {
       }
       for (const table of missing) {
         this.cache.set(table, found.get(table) ?? null);
+      }
+      // A canonical key passed back in is found without a query.
+      for (const info of found.values()) {
+        if (!this.cache.has(info.key)) {
+          this.cache.set(info.key, info);
+        }
       }
     } catch (error) {
       log(

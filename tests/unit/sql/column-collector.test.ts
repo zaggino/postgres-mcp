@@ -2,7 +2,7 @@ import { beforeAll, expect, test } from 'vitest';
 
 import { CatalogColumns } from '../../../src/sql/catalog-columns.ts';
 import type { ColumnUsage } from '../../../src/sql/column-collector.ts';
-import { collectColumns } from '../../../src/sql/column-collector.ts';
+import { collectColumns, TableAliasVisitor } from '../../../src/sql/column-collector.ts';
 import { AstNode, loadParser, parseSql } from '../../../src/sql/pg-ast.ts';
 import { catalogExecutor } from '../../support/catalog.ts';
 
@@ -287,6 +287,45 @@ test('an ORDER BY name of a set operation in a subquery is not credited to an ou
     'SELECT 1 FROM outer_t t WHERE EXISTS (SELECT u.a FROM u UNION SELECT v.a FROM v ORDER BY a)',
     { outer_t: ['a'], u: ['a'], v: ['a'] }
   );
+
+  expect(conditions).toEqual({});
+});
+
+test('an ORDER BY position reads the select-list entry at that position', async () => {
+  const { conditions } = await columnsOf('SELECT id, lower(email) FROM users ORDER BY 2', { users: ['id', 'email'] });
+
+  expect(conditions).toEqual({ users: ['email'] });
+});
+
+test('an ORDER BY position after a star credits no column, since the star shifts the positions', async () => {
+  const { conditions } = await columnsOf('SELECT *, lower(name) FROM users ORDER BY 2', { users: ['email', 'name'] });
+
+  expect(conditions).toEqual({});
+});
+
+test('a CTE of a WITH on INSERT is no table for the SELECT inside it', async () => {
+  const { conditions } = await columnsOf(
+    'WITH c AS (SELECT 1 AS k) INSERT INTO t SELECT u.x FROM u JOIN c ON c.k = u.a',
+    { u: ['a', 'x'], c: ['k'] }
+  );
+
+  expect(conditions).toEqual({ u: ['a'] });
+});
+
+test('the table list does not count a CTE of a data-modifying statement nested in a SELECT', async () => {
+  const { stmts } = await parseSql(
+    'WITH x AS (WITH c AS (SELECT 1 AS k) INSERT INTO t SELECT k FROM c RETURNING *) SELECT * FROM x'
+  );
+  const visitor = new TableAliasVisitor();
+  visitor.visit(AstNode.from(stmts[0]?.stmt));
+
+  expect([...visitor.tables]).toEqual([]);
+});
+
+test('an ORDER BY position after a composite expansion credits no column', async () => {
+  const { conditions } = await columnsOf('SELECT (u).*, lower(name) FROM users u ORDER BY 2', {
+    users: ['email', 'name'],
+  });
 
   expect(conditions).toEqual({});
 });

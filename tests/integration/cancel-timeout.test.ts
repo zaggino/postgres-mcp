@@ -132,6 +132,25 @@ describeWithPostgres('statement timeout and cancellation', ({ connectionString }
     );
   });
 
+  test('closing the registry (shutdown) cancels a running statement in Postgres', async () => {
+    const client = await makeClient();
+    const registry = registries.at(-1);
+    if (!registry) {
+      throw new Error('makeClient did not create a registry');
+    }
+    const { call, fragment } = await startSleep(client, '30.3');
+
+    await registry.closeAll();
+
+    expect(toolResult(await call)).toEqual({ text: 'Error: Query cancelled', isError: true });
+    await vi.waitFor(
+      async () => {
+        await expect(backends(fragment, true)).resolves.toBe(0);
+      },
+      { timeout: 5000 }
+    );
+  });
+
   test('the timeout still applies after the statement itself commits the transaction', async () => {
     const client = await makeClient(1);
 

@@ -19,9 +19,24 @@ export class TableAliasVisitor extends Visitor {
 
   /** Record the CTE names a SelectStmt defines, which are visible in everything below it. */
   visitSelectStmt(_ancestors: readonly AstNode[], node: AstNode): void {
-    for (const name of cteNamesOf(node.node('withClause'))) {
-      this.ctes.add(name);
-    }
+    this.addCtes(node);
+  }
+
+  /** Record the CTE names of a WITH on a data-modifying statement, as for a SelectStmt. */
+  visitInsertStmt(_ancestors: readonly AstNode[], node: AstNode): void {
+    this.addCtes(node);
+  }
+
+  visitUpdateStmt(_ancestors: readonly AstNode[], node: AstNode): void {
+    this.addCtes(node);
+  }
+
+  visitDeleteStmt(_ancestors: readonly AstNode[], node: AstNode): void {
+    this.addCtes(node);
+  }
+
+  visitMergeStmt(_ancestors: readonly AstNode[], node: AstNode): void {
+    this.addCtes(node);
   }
 
   /** Visit table references, including those in FROM clause. */
@@ -55,6 +70,12 @@ export class TableAliasVisitor extends Visitor {
   visitJoinExpr(_ancestors: readonly AstNode[], node: AstNode): void {
     this.visit(node.node('larg'));
     this.visit(node.node('rarg'));
+  }
+
+  private addCtes(statement: AstNode): void {
+    for (const name of cteNamesOf(statement.node('withClause'))) {
+      this.ctes.add(name);
+    }
   }
 }
 
@@ -228,12 +249,33 @@ function singleName(node: AstNode | undefined): string | undefined {
   return fields.length === 1 ? fields[0]?.string('sval') : undefined;
 }
 
+/** The position an integer constant gives, as an ORDER BY item would; undefined for anything else. */
+function position(node: AstNode | undefined): number | undefined {
+  const value = node?.is('A_Const') ? node.node('ival')?.number('ival') : undefined;
+  return value !== undefined && value > 0 ? value : undefined;
+}
+
+/**
+ * The expression of the select-list entry at a 1-based `index`. Undefined when there is none, or when a star comes
+ * at or before it: a star stands for as many columns as its tables have, which only the catalog knows.
+ */
+function targetAt(targets: readonly AstNode[], index: number | undefined): AstNode | undefined {
+  if (index === undefined) {
+    return undefined;
+  }
+  const upTo = targets.slice(0, index).map((target) => target.node('val'));
+  const star = upTo.some(
+    (value) => value?.is('ColumnRef') && value.nodes('fields').some((field) => field.is('A_Star'))
+  );
+  return upTo.length === index && !star ? upTo.at(-1) : undefined;
+}
+
 /**
  * One recursive walk over a statement. Each SelectStmt is walked once, with the scopes of the levels around it; its
  * WHERE, JOIN, HAVING and ORDER BY count as conditions (all but ORDER BY also as filters), and its select list, other
  * FROM content, GROUP BY, DISTINCT and WINDOW as used only. A column a filter compares for equality
- * (`comparesForEquality`) is also an equality. A target-list alias is resolved only in its own level's ORDER BY and
- * DISTINCT ON, as Postgres does; everywhere else a single name is an input column.
+ * (`comparesForEquality`) is also an equality. A target-list alias or position is resolved only in its own level's
+ * ORDER BY and DISTINCT ON, as Postgres does; everywhere else a single name is an input column.
  */
 class ColumnWalk {
   readonly used: Found = { columns: new Map(), unresolved: [] };
@@ -275,8 +317,12 @@ class ColumnWalk {
         this.walk({ ...step, node: cte, level: { ...step.level, ctes: visible } });
       }
     } else {
+      // A WITH on a data-modifying statement makes its CTEs visible to the whole statement but its own WITH clause.
+      const own = cteNamesOf(node.node('withClause'));
+      const inner: Level =
+        own.length === 0 ? step.level : { ...step.level, ctes: new Set([...step.level.ctes, ...own]) };
       for (const child of node.children()) {
-        this.walk({ ...step, node: child });
+        this.walk({ ...step, node: child, level: child.is('WithClause') ? step.level : inner });
       }
     }
   }
@@ -298,8 +344,9 @@ class ColumnWalk {
       this.walkAll(stepsAt(level, nodes, sinks));
     };
 
+    const targets = select.nodes('targetList');
     const aliases = new Map<string, AstNode>();
-    for (const target of select.nodes('targetList')) {
+    for (const target of targets) {
       const name = target.string('name');
       const expression = target.node('val');
       if (name && expression) {
@@ -307,10 +354,12 @@ class ColumnWalk {
       }
       walk([expression], plain);
     }
-    // ORDER BY and DISTINCT ON read a single name as the output column of that name first: its expression counts.
+    // ORDER BY and DISTINCT ON read a single name as the output column of that name first, and an integer as the
+    // output column at that position: its expression counts.
     const outputFirst = (node: AstNode | undefined): AstNode | undefined => {
       const name = singleName(node);
-      return (name === undefined ? undefined : aliases.get(name)) ?? node;
+      const named = name === undefined ? undefined : aliases.get(name);
+      return named ?? targetAt(targets, position(node)) ?? node;
     };
     walk([select.node('whereClause')], filter);
     for (const [index, item] of fromItems.entries()) {

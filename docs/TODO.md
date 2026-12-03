@@ -170,10 +170,6 @@ The precheck (`shadowPrecheck` in `src/sql/shadow-check.ts`, run by `ClientExecu
 
 `SafeSqlDriver` in `src/sql/safe-sql.ts` sends `shadowPrecheck` (`src/sql/shadow-check.ts`) before every restricted statement, including each internal query of the health checks and every `EXPLAIN` the index advisor sends, and again for each query an `executeTable` transform sends through its nested `SafeSqlDriver`. The operator list always holds the implicit comparison set, and the unseen-cast, domain CHECK and range arms take no names, so they never skip; the type arm is a recursive query over `pg_type`, and the `trusted_owner` CTE calls `pg_has_role` once per role. Remembering the names already cleared on the call's `ClientExecutor` (`src/sql/sql-driver.ts`) for the rest of its transaction would remove the repeats.
 
-## 2026-11-30 · Minor · Bug · A WITH on a data-modifying statement is invisible to its SELECT
-
-The `WithClause` branch of `ColumnWalk.walk` (`src/sql/column-collector.ts`) adds the CTE names only to the levels of the CTE bodies, so in `WITH c AS (...) INSERT INTO t SELECT x FROM c` the SELECT is walked with no CTE names visible and `c` counts as a table. A WITH on an INSERT, UPDATE, DELETE or MERGE should make its names visible to the whole statement.
-
 ## 2026-11-30 · Minor · Performance · The session reset adds two round trips to every call
 
 `executeWithClient` (`src/sql/sql-driver.ts`) resets the session (`src/sql/session.ts`) on every connection that goes back to the pool: `DISCARD ALL`, which cannot share a message, and the hypopg function lookup, plus a third statement calling hypopg's functions when the extension is installed. That is two or three more round trips per call on top of the session settings, BEGIN and COMMIT, and the statements appear in `pg_stat_statements` (and so in `get_top_queries`) with a call count equal to the server's. Folding the settings into the reset's message, or skipping the lookup with a per-pool flag invalidated by `CREATE`/`DROP EXTENSION`, would cut that. The reset could also leave the call's latency entirely by releasing the client from a non-awaited `resetSession(client).then((ok) => client.release(!ok))`, the connection staying checked out until the reset finishes.
@@ -197,10 +193,6 @@ The function allowlist in `src/sql/allowlists.ts` is checked by name, and the sh
 ## 2026-12-01 · Minor · Refactor · The restricted-mode type arm could become a name-independent cast arm
 
 Since domain CHECKs moved to a name-independent arm, `typeArm` in `src/sql/shadow-check.ts` only refuses a named type that reaches the target of a cast function no trusted owner owns, and needs a recursive `pg_type` query, `UsedNames.types` and `#recordCallable` in `src/sql/query-validator.ts`, and refuses a qualified column named like such a type. Dropping the context and JSON filter from the unseen-cast arm, so that every call is refused while any cast function no trusted owner owns exists, refuses a strict superset and would delete all of that, but refuses every call in a database with an untrusted explicit cast instead of only the calls that name its type. Decide whether that trade is worth it.
-
-## 2026-12-03 · Minor · Bug · An ordinal ORDER BY or DISTINCT ON item credits no column
-
-`ColumnWalk.select` (`src/sql/column-collector.ts`) resolves a single name in ORDER BY and DISTINCT ON to the target-list expression of that name, but not a position: in `SELECT lower(email) FROM users ORDER BY 1` the integer constant names the first output column, whose `users.email` is then not recorded as a condition, so the advisor ignores the sort. Resolve a positive integer constant to the target-list entry at that position.
 
 ## 2026-12-03 · Minor · Refactor · `TableAliasVisitor` and `Visitor` serve only whole-statement table lists
 

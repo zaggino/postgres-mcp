@@ -384,6 +384,12 @@ test('index exists compares table, type and columns of existing definitions', ()
       true,
     ],
     [
+      'Mixed-case column against a lowercase one',
+      new IndexRecommendation('users', ['OrderDate']),
+      'CREATE INDEX users_orderdate_idx ON public.users USING btree (orderdate)',
+      false,
+    ],
+    [
       'Column named with SQL punctuation',
       new IndexRecommendation('users', ['name', '(']),
       'CREATE INDEX users_name_paren_idx ON users USING btree (name, "(")',

@@ -115,20 +115,25 @@ export function parseIndexStmt(sql: string): IndexStmtParts {
 
 /**
  * Immutable index configuration. `table` is SQL name text. `columns` are column names, written into the definition
- * quoted where needed (the parser must then be loaded), unless `elements` gives the SQL text of each element.
+ * quoted where needed (the parser must then be loaded); `fromElements` builds one whose columns are SQL element text.
  */
 export class IndexDefinition {
   readonly table: string;
   readonly columns: readonly string[];
   readonly using: string;
-  readonly #elements: readonly string[] | undefined;
+  readonly #verbatim: boolean;
 
-  constructor(table: string, columns: readonly string[], using = 'btree', elements?: readonly string[]) {
+  constructor(table: string, columns: readonly string[], using = 'btree', verbatim = false) {
     this.table = table;
     this.columns = Object.freeze([...columns]);
     this.using = using;
-    this.#elements = elements && Object.freeze([...elements]);
+    this.#verbatim = verbatim;
     Object.freeze(this);
+  }
+
+  /** An index whose columns are SQL element text (`lower(email)`, `a DESC`), written into the definition as given. */
+  static fromElements(table: string, elements: readonly string[], using = 'btree'): IndexDefinition {
+    return new IndexDefinition(table, elements, using, true);
   }
 
   /** Stable value-equality key for use in Map/Set. */
@@ -137,7 +142,7 @@ export class IndexDefinition {
   }
 
   get definition(): string {
-    const elements = this.#elements ?? this.columns.map(quoteIdentifier);
+    const elements = this.#verbatim ? this.columns : this.columns.map(quoteIdentifier);
     return `CREATE INDEX ${this.name} ON ${this.table} USING ${this.using} (${elements.join(', ')})`;
   }
 

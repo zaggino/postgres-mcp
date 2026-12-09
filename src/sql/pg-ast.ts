@@ -314,7 +314,6 @@ function toParseTree(result: unknown): ParseTree {
   return { stmts: checked };
 }
 
-/** Synchronous parse; the module must already be loaded via {@link loadParser}. */
 /**
  * The keyword category the grammar gives `word` (`RESERVED_KEYWORD`, `UNRESERVED_KEYWORD` and so on), or
  * `NO_KEYWORD` when it is not a single keyword. The parser must be loaded (`loadParser`).
@@ -325,6 +324,7 @@ export function keywordCategory(word: string): string {
   return tokens.length === 1 && token ? token.keywordName : 'NO_KEYWORD';
 }
 
+/** Synchronous parse; the module must already be loaded via {@link loadParser}. */
 export function parseSqlSync(sql: string): ParseTree {
   // The parser rejects an empty string; an empty script has no statements.
   if (sql === '') {

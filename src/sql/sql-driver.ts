@@ -73,10 +73,10 @@ function throwIfCancelled(signal: AbortSignal | undefined): void {
 }
 
 /**
- * Waits for `promise` unless `signal` aborts first, in which case it rejects with QueryCancelledError. Used only for
- * the shared connection attempt, which other callers still wait for, so nothing is left to clean up.
+ * Waits for `promise` unless `signal` aborts first, in which case it rejects with QueryCancelledError. For work other
+ * callers may still wait for (the shared connection attempt, a discovery run): `promise` keeps running.
  */
-async function untilAborted<T>(promise: Promise<T>, signal: AbortSignal | undefined): Promise<T> {
+export async function untilAborted<T>(promise: Promise<T>, signal: AbortSignal | undefined): Promise<T> {
   if (!signal) {
     return await promise;
   }

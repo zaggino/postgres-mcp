@@ -525,3 +525,51 @@ test('reads the major version of a pre-release server from server_version_num', 
 
   await expect(getPostgresVersion(driver)).resolves.toBe(17);
 });
+
+test('a call for an unknown name cancelled during discovery fails as cancelled and cancels the discovery query', async () => {
+  let fake: FakePool | undefined;
+  const poolFactory = () => {
+    fake = createFakePool(({ text }) => (text.includes('pg_database') && fake ? fake.hang() : [noRowsResult]));
+    return fake.pool;
+  };
+  const reg = registry({ poolFactory, servers: [source()] });
+  const controller = new AbortController();
+  const settled = reg.use('missing', query, { signal: controller.signal }).then(
+    () => null,
+    (error: unknown) => error
+  );
+  await vi.advanceTimersByTimeAsync(0);
+  expect(fake?.queries.some(({ text }) => text.includes('pg_database'))).toBe(true);
+
+  controller.abort();
+
+  await expect(settled).resolves.toBeInstanceOf(QueryCancelledError);
+  await vi.advanceTimersByTimeAsync(0);
+  expect(fake?.cancel).toHaveBeenCalledOnce();
+});
+
+test('a discovery two calls wait for keeps running when one of them is cancelled', async () => {
+  const gate = Promise.withResolvers<undefined>();
+  const { fakes, poolFactory } = setup(async ({ text }) => {
+    if (!text.includes('pg_database')) {
+      return [noRowsResult];
+    }
+    await gate.promise;
+    return [rowsResult([{ datname: 'app' }])];
+  });
+  const reg = registry({ poolFactory, servers: [source()] });
+  const controller = new AbortController();
+  const cancelled = reg.list({ signal: controller.signal }).then(
+    () => null,
+    (error: unknown) => error
+  );
+  const waiting = reg.use('app', query);
+  await vi.advanceTimersByTimeAsync(0);
+
+  controller.abort();
+  await expect(cancelled).resolves.toBeInstanceOf(QueryCancelledError);
+  gate.resolve(undefined);
+
+  await expect(waiting).resolves.toEqual([]);
+  expect(fakes[0]?.cancel).not.toHaveBeenCalled();
+});

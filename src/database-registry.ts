@@ -6,7 +6,7 @@ import { getSqlDriver as defaultGetSqlDriver } from './sql/driver-factory.ts';
 import type { SqlExecutor } from './sql/safe-sql.ts';
 import { queryRows } from './sql/safe-sql.ts';
 import type { PoolFactory } from './sql/sql-driver.ts';
-import { DbConnPool, defaultPoolFactory, maskError } from './sql/sql-driver.ts';
+import { DbConnPool, defaultPoolFactory, maskError, untilAborted } from './sql/sql-driver.ts';
 
 /** The per-call driver options a caller of `use` chooses. */
 type CallDriverOptions = Pick<SqlDriverFactoryOptions, 'signal' | 'readOnly'>;
@@ -272,6 +272,13 @@ interface SourceState {
   error: string | null;
 }
 
+/** One discovery shared by every caller that asks while it runs; aborted once all of them have cancelled. */
+interface DiscoveryRun {
+  promise: Promise<void>;
+  controller: AbortController;
+  waiters: number;
+}
+
 interface CatalogEntry {
   source: 'cli' | 'config' | 'server';
   uri: UriSpec;
@@ -302,7 +309,7 @@ export class DatabaseRegistry {
   /** Aborted by `closeAll`: cancels every call in flight and every later one, so shutdown need not wait for them. */
   readonly #closing = new AbortController();
   #catalog: Map<string, CatalogEntry>;
-  #discovering: Promise<void> | null = null;
+  #discovery: DiscoveryRun | null = null;
 
   constructor(options: RegistryOptions) {
     this.accessMode = options.accessMode;
@@ -337,7 +344,7 @@ export class DatabaseRegistry {
   ): Promise<T> {
     let entry = this.#catalog.get(name);
     if (!entry && this.#sources.length > 0) {
-      await this.#discover();
+      await this.#discover(signal);
       entry = this.#catalog.get(name);
     }
     if (!entry) {
@@ -380,8 +387,8 @@ export class DatabaseRegistry {
     }
   }
 
-  async list(): Promise<RegistryListing> {
-    await this.#discover();
+  async list({ signal }: { signal?: AbortSignal } = {}): Promise<RegistryListing> {
+    await this.#discover(signal);
 
     const listing: RegistryListing = {};
     for (const group of ['cli', 'config'] as const) {
@@ -480,20 +487,43 @@ export class DatabaseRegistry {
     }
   }
 
-  #discover(): Promise<void> {
-    this.#discovering ??= this.#discoverAll().finally(() => {
-      this.#discovering = null;
-    });
-    return this.#discovering;
+  /**
+   * Joins the running discovery, or starts one. A caller whose `signal` aborts stops waiting at once; the run's
+   * queries are cancelled only when no caller waits for it any more. A caller without a signal never stops waiting.
+   */
+  async #discover(signal?: AbortSignal): Promise<void> {
+    let run = this.#discovery;
+    if (!run || run.controller.signal.aborted) {
+      const controller = new AbortController();
+      const promise = this.#discoverAll(AbortSignal.any([controller.signal, this.#closing.signal])).finally(() => {
+        if (this.#discovery?.controller === controller) {
+          this.#discovery = null;
+        }
+      });
+      run = { promise, controller, waiters: 0 };
+      this.#discovery = run;
+    }
+    run.waiters += 1;
+    try {
+      await untilAborted(run.promise, signal);
+    } catch (error) {
+      if (signal?.aborted) {
+        run.waiters -= 1;
+        if (run.waiters === 0) {
+          run.controller.abort();
+        }
+      }
+      throw error;
+    }
   }
 
-  async #discoverAll(): Promise<void> {
-    await Promise.all(this.#sources.map((state) => this.#discoverSource(state)));
+  async #discoverAll(signal: AbortSignal): Promise<void> {
+    await Promise.all(this.#sources.map((state) => this.#discoverSource(state, signal)));
     this.#catalog = this.#buildCatalog();
     this.#retireStalePools();
   }
 
-  async #discoverSource(state: SourceState): Promise<void> {
+  async #discoverSource(state: SourceState, signal: AbortSignal): Promise<void> {
     const { source } = state;
     if ('error' in source.uri) {
       state.error = source.uri.error;
@@ -508,7 +538,7 @@ export class DatabaseRegistry {
     try {
       state.pool ??= new IdlePool(serverUri, this.#poolFactory, this.#idleMinutes);
       const rows = await state.pool.use((conn) =>
-        queryRows(this.#createDriver(conn, serverUri, { signal: this.#closing.signal }), DISCOVERY_QUERY)
+        queryRows(this.#createDriver(conn, serverUri, { signal }), DISCOVERY_QUERY)
       );
 
       const found = new Map<string, UriSpec>();

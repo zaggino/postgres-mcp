@@ -299,9 +299,9 @@ export function createServer(registry: DatabaseRegistry): McpServer {
       inputSchema: {},
       annotations: { title: 'List Databases', readOnlyHint: true },
     },
-    async () => {
+    async (_args, { signal }) => {
       try {
-        return formatTextResponse(toJson(await registry.list()));
+        return formatTextResponse(toJson(await registry.list({ signal })));
       } catch (error) {
         log('ERROR', `Error listing databases: ${errorMessage(error)}`);
         return formatError(error);

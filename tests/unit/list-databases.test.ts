@@ -1,4 +1,4 @@
-import { expect, it as test } from 'vitest';
+import { expect, it as test, vi } from 'vitest';
 
 import { createServer } from '../../src/server.ts';
 import { queryRows } from '../../src/sql/safe-sql.ts';
@@ -120,4 +120,29 @@ test('execute_sql tells a statement with no result set from a SELECT that return
 
   expect(noResultSet).toBe('No results');
   expect(JSON.parse(noRows)).toEqual([]);
+});
+
+test('cancelling list_databases cancels the discovery query on the server', async () => {
+  const { registry, fakes } = createTestRegistry([], {
+    handler: ({ text }) => {
+      const fake = fakes.get('postgres');
+      return text.includes('pg_database') && fake ? fake.hang() : [noRowsResult];
+    },
+    servers: [{ uri: { uri: 'postgresql://u:p@h:5432/postgres' }, prefix: '', include: ['*'], exclude: [] }],
+  });
+  const client = await connectClient(createServer(registry));
+  const controller = new AbortController();
+
+  const call = client.callTool({ name: 'list_databases', arguments: {} }, undefined, { signal: controller.signal });
+  // The abort rejection is the caller's side; the assertion is on what reached Postgres.
+  const settled = call.catch(() => null);
+  await vi.waitFor(() => {
+    expect(fakes.get('postgres')?.queries.some(({ text }) => text.includes('pg_database'))).toBe(true);
+  });
+  controller.abort();
+  await settled;
+
+  await vi.waitFor(() => {
+    expect(fakes.get('postgres')?.cancel).toHaveBeenCalledOnce();
+  });
 });

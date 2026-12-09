@@ -620,3 +620,74 @@ test('a cancelled discovery that settles after a newer one leaves no error on it
   const { servers } = await listing;
   expect(servers?.map(({ error }) => error)).toEqual([undefined, undefined]);
 });
+
+test('a cancelled discovery keeps the databases an earlier run found', async () => {
+  let hanging = false;
+  const { fakes, poolFactory } = setup(({ text }) => {
+    const [server] = fakes;
+    if (!text.includes('pg_database')) {
+      return [noRowsResult];
+    }
+    return hanging && server ? server.hang() : [rowsResult([{ datname: 'app' }])];
+  });
+  const reg = registry({ poolFactory, servers: [source()] });
+  await reg.list();
+  hanging = true;
+  const controller = new AbortController();
+  const cancelled = reg.list({ signal: controller.signal }).then(
+    () => null,
+    (error: unknown) => error
+  );
+  await vi.advanceTimersByTimeAsync(0);
+
+  controller.abort();
+  await expect(cancelled).resolves.toBeInstanceOf(QueryCancelledError);
+  await vi.advanceTimersByTimeAsync(0);
+
+  expect(fakes[0]?.cancel).toHaveBeenCalledOnce();
+  await expect(reg.use('app', query)).resolves.toEqual([]);
+});
+
+test('a discovery is cancelled once every call waiting for it is cancelled, and not before', async () => {
+  const { fakes, poolFactory } = setup(({ text }) => {
+    const [server] = fakes;
+    return text.includes('pg_database') && server ? server.hang() : [noRowsResult];
+  });
+  const reg = registry({ poolFactory, servers: [source()] });
+  const first = new AbortController();
+  const second = new AbortController();
+  const settled = Promise.all(
+    [reg.list({ signal: first.signal }), reg.use('missing', query, { signal: second.signal })].map(
+      async (call) =>
+        await call.then(
+          () => null,
+          (error: unknown) => error
+        )
+    )
+  );
+  await vi.advanceTimersByTimeAsync(0);
+
+  first.abort();
+  await vi.advanceTimersByTimeAsync(0);
+  expect(fakes[0]?.cancel).not.toHaveBeenCalled();
+  second.abort();
+
+  await expect(settled).resolves.toEqual([expect.any(QueryCancelledError), expect.any(QueryCancelledError)]);
+  await vi.advanceTimersByTimeAsync(0);
+  expect(fakes[0]?.cancel).toHaveBeenCalledOnce();
+});
+
+test('closeAll cancels a discovery still running', async () => {
+  const { fakes, poolFactory } = setup(({ text }) => {
+    const [server] = fakes;
+    return text.includes('pg_database') && server ? server.hang() : [noRowsResult];
+  });
+  const reg = registry({ poolFactory, servers: [source()] });
+  const listing = reg.list();
+  await vi.advanceTimersByTimeAsync(0);
+
+  await reg.closeAll();
+
+  await expect(listing).resolves.toMatchObject({ servers: [{ databases: [] }] });
+  expect(fakes[0]?.cancel).toHaveBeenCalledOnce();
+});

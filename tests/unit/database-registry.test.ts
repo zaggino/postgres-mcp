@@ -9,7 +9,7 @@ import { queryRows } from '../../src/sql/safe-sql.ts';
 import { DbConnPool, QueryCancelledError } from '../../src/sql/sql-driver.ts';
 import { fakeExecutor } from '../support/fake-executor.ts';
 import type { QueryHandler } from '../support/fake-pool.ts';
-import { createFakePool, noRowsResult, rowsResult } from '../support/fake-pool.ts';
+import { createFakePool, databaseError, noRowsResult, rowsResult } from '../support/fake-pool.ts';
 
 const SERVER_URI = 'postgresql://u:p@h:5432/postgres';
 const APP_DB: ExplicitDatabase = { name: 'app', source: 'cli', uri: { uri: 'postgresql://h/app' } };
@@ -572,4 +572,51 @@ test('a discovery two calls wait for keeps running when one of them is cancelled
 
   await expect(waiting).resolves.toEqual([]);
   expect(fakes[0]?.cancel).not.toHaveBeenCalled();
+});
+
+test('a cancelled discovery that settles after a newer one leaves no error on its server', async () => {
+  const lateCancel = Promise.withResolvers<never>();
+  const secondB = Promise.withResolvers<undefined>();
+  const calls = new Map<string, number>();
+  const poolFactory = (url: string) => {
+    const host = new URL(url).hostname;
+    return createFakePool(async ({ text }) => {
+      if (!text.includes('pg_database')) {
+        return [noRowsResult];
+      }
+      const call = (calls.get(host) ?? 0) + 1;
+      calls.set(host, call);
+      if (host === 'a' && call === 1) {
+        return await lateCancel.promise;
+      }
+      if (host === 'b' && call === 2) {
+        await secondB.promise;
+      }
+      return [rowsResult([{ datname: host }])];
+    }).pool;
+  };
+  const reg = registry({
+    poolFactory,
+    servers: [
+      source({ uri: { uri: 'postgresql://u:p@a:5432/postgres' }, prefix: 'a-' }),
+      source({ uri: { uri: 'postgresql://u:p@b:5432/postgres' }, prefix: 'b-' }),
+    ],
+  });
+  const controller = new AbortController();
+  const cancelled = reg.list({ signal: controller.signal }).then(
+    () => null,
+    (error: unknown) => error
+  );
+  await vi.advanceTimersByTimeAsync(0);
+  controller.abort();
+  await expect(cancelled).resolves.toBeInstanceOf(QueryCancelledError);
+
+  const listing = reg.list();
+  await vi.advanceTimersByTimeAsync(0);
+  lateCancel.reject(databaseError('canceling statement due to user request', '57014'));
+  await vi.advanceTimersByTimeAsync(0);
+  secondB.resolve(undefined);
+
+  const { servers } = await listing;
+  expect(servers?.map(({ error }) => error)).toEqual([undefined, undefined]);
 });

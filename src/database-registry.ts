@@ -553,6 +553,10 @@ export class DatabaseRegistry {
       state.found = found;
       state.error = null;
     } catch (error) {
+      // A cancelled run may settle after a newer run has written this state, so it leaves the state alone.
+      if (signal.aborted) {
+        return;
+      }
       // The previous result stays usable; only this source reports the failure.
       state.error = maskError(error, serverUri);
     }

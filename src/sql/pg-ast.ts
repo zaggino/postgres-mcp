@@ -1,4 +1,4 @@
-import { loadModule, parseSync, SqlError } from 'libpg-query';
+import { loadModule, parseSync, scanSync, SqlError } from 'libpg-query';
 
 import type { JsonObject } from '../json.ts';
 import { isJsonObject } from '../json.ts';
@@ -315,6 +315,16 @@ function toParseTree(result: unknown): ParseTree {
 }
 
 /** Synchronous parse; the module must already be loaded via {@link loadParser}. */
+/**
+ * The keyword category the grammar gives `word` (`RESERVED_KEYWORD`, `UNRESERVED_KEYWORD` and so on), or
+ * `NO_KEYWORD` when it is not a single keyword. The parser must be loaded (`loadParser`).
+ */
+export function keywordCategory(word: string): string {
+  const { tokens } = scanSync(word);
+  const [token] = tokens;
+  return tokens.length === 1 && token ? token.keywordName : 'NO_KEYWORD';
+}
+
 export function parseSqlSync(sql: string): ParseTree {
   // The parser rejects an empty string; an empty script has no statements.
   if (sql === '') {

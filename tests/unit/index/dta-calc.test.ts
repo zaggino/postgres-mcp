@@ -115,6 +115,14 @@ test('an index recommendation exposes its table, columns and definition', () => 
   expect(idx.definition).toBe('CREATE INDEX postgres_mcp_idx_users_name_email_2 ON users USING btree (name, email)');
 });
 
+test('an index recommendation quotes the column names that need it, as quote_ident does', () => {
+  const idx = new IndexRecommendation('users', ['user_id', 'type', 'OrderDate', 'order', 'a)b', 'say"hi']);
+  expect(idx.definition).toBe(
+    'CREATE INDEX postgres_mcp_idx_users_user_id_type_OrderDate_order_a_b_say_hi_6 ON users USING btree ' +
+      '(user_id, type, "OrderDate", "order", "a)b", "say""hi")'
+  );
+});
+
 test('index recommendations with the same table and columns have equal definitions', () => {
   const idx1 = new IndexRecommendation('users', ['name']);
   const idx2 = new IndexRecommendation('users', ['name']);
@@ -369,6 +377,18 @@ test('index exists compares table, type and columns of existing definitions', ()
       'CREATE INDEX users_name_idx ON users USING btree (lower(name))',
       false,
     ],
+    [
+      'Mixed-case column against its quoted definition',
+      new IndexRecommendation('users', ['OrderDate']),
+      'CREATE INDEX users_orderdate_idx ON public.users USING btree ("OrderDate")',
+      true,
+    ],
+    [
+      'Column named with SQL punctuation',
+      new IndexRecommendation('users', ['name', '(']),
+      'CREATE INDEX users_name_paren_idx ON users USING btree (name, "(")',
+      true,
+    ],
   ];
 
   const results = testCases.map(([description, candidate, existingDef]) => [
@@ -376,11 +396,6 @@ test('index exists compares table, type and columns of existing definitions', ()
     dta.indexExists(candidate, [existingDef]),
   ]);
   expect(results).toEqual(testCases.map(([description, , , expected]) => [description, expected]));
-
-  // A definition the parser rejects raises, whether or not it would match
-  const existing = ['CREATE INDEX users_name_email_idx ON users USING btree (name, email)'];
-  expect(() => dta.indexExists(new IndexRecommendation('users', ['name', '(']), existing)).toThrow(/syntax error/u);
-  expect(() => dta.indexExists(new IndexRecommendation('users', ['address', '(']), existing)).toThrow(/syntax error/u);
 });
 
 test('index size estimation handles positive, negative and zero ndistinct', () => {

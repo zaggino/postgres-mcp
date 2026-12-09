@@ -58,7 +58,7 @@ function checkHypotheticalIndex({ table, columns, using: method = 'btree' }: Hyp
     return element;
   });
 
-  const definition = new IndexDefinition(table, columns, using);
+  const definition = new IndexDefinition(table, columns, using, columns);
   const expected = { ...reference, relation: tableParts.relation, accessMethod: using, elements };
   if (!isDeepStrictEqual(parse('definition', definition.definition), expected)) {
     throw invalid(

@@ -1,14 +1,23 @@
 import type { JsonObject } from '../json.ts';
 import { isJsonObject } from '../json.ts';
-import { asWrappedNode, parseSqlSync } from './pg-ast.ts';
+import { asWrappedNode, keywordCategory, parseSqlSync } from './pg-ast.ts';
 
 const NAME_UNSAFE = /[^\p{L}\p{N}_]+/gu;
 const CONSECUTIVE_UNDERSCORES = /_{2,}/gu;
 const TRAILING_UNDERSCORES = /_+$/u;
+const PLAIN_IDENTIFIER = /^[a-z_][a-z0-9_]*$/u;
+const BARE_KEYWORD_CATEGORIES: ReadonlySet<string> = new Set(['NO_KEYWORD', 'UNRESERVED_KEYWORD']);
 
 /** Text usable in an unquoted identifier: every run of other characters becomes one underscore, none at the end. */
 function namePart(text: string): string {
   return text.replaceAll(NAME_UNSAFE, '_').replaceAll(CONSECUTIVE_UNDERSCORES, '_').replace(TRAILING_UNDERSCORES, '');
+}
+
+/** `name` as Postgres `quote_ident` writes it: bare only when plain lowercase and at most an unreserved keyword. */
+function quoteIdentifier(name: string): string {
+  return PLAIN_IDENTIFIER.test(name) && BARE_KEYWORD_CATEGORIES.has(keywordCategory(name))
+    ? name
+    : `"${name.replaceAll('"', '""')}"`;
 }
 
 /**
@@ -104,16 +113,21 @@ export function parseIndexStmt(sql: string): IndexStmtParts {
   };
 }
 
-/** Immutable index configuration. */
+/**
+ * Immutable index configuration. `table` is SQL name text. `columns` are column names, written into the definition
+ * quoted where needed (the parser must then be loaded), unless `elements` gives the SQL text of each element.
+ */
 export class IndexDefinition {
   readonly table: string;
   readonly columns: readonly string[];
   readonly using: string;
+  readonly #elements: readonly string[] | undefined;
 
-  constructor(table: string, columns: readonly string[], using = 'btree') {
+  constructor(table: string, columns: readonly string[], using = 'btree', elements?: readonly string[]) {
     this.table = table;
     this.columns = Object.freeze([...columns]);
     this.using = using;
+    this.#elements = elements && Object.freeze([...elements]);
     Object.freeze(this);
   }
 
@@ -123,7 +137,8 @@ export class IndexDefinition {
   }
 
   get definition(): string {
-    return `CREATE INDEX ${this.name} ON ${this.table} USING ${this.using} (${this.columns.join(', ')})`;
+    const elements = this.#elements ?? this.columns.map(quoteIdentifier);
+    return `CREATE INDEX ${this.name} ON ${this.table} USING ${this.using} (${elements.join(', ')})`;
   }
 
   get name(): string {

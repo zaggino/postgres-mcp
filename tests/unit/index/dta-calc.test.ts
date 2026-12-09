@@ -116,10 +116,20 @@ test('an index recommendation exposes its table, columns and definition', () => 
 });
 
 test('an index recommendation quotes the column names that need it, as quote_ident does', () => {
-  const idx = new IndexRecommendation('users', ['user_id', 'type', 'OrderDate', 'order', 'a)b', 'say"hi']);
+  const idx = new IndexRecommendation('users', [
+    'user_id',
+    'type',
+    'OrderDate',
+    'order',
+    'int',
+    'left',
+    '1a',
+    'a)b',
+    'say"hi',
+  ]);
   expect(idx.definition).toBe(
-    'CREATE INDEX postgres_mcp_idx_users_user_id_type_OrderDate_order_a_b_say_hi_6 ON users USING btree ' +
-      '(user_id, type, "OrderDate", "order", "a)b", "say""hi")'
+    'CREATE INDEX postgres_mcp_idx_users_user_id_type_OrderDate_order_int_left_1a_a_b_say_hi_9 ON users USING btree ' +
+      '(user_id, type, "OrderDate", "order", "int", "left", "1a", "a)b", "say""hi")'
   );
 });
 
@@ -402,6 +412,13 @@ test('index exists compares table, type and columns of existing definitions', ()
     dta.indexExists(candidate, [existingDef]),
   ]);
   expect(results).toEqual(testCases.map(([description, , , expected]) => [description, expected]));
+
+  // An existing definition the parser rejects raises instead of counting as no match
+  expect(() =>
+    dta.indexExists(new IndexRecommendation('users', ['name']), [
+      'CREATE INDEX users_name_idx ON users USING btree (name',
+    ])
+  ).toThrow(/syntax error/u);
 });
 
 test('index size estimation handles positive, negative and zero ndistinct', () => {

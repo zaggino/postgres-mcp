@@ -233,7 +233,7 @@ describe(ExplainPlanTool, () => {
     executeResultSet.mockResolvedValue(cell({ 'QUERY PLAN': [] }));
 
     const result = await new ExplainPlanTool(driver).explainWithHypotheticalIndexes('SELECT * FROM users', [
-      new IndexDefinition('users', ['name']),
+      IndexDefinition.fromElements('users', ['name']),
     ]);
 
     expect(result).toBeInstanceOf(ErrorResult);
@@ -291,9 +291,9 @@ describe(ExplainPlanTool, () => {
     `;
 
     const result = await new ExplainPlanTool(driver).explainWithHypotheticalIndexes(sqlQuery, [
-      new IndexDefinition('title_basics', ['LOWER(primary_title)']),
-      new IndexDefinition('title_basics', ['LOWER(original_title)']),
-      new IndexDefinition('title_basics', ['start_year DESC']),
+      IndexDefinition.fromElements('title_basics', ['LOWER(primary_title)']),
+      IndexDefinition.fromElements('title_basics', ['LOWER(original_title)']),
+      IndexDefinition.fromElements('title_basics', ['start_year DESC']),
     ]);
 
     expect(result).toBeInstanceOf(ExplainPlanArtifact);

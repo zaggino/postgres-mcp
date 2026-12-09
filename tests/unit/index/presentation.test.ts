@@ -1,4 +1,4 @@
-import { expect, test, vi } from 'vitest';
+import { beforeAll, expect, test, vi } from 'vitest';
 
 import { advisorResultSchema } from '../../../src/index/advisor-result.ts';
 import { DatabaseTuningAdvisor } from '../../../src/index/dta-calc.ts';
@@ -8,7 +8,12 @@ import {
   IndexTuningResult,
 } from '../../../src/index/index-opt-base.ts';
 import { TextPresentation } from '../../../src/index/presentation.ts';
+import { loadParser } from '../../../src/sql/pg-ast.ts';
 import { fakeExecutor } from '../../support/fake-executor.ts';
+
+beforeAll(async () => {
+  await loadParser();
+});
 
 /** A presentation whose advisor recommends one index, with the given costs and problem reason. */
 function presentationWithRecommendation(baseCost: number, newCost: number, reason: string | null): TextPresentation {

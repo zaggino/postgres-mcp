@@ -93,7 +93,7 @@ test('explain_query with hypothetical indexes explains with them when hypopg is 
   expect(text).toContain('Seq Scan');
   expect(explainTool.explainWithHypotheticalIndexes).toHaveBeenCalledWith(
     "SELECT * FROM users WHERE email = 'test@example.com'",
-    [new IndexDefinition('users', ['email'], 'btree')]
+    [IndexDefinition.fromElements('users', ['email'], 'btree')]
   );
 });
 

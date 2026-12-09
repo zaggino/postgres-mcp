@@ -1311,6 +1311,30 @@ describeWithPostgres('database tuning advisor', (postgres) => {
     }
   });
 
+  test('recommends an index on a mixed-case column, unrestricted and restricted', async () => {
+    await queryRows(
+      sqlDriver,
+      `DROP TABLE IF EXISTS dta_mixed;
+       CREATE TABLE dta_mixed (id integer, "OrderDate" integer, note text);
+       INSERT INTO dta_mixed SELECT i, i % 1000, 'note ' || i FROM generate_series(1, 20000) AS i;
+       ANALYZE dta_mixed`
+    );
+    try {
+      const queries = ['SELECT id, note FROM dta_mixed WHERE "OrderDate" = $1'];
+
+      for (const driver of [sqlDriver, new SafeSqlDriver(sqlDriver, [])]) {
+        await queryRows(sqlDriver, 'SELECT hypopg_reset()');
+        const dta = new DatabaseTuningAdvisor(driver, { budgetMb: 100, maxRuntimeSeconds: 120, maxIndexWidth: 3 });
+        const session = await dta.analyzeWorkload({ queryList: queries, minCalls: 1, minAvgTimeMs: 0 });
+
+        expect(session.recommendations.map((rec) => rec.columns)).toEqual([['OrderDate']]);
+        expect(session.recommendations[0]?.definition).toContain('("OrderDate")');
+      }
+    } finally {
+      await queryRows(sqlDriver, 'DROP TABLE IF EXISTS dta_mixed');
+    }
+  });
+
   test('recommends indexes for a role without USAGE on another schema that has indexes', async () => {
     await queryRows(
       sqlDriver,

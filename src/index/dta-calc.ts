@@ -549,7 +549,8 @@ export class DatabaseTuningAdvisor extends IndexTuningBase {
     }
 
     return {
-      columns: columns.map((col) => col.toLowerCase()),
+      // The parser has already folded unquoted names; folding again would match "OrderDate" with orderdate
+      columns,
       // oxlint-disable-next-line typescript/prefer-nullish-coalescing -- an empty access method falls back to btree, as upstream's `or` does
       type: (node.string('accessMethod') || 'btree').toLowerCase(),
       unique: node.fields.unique === true,

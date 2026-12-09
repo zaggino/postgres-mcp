@@ -185,3 +185,7 @@ Since domain CHECKs moved to a name-independent arm, `typeArm` in `src/sql/shado
 ## 2026-12-03 · Minor · Refactor · `TableAliasVisitor` and `Visitor` serve only whole-statement table lists
 
 The column collector builds each level's scope from its FROM items (`scopeOf` in `src/sql/column-collector.ts`), so `TableAliasVisitor` there and the pglast-style `Visitor` it extends (`src/sql/pg-ast.ts`) remain only for `isAnalyzableStmt` (`src/index/index-opt-base.ts`), which lists every table of a statement, and `SqlBindParams.parseScope` (`src/sql/bind-params.ts`) and its test helper, which read every alias. Replace both with a plain recursive walk over the tree and delete `Visitor`. The visitor also keeps one set of CTE names for the whole statement, so a CTE defined in one branch hides a real table of the same name in another, and `isAnalyzableStmt` can then skip a query that reads only that table; the new walk should scope CTE names to the statement that defines them.
+
+## 2026-12-09 · Minor · Tests · Gaps in the discovery cancellation tests
+
+Untested in `tests/unit/database-registry.test.ts`: a cancelled discovery keeps the databases an earlier run found (one successful `list()`, a cancelled one, then a `use()` of a found name); two callers with signals that both cancel cancel the discovery query once (the waiter count reaching zero from more than one decrement in `#discover`, `src/database-registry.ts`); `closeAll` cancels a discovery still running (the `#closing` signal in the run's `AbortSignal.any`).

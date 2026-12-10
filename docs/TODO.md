@@ -36,33 +36,13 @@ Discovery of the databases on a config `servers` entry builds each database URI 
 
 `DatabaseRegistry.use` in `src/database-registry.ts` reruns discovery on every server for each unknown `database` value, so a model looping over wrong names queries every server each time. Each database used gets its own pool (up to 5 connections) that stays open for `idleMinutes`, with no limit on how many are open at once, so a server with many databases can reach `max_connections`. Add a short negative cache for unknown names, and a cap on open pools.
 
-## 2026-11-26 · Minor · Refactor · Server URIs are validated in two places
-
-`configServer` in `src/config.ts` checks a server `uri` only when it has no `${VAR}`, so `#discoverSource` in `src/database-registry.ts` checks it again after expansion on every discovery run, and `config.ts` imports `isPostgresUrl` and `NOT_A_POSTGRES_URL` from the registry for that. Validate once in `config.ts` after expansion (a fatal `CliError` for a literal URI, a `{ error }` spec for an expanded one), seed `SourceState.error` and the source pool in the registry constructor, and drop the re-check, the lazy pool creation inside the `try` and the dead `'error' in source.uri` ternary in `list()`.
-
 ## 2026-11-26 · Minor · Refactor · `SqlExecutor.pool` exists only to key per-pool caches
 
 `getPostgresVersion` in `src/sql/extension-utils.ts` and the array-type cache in `src/sql/array-types.ts` key their caches by `poolCacheKey` (`executor.pool ?? executor`, `src/sql/sql-driver.ts`), because `DatabaseRegistry.use` builds a new driver on every call; that put an optional `pool` member on `SqlExecutor` with pass-through getters on `SafeSqlDriver` and `SqlDriver`, and the key of an `engineUrl` driver changes between the read and the write. Each call's driver now carries that call's abort signal, so one driver per connection no longer works. Key the cache by the `DbConnPool` (or `IdlePool`) the driver was built on, and remove `pool` from the interface.
 
-## 2026-11-26 · Minor · Refactor · Pool retirement is tracked in two places
-
-`IdlePool` in `src/database-registry.ts` has `#retired` and `isFinished`, and the registry keeps its own `#retired` set that `#retireStalePools` sweeps only on the next discovery. Let `retire()` return a promise that settles once the pool has drained and closed, and remove the pool from the set when it settles; `isFinished` and the sweep go.
-
-## 2026-11-26 · Minor · Tests · Gaps in the multi-database tests
-
-Untested so far: `--idle-minutes` and config `idleMinutes` above 35791 are rejected; `list_databases` shows `open` with a counting-down `idle_seconds_left` after a successful call; a server whose `${VAR}` is unset shows the error in `servers[].error` and its databases are unknown; an invalid `--database` name, a duplicate name, an unreadable config file. Add one case each to `tests/unit/config.test.ts` and `tests/unit/database-registry.test.ts`.
-
 ## 2026-11-26 · Minor · Refactor · Session and pool idle timers are two implementations
 
 `SessionStore` in `src/transports/sessions.ts` and `IdlePool` in `src/database-registry.ts` each hold a per-entry `setTimeout`, with the in-flight rule and `unref` written twice. A shared `IdleTimer` (start, pause while busy, clear) would serve both, and would own `MAX_IDLE_MINUTES`, the `setTimeout` limit that bounds both timers and is defined next to `IdlePool` for now.
-
-## 2026-11-27 · Minor · Refactor · Resolve each discovery server once instead of per discovery and per listing
-
-`src/database-registry.ts` parses a server's URI in `isPostgresUrl`, `serverUriWithDefaults` and `serverLabel` on every discovery and every `list_databases`, and `#discoverSource` and `list()` each branch on `'uri' in source.uri`. The source URI cannot change after construction, so resolve it once when the registry is built into `{ uri, label } | { error }` (protocol check, port and database defaults, label) and keep it on `SourceState`. That removes the repeated parsing and the branches, and the label is then the host of the connect URI by construction. Decide whether a non-postgres URI keeps its host label next to its error.
-
-## 2026-11-27 · Minor · Tests · An explicit database in a server URI is not tested to survive the defaults
-
-The port is covered: `tests/unit/list-databases.test.ts` labels a `:5433` server and `tests/unit/database-registry.test.ts` a `?port=6543` one. The database is not: every discovery test either leaves it out or uses `/postgres`, which equals the default, so a bug in `serverUriWithDefaults` that always replaced the database would pass. Add a case with an explicit non-default database (for example `postgresql://u:p@h:6543/other`: discovery connects to `other`) and one for the trailing-slash form `postgresql://u:p@h:6543/` (database becomes `postgres`, port kept).
 
 ## 2026-11-27 · Minor · Tests · Gaps in the cancellation and statement-timeout tests
 
@@ -185,3 +165,14 @@ The column collector builds each level's scope from its FROM items (`scopeOf` in
 ## 2026-12-10 · Minor · Tests · Transaction-body failure paths without a unit test
 
 `executeWithClient` in `src/sql/sql-driver.ts` judges a failure by the first error in its cause chain that the client threw. Two paths a `transaction` body can take have no unit test. First, a 57014 that one body statement raises after running past `statement_timeout` should become a `QueryTimeoutError`, or a `RestrictedQueryTimeoutError` in restricted mode. Second, a Postgres statement error that the body wraps in a new error with `{ cause }` should keep the connection and leave the pool valid. Add one case each to `tests/unit/sql/sql-driver.test.ts`.
+
+## 2026-12-10 · Minor · Tests · Discovery server and pool retirement paths without a test
+
+Four paths in the server resolution and pool retirement have no unit test:
+
+- `IdlePool.retire()` in `src/database-registry.ts`: that it still settles when the pool's close fails; that a retired pool closes by itself once its last call in flight finishes, without `closeAll`; and that the registry then drops it from its retired set, so `closeAll` does not end it again.
+- `resolveServer` in `src/config.ts`: that a `${VAR}` holding a string that is not a URL resolves to the error with an empty label.
+- The registry listing: that a server whose resolved URI is an error with a non-empty label lists that label as `server` and names it in the unknown-name message. The existing case uses an empty label.
+- The `${VAR}` success path: that an expanded URI gets the port and database defaults and its label. The resolution table in `tests/unit/config.test.ts` feeds only literal URIs.
+
+Add the retirement and listing cases to `tests/unit/database-registry.test.ts` and the resolution cases to `tests/unit/config.test.ts`.

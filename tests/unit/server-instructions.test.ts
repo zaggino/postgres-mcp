@@ -55,7 +55,7 @@ test('the instructions state a non-default statement timeout', async () => {
 
 test('the instructions mention discovered-name prefixes only when a server has a prefix', async () => {
   const server = (prefix: string) => ({
-    uri: { uri: 'postgresql://u:p@h/postgres' },
+    uri: { uri: 'postgresql://u:p@h:5432/postgres', label: 'h:5432' },
     prefix,
     include: ['*'],
     exclude: [],

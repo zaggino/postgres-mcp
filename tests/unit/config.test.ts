@@ -45,6 +45,18 @@ describe('--database resolution', () => {
     );
   });
 
+  it('rejects a name that does not start with a letter or digit', () => {
+    expect(() => resolveConfig(cli({ databases: ['-app'] }), {}, noFile)).toThrow(
+      /argument --database: invalid name '-app'/u
+    );
+  });
+
+  it('rejects a name given twice', () => {
+    expect(() => resolveConfig(cli({ databases: ['app', 'app'] }), {}, noFile)).toThrow(
+      /argument --database: duplicate name 'app'/u
+    );
+  });
+
   it('rejects --database together with --config', () => {
     expect(() => resolveConfig(cli({ databases: ['a'], configPath: 'c.json' }), {}, noFile)).toThrow(
       /mutually exclusive/u
@@ -67,6 +79,13 @@ describe(parseCli, () => {
 
   it('rejects a negative --idle-minutes', () => {
     expect(() => parseCli(['--database', 'a', '--idle-minutes=-1'])).toThrow(/--idle-minutes: must be between 0 and/u);
+  });
+
+  it('accepts --idle-minutes up to what a timer can hold and rejects one more', () => {
+    expect(parseCli(['--database', 'a', '--idle-minutes=35791'])?.idleMinutes).toBe(35_791);
+    expect(() => parseCli(['--database', 'a', '--idle-minutes=35792'])).toThrow(
+      /--idle-minutes: must be between 0 and 35791/u
+    );
   });
 
   it('rejects a negative or non-integer --statement-timeout', () => {
@@ -121,6 +140,21 @@ describe('config file', () => {
     expect(result.databases[0]?.uri).toEqual({ error: 'environment variable MISSING is not set' });
   });
 
+  it('reports a config file it cannot read', () => {
+    const unreadable = (): string => {
+      throw new Error('ENOENT: no such file or directory');
+    };
+    expect(() => resolveConfig(cli({ configPath: 'c.json' }), {}, unreadable)).toThrow(
+      'cannot read config file c.json: ENOENT: no such file or directory'
+    );
+  });
+
+  it('rejects an idleMinutes above what a timer can hold', () => {
+    expect(() => withConfig({ idleMinutes: 35_792, databases: { a: { uri: 'postgres://h/d' } } })).toThrow(
+      /idleMinutes: .*35791/u
+    );
+  });
+
   it('accepts comments and trailing commas', () => {
     const text = `{
       // line comment
@@ -159,8 +193,35 @@ describe('config file', () => {
   it('applies defaults to a server', () => {
     const result = withConfig({ servers: [{ uri: 'postgres://h/postgres' }] });
     expect(result.servers).toEqual([
-      { uri: { uri: 'postgres://h/postgres' }, prefix: '', include: ['*'], exclude: [] },
+      { uri: { uri: 'postgres://h:5432/postgres', label: 'h:5432' }, prefix: '', include: ['*'], exclude: [] },
     ]);
+  });
+
+  it.each([
+    ['postgresql://u:p@h', 'postgresql://u:p@h:5432/postgres', 'h:5432'],
+    ['postgresql://u:p@h:6543/', 'postgresql://u:p@h:6543/postgres', 'h:6543'],
+    ['postgresql://u:p@h:6543/other', 'postgresql://u:p@h:6543/other', 'h:6543'],
+    ['postgresql://u:p@h?port=6543', 'postgresql://u:p@h:5432/postgres?port=6543', 'h:6543'],
+    [
+      'postgresql://u:secret@db.example:5433/postgres?sslpassword=x',
+      'postgresql://u:secret@db.example:5433/postgres?sslpassword=x',
+      'db.example:5433',
+    ],
+  ])('resolves server uri %s to %s, labelled by host and port only', (raw, uri, label) => {
+    expect(withConfig({ servers: [{ uri: raw }] }).servers[0]?.uri).toEqual({ uri, label });
+  });
+
+  it('reports an unset variable in a server uri on the server instead of throwing', () => {
+    const result = withConfig({ servers: [{ uri: '${MISSING}' }] });
+    expect(result.servers[0]?.uri).toEqual({ error: 'environment variable MISSING is not set', label: '' });
+  });
+
+  it('reports a server uri from a variable that is not a postgres URL on the server instead of throwing', () => {
+    const result = withConfig({ servers: [{ uri: '${U}' }] }, { U: 'mysql://h/d' });
+    expect(result.servers[0]?.uri).toEqual({
+      error: 'Server uri must be a postgres:// or postgresql:// URL',
+      label: 'h',
+    });
   });
 });
 

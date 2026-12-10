@@ -40,12 +40,12 @@ test('list_databases lists closed databases by name under their source without o
   expect(fakes.size).toBe(0);
 });
 
-test('list_databases names a discovery server by host and port only, never its credentials or options', async () => {
+test('list_databases shows a discovery server by its label, never its connect uri with credentials or options', async () => {
   const { registry } = createTestRegistry([], {
     handler: ({ text }) => (text.includes('pg_database') ? [rowsResult([{ datname: 'app' }])] : [noRowsResult]),
     servers: [
       {
-        uri: { uri: 'postgresql://u:secret@db.example:5433/postgres?sslpassword=x' },
+        uri: { uri: 'postgresql://u:secret@db.example:5433/postgres?sslpassword=x', label: 'db.example:5433' },
         prefix: 'p-',
         include: ['*'],
         exclude: [],
@@ -128,7 +128,9 @@ test('cancelling list_databases cancels the discovery query on the server', asyn
       const fake = fakes.get('postgres');
       return text.includes('pg_database') && fake ? fake.hang() : [noRowsResult];
     },
-    servers: [{ uri: { uri: 'postgresql://u:p@h:5432/postgres' }, prefix: '', include: ['*'], exclude: [] }],
+    servers: [
+      { uri: { uri: 'postgresql://u:p@h:5432/postgres', label: 'h:5432' }, prefix: '', include: ['*'], exclude: [] },
+    ],
   });
   const client = await connectClient(createServer(registry));
   const controller = new AbortController();

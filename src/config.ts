@@ -4,8 +4,14 @@ import { z } from 'zod';
 
 import type { CliOptions } from './cli.ts';
 import { CliError } from './cli.ts';
-import type { DiscoverySource, ExplicitDatabase, RegistryOptions, UriSpec } from './database-registry.ts';
-import { MAX_IDLE_MINUTES, NOT_A_POSTGRES_URL, isPostgresUrl } from './database-registry.ts';
+import type {
+  DiscoverySource,
+  ExplicitDatabase,
+  RegistryOptions,
+  ResolvedServer,
+  UriSpec,
+} from './database-registry.ts';
+import { MAX_IDLE_MINUTES } from './database-registry.ts';
 import { errorMessage } from './errors.ts';
 import {
   ACCESS_MODES,
@@ -19,6 +25,10 @@ export const DEFAULT_IDLE_MINUTES = 10;
 
 const DATABASE_NAME_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_-]*$/u;
 const VARIABLE_PATTERN = /\$\{(?<name>[A-Za-z_][A-Za-z0-9_]*)\}/gu;
+const NOT_A_POSTGRES_URL = 'Server uri must be a postgres:// or postgresql:// URL';
+const POSTGRES_PROTOCOLS = new Set(['postgres:', 'postgresql:']);
+const DEFAULT_PORT = '5432';
+const DEFAULT_DATABASE = 'postgres';
 
 const uriSchema = z.object({ uri: z.string() }).strict();
 
@@ -60,6 +70,32 @@ function expandUri(raw: string, env: NodeJS.ProcessEnv): UriSpec {
     return value;
   });
   return missing === undefined ? { uri } : { error: `environment variable ${missing} is not set` };
+}
+
+/**
+ * A missing port becomes 5432 and a missing database `postgres`, instead of what pg would pick (`PGPORT`, and
+ * `PGDATABASE` or the user name), so a bare `postgresql://user:password@host` works. A `port` query parameter is the
+ * port pg uses, so the label takes it over the URL's own.
+ */
+function resolveServer(spec: UriSpec): ResolvedServer {
+  if ('error' in spec) {
+    return { ...spec, label: '' };
+  }
+  let url: URL;
+  try {
+    url = new URL(spec.uri);
+  } catch {
+    return { error: NOT_A_POSTGRES_URL, label: '' };
+  }
+  if (!POSTGRES_PROTOCOLS.has(url.protocol)) {
+    return { error: NOT_A_POSTGRES_URL, label: url.host };
+  }
+  url.port ||= DEFAULT_PORT;
+  if (url.pathname === '' || url.pathname === '/') {
+    url.pathname = `/${DEFAULT_DATABASE}`;
+  }
+  const label = url.hostname ? `${url.hostname}:${url.searchParams.get('port') ?? url.port}` : '';
+  return { uri: url.toString(), label };
 }
 
 function describeIssues(error: z.ZodError): string {
@@ -128,10 +164,12 @@ function configServer(
   index: number,
   env: NodeJS.ProcessEnv
 ): DiscoverySource {
-  if (!server.uri.includes('${') && !isPostgresUrl(server.uri)) {
-    throw new CliError(`invalid config: servers.${index}.uri: ${NOT_A_POSTGRES_URL}`);
+  const uri = resolveServer(expandUri(server.uri, env));
+  // A literal URI fails at startup; one built from ${VAR} reports its error in list_databases instead.
+  if ('error' in uri && server.uri.search(VARIABLE_PATTERN) === -1) {
+    throw new CliError(`invalid config: servers.${index}.uri: ${uri.error}`);
   }
-  return { uri: expandUri(server.uri, env), prefix: server.prefix, include: server.include, exclude: server.exclude };
+  return { uri, prefix: server.prefix, include: server.include, exclude: server.exclude };
 }
 
 /** Resolve CLI flags and the optional config file into registry options. */

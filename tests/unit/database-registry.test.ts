@@ -11,7 +11,6 @@ import { fakeExecutor } from '../support/fake-executor.ts';
 import type { QueryHandler } from '../support/fake-pool.ts';
 import { createFakePool, databaseError, noRowsResult, rowsResult } from '../support/fake-pool.ts';
 
-const SERVER_URI = 'postgresql://u:p@h:5432/postgres';
 const APP_DB: ExplicitDatabase = { name: 'app', source: 'cli', uri: { uri: 'postgresql://h/app' } };
 
 type FakePool = ReturnType<typeof createFakePool>;
@@ -34,8 +33,14 @@ function datnames(names: string[]): QueryHandler {
     text.includes('pg_database') ? [rowsResult(names.map((datname) => ({ datname })))] : [noRowsResult];
 }
 
+/** A discovery source on `host`, resolved the way `src/config.ts` resolves `postgresql://u:p@host:5432/postgres`. */
+function serverAt(host: string, overrides: Partial<DiscoverySource> = {}): DiscoverySource {
+  const uri = { uri: `postgresql://u:p@${host}:5432/postgres`, label: `${host}:5432` };
+  return { uri, prefix: '', include: ['*'], exclude: [], ...overrides };
+}
+
 function source(overrides: Partial<DiscoverySource> = {}): DiscoverySource {
-  return { uri: { uri: SERVER_URI }, prefix: '', include: ['*'], exclude: [], ...overrides };
+  return serverAt('h', overrides);
 }
 
 function registry(options: Partial<RegistryOptions>) {
@@ -135,10 +140,7 @@ test('a name that rediscovery moves to another server gets a new pool and the ol
   const servers = { a: ['app'], b: [] as string[] };
   const opened: { url: string; fake: FakePool }[] = [];
   const reg = registry({
-    servers: [
-      source({ uri: { uri: 'postgresql://u:p@a:5432/postgres' } }),
-      source({ uri: { uri: 'postgresql://u:p@b:5432/postgres' } }),
-    ],
+    servers: [serverAt('a'), serverAt('b')],
     poolFactory: (url) => {
       const host = new URL(url).hostname === 'a' ? 'a' : 'b';
       const fake = createFakePool(({ text }) =>
@@ -161,24 +163,16 @@ test('a name that rediscovery moves to another server gets a new pool and the ol
   expect(second?.fake.queries.map((q) => q.text)).toContainEqual(expect.stringContaining('SELECT 1 AS one'));
 });
 
-test('a server uri without port or database discovers through the postgres database on port 5432', async () => {
+test('a server whose uri is an error lists the error and its databases are unknown', async () => {
   const { urls, poolFactory } = setup(datnames(['one']));
-  const reg = registry({ poolFactory, servers: [source({ uri: { uri: 'postgresql://u:p@h' } })] });
+  const error = 'environment variable SERVER_URI is not set';
+  const reg = registry({ poolFactory, servers: [source({ uri: { error, label: '' }, prefix: 'p-' })] });
 
-  const { servers } = await reg.list();
-  await reg.use('one', query);
-
-  expect(urls).toEqual(['postgresql://u:p@h:5432/postgres', 'postgresql://u:p@h:5432/one']);
-  expect(servers).toEqual([{ server: 'h:5432', databases: ['one'] }]);
-});
-
-test('list labels a server with the port of its port query parameter', async () => {
-  const { poolFactory } = setup(datnames([]));
-  const reg = registry({ poolFactory, servers: [source({ uri: { uri: 'postgresql://u:p@h?port=6543' } })] });
-
-  const { servers } = await reg.list();
-
-  expect(servers).toEqual([{ server: 'h:6543', databases: [] }]);
+  await expect(reg.list()).resolves.toEqual({ servers: [{ server: '', prefix: 'p-', error, databases: [] }] });
+  await expect(reg.use('p-one', query)).rejects.toThrow(
+    'Unknown database "p-one". Call list_databases to see the available databases. Discovery failed on p-: environment variable SERVER_URI is not set.'
+  );
+  expect(urls).toEqual([]);
 });
 
 test('a second call restarts the idle timer', async () => {
@@ -224,14 +218,16 @@ test('an explicit database wins over a discovered one of the same name', async (
 
 test('rejects a name discovered on two servers unless a prefix separates them', async () => {
   const { poolFactory } = setup(datnames(['shared']));
-  const other = 'postgresql://u:p@other:5432/postgres';
-  const clash = registry({ poolFactory, servers: [source(), source({ uri: { uri: other } })] });
+  const clash = registry({ poolFactory, servers: [source(), serverAt('other')] });
 
   await expect(clash.use('shared', query)).rejects.toThrow(
     'Database "shared" is found on more than one server; set a distinct "prefix" on the servers in the config file.'
   );
 
-  const distinct = registry({ poolFactory, servers: [source(), source({ uri: { uri: other }, prefix: 'b-' })] });
+  const distinct = registry({
+    poolFactory,
+    servers: [source(), serverAt('other', { prefix: 'b-' })],
+  });
   await expect(distinct.use('b-shared', query)).resolves.toEqual([]);
 });
 
@@ -246,7 +242,7 @@ test('list shows a name found on two servers as an error entry', async () => {
   const { poolFactory } = setup(datnames(['shared']));
   const reg = registry({
     poolFactory,
-    servers: [source(), source({ uri: { uri: 'postgresql://u:p@other:5432/postgres' } })],
+    servers: [source(), serverAt('other')],
   });
 
   const { servers } = await reg.list();
@@ -378,6 +374,19 @@ test('a pool whose last query failed still lists as open while its idle timer ru
   const { cli } = await reg.list();
 
   expect(cli?.[0]).toMatchObject({ database: 'app', state: 'open', idle_seconds_left: 300 });
+});
+
+test('after a successful call the pool lists as open with the idle seconds counting down', async () => {
+  const { poolFactory } = setup();
+  const reg = registry({ poolFactory, idleMinutes: 5, databases: [APP_DB] });
+  await reg.use('app', query);
+
+  const before = await reg.list();
+  await vi.advanceTimersByTimeAsync(60_000);
+  const after = await reg.list();
+
+  expect(before.cli).toEqual([{ database: 'app', state: 'open', idle_seconds_left: 300 }]);
+  expect(after.cli).toEqual([{ database: 'app', state: 'open', idle_seconds_left: 240 }]);
 });
 
 test('an open pool with a call running lists without idle seconds', async () => {
@@ -597,10 +606,7 @@ test('a cancelled discovery that settles after a newer one leaves no error on it
   };
   const reg = registry({
     poolFactory,
-    servers: [
-      source({ uri: { uri: 'postgresql://u:p@a:5432/postgres' }, prefix: 'a-' }),
-      source({ uri: { uri: 'postgresql://u:p@b:5432/postgres' }, prefix: 'b-' }),
-    ],
+    servers: [serverAt('a', { prefix: 'a-' }), serverAt('b', { prefix: 'b-' })],
   });
   const controller = new AbortController();
   const cancelled = reg.list({ signal: controller.signal }).then(

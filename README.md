@@ -122,7 +122,7 @@ If the same name is found on more than one server, calls to it fail until you se
 
 ### URIs and environment variables
 
-A `uri` is either a literal URI or contains `${VAR}` references that are expanded from the environment. The config file lives outside the repository, so literal URIs with passwords are fine there; use `${VAR}` when the file is shared. An unset or empty variable counts as unset. It does not stop the server: the entry reports `environment variable VAR is not set` when called and in `list_databases`. A literal server `uri` that is not a postgres URL fails at startup (`invalid config: servers.N.uri: ...`); one that comes from a `${VAR}` fails at discovery time and shows in `servers[].error`.
+A `uri` is either a literal URI or contains `${VAR}` references that are expanded from the environment. The config file lives outside the repository, so literal URIs with passwords are fine there; use `${VAR}` when the file is shared. An unset or empty variable counts as unset. It does not stop the server: the entry reports `environment variable VAR is not set` when called and in `list_databases`. A literal server `uri` that is not a postgres URL fails at startup (`invalid config: servers.N.uri: ...`); one that comes from a `${VAR}` does not stop the server and shows its error in `servers[].error`.
 
 The server reads variables from its own environment. Claude Code passes its environment to the server. Clients that do not pass their environment need an `env` block in their config; alternatively load a file with Node: `node --env-file=/path/.env dist/index.js ...`.
 

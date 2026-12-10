@@ -2,9 +2,10 @@ import { afterEach, beforeEach, expect, test } from 'vitest';
 
 import { DatabaseHealthTool } from '../../src/database-health/database-health.ts';
 import { IndexHealthCalc } from '../../src/database-health/index-health-calc.ts';
-import { SafeSqlDriver, queryRows } from '../../src/sql/safe-sql.ts';
+import { queryRows } from '../../src/sql/safe-sql.ts';
 import { SqlDriver } from '../../src/sql/sql-driver.ts';
 import { describeWithPostgres } from '../support/postgres.ts';
+import { restrictedDriver } from '../support/restricted.ts';
 
 async function setupTestTables(sqlDriver: SqlDriver): Promise<void> {
   const statements = [
@@ -158,7 +159,7 @@ describeWithPostgres('database health with a real database', (postgres) => {
       for (const index of indexes) {
         await queryRows(sqlDriver, index);
       }
-      return await new IndexHealthCalc(new SafeSqlDriver(sqlDriver, [])).duplicateIndexCheck();
+      return await new IndexHealthCalc(restrictedDriver(sqlDriver)).duplicateIndexCheck();
     } finally {
       await queryRows(sqlDriver, 'DROP TABLE IF EXISTS test_dup_idx');
     }

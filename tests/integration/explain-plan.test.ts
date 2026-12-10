@@ -4,10 +4,11 @@ import { ErrorResult, ExplainPlanArtifact } from '../../src/artifacts.ts';
 import { ExplainPlanTool } from '../../src/explain/explain-plan.ts';
 import * as cell from '../../src/sql/cells.ts';
 import { IndexDefinition } from '../../src/sql/index-definition.ts';
-import { SafeSqlDriver, queryRows } from '../../src/sql/safe-sql.ts';
+import { queryRows } from '../../src/sql/safe-sql.ts';
 import { SqlDriver } from '../../src/sql/sql-driver.ts';
 import { executeSql } from '../../src/tools/analysis.ts';
 import { describeWithPostgres } from '../support/postgres.ts';
+import { restrictedDriver } from '../support/restricted.ts';
 
 async function setupTestTables(sqlDriver: SqlDriver): Promise<void> {
   // Drop existing tables if they exist
@@ -235,7 +236,7 @@ describeWithPostgres('explain plan with a real database', (postgres) => {
     await queryRows(sqlDriver, 'CREATE EXTENSION IF NOT EXISTS hypopg');
     const pidBefore = await backendPid();
 
-    const result = await new ExplainPlanTool(new SafeSqlDriver(sqlDriver, [])).explainWithHypotheticalIndexes(
+    const result = await new ExplainPlanTool(restrictedDriver(sqlDriver)).explainWithHypotheticalIndexes(
       "SELECT * FROM test_orders WHERE status = 'pending'",
       [new IndexDefinition('test_orders', ['status'])]
     );
@@ -252,7 +253,7 @@ describeWithPostgres('explain plan with a real database', (postgres) => {
     const pidBefore = await backendPid();
 
     const result = await executeSql(
-      new SafeSqlDriver(sqlDriver, []),
+      restrictedDriver(sqlDriver),
       "SELECT * FROM hypopg_create_index('CREATE INDEX ON test_orders (status)')"
     );
 

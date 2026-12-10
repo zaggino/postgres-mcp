@@ -63,3 +63,20 @@ test('unrestricted execute_sql still opens a writable transaction', async () => 
   expect(statements).toContain('BEGIN');
   expect(statements).not.toContain('BEGIN TRANSACTION READ ONLY');
 });
+
+test('a restricted transaction opens the restricted session read-only and prefixes its queries', async () => {
+  const fake = createFakePool(({ text }) => [
+    text.includes('pg_catalog.pg_proc') ? noRowsResult : rowsResult([{ test: 'value' }]),
+  ]);
+  const conn = new DbConnPool('postgresql://user:pass@localhost/db', () => fake.pool);
+  const driver = getSqlDriver(AccessMode.RESTRICTED, conn, { statementTimeoutSeconds: 0, trustedRoles: [] });
+
+  await driver.transaction((tx) => tx.executeResultSet('SELECT 1'));
+
+  const statements = fake.queries.map((query) => query.text);
+  const conforming = statements.findIndex((text) => text.includes('SET standard_conforming_strings = on'));
+  const begin = statements.indexOf('BEGIN TRANSACTION READ ONLY');
+  expect(conforming).toBeGreaterThanOrEqual(0);
+  expect(begin).toBeGreaterThan(conforming);
+  expect(statements).toContain('/* postgres-mcp */ SELECT 1');
+});

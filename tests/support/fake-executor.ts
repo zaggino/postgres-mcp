@@ -1,7 +1,7 @@
 import pg from 'pg';
 import { vi } from 'vitest';
 
-import type { SqlExecutor } from '../../src/sql/safe-sql.ts';
+import type { QueryExecutor, SqlExecutor } from '../../src/sql/safe-sql.ts';
 import type { QueryOptions, ResultSet, Row, Table } from '../../src/sql/sql-driver.ts';
 
 /** Rows, a full result set (to express columns with zero rows), or `undefined` for a statement with no result set. */
@@ -25,7 +25,10 @@ export function sentQueries(executeResultSet: {
   return executeResultSet.mock.calls.map(([query]) => query);
 }
 
-/** An executor whose `executeResultSet` and `executeTable` are spies answering through `handler`. */
+/**
+ * An executor whose `executeResultSet` and `executeTable` are spies answering through `handler`. Its `transaction` runs
+ * the body on the same executor and is not a spy.
+ */
 export function fakeExecutor(handler: RowHandler) {
   const executeResultSet = vi.fn(
     async (query: string, params?: readonly unknown[] | null, _options?: QueryOptions): Promise<ResultSet> =>
@@ -38,8 +41,8 @@ export function fakeExecutor(handler: RowHandler) {
       rows: rows.map((row) => columns.map((name) => row[name])),
     };
   });
-  // Not a spy: a Mock loses the generic signature of `transaction`.
-  const transaction = async <R>(fn: (tx: SqlExecutor) => Promise<R>): Promise<R> => await fn(executor);
+  // A Mock would lose the generic signature of `transaction`.
+  const transaction = async <R>(fn: (tx: QueryExecutor) => Promise<R>): Promise<R> => await fn(executor);
   const executor = { executeResultSet, executeTable, transaction } satisfies SqlExecutor;
   return executor;
 }

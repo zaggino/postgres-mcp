@@ -2,7 +2,7 @@ import pg from 'pg';
 
 import { UsageError } from '../errors.ts';
 import * as cell from './cells.ts';
-import type { SqlExecutor } from './safe-sql.ts';
+import type { QueryExecutor, SqlExecutor } from './safe-sql.ts';
 import { SafeSqlDriver, poolCacheKey, queryRows } from './safe-sql.ts';
 import type { DbConnPool } from './sql-driver.ts';
 
@@ -19,7 +19,7 @@ export interface ExtensionStatus {
 const INTEGER = /^\s*[+-]?\d+\s*$/u;
 
 // Major version per connection pool (see poolCacheKey).
-let versions = new WeakMap<DbConnPool | SqlExecutor, number>();
+let versions = new WeakMap<DbConnPool | QueryExecutor, number>();
 
 /** Reset the PostgreSQL version cache. Primarily used for testing. */
 export function resetPostgresVersionCache(): void {

@@ -165,3 +165,14 @@ The column collector builds each level's scope from its FROM items (`scopeOf` in
 ## 2026-12-10 · Minor · Tests · Transaction-body failure paths without a unit test
 
 `executeWithClient` in `src/sql/sql-driver.ts` judges a failure by the first error in its cause chain that the client threw. Two paths a `transaction` body can take have no unit test. First, a 57014 that one body statement raises after running past `statement_timeout` should become a `QueryTimeoutError`, or a `RestrictedQueryTimeoutError` in restricted mode. Second, a Postgres statement error that the body wraps in a new error with `{ cause }` should keep the connection and leave the pool valid. Add one case each to `tests/unit/sql/sql-driver.test.ts`.
+
+## 2026-12-10 · Minor · Tests · Discovery server and pool retirement paths without a test
+
+Four paths in the server resolution and pool retirement have no unit test:
+
+- `IdlePool.retire()` in `src/database-registry.ts`: that it still settles when the pool's close fails; that a retired pool closes by itself once its last call in flight finishes, without `closeAll`; and that the registry then drops it from its retired set, so `closeAll` does not end it again.
+- `resolveServer` in `src/config.ts`: that a `${VAR}` holding a string that is not a URL resolves to the error with an empty label.
+- The registry listing: that a server whose resolved URI is an error with a non-empty label lists that label as `server` and names it in the unknown-name message. The existing case uses an empty label.
+- The `${VAR}` success path: that an expanded URI gets the port and database defaults and its label. The resolution table in `tests/unit/config.test.ts` feeds only literal URIs.
+
+Add the retirement and listing cases to `tests/unit/database-registry.test.ts` and the resolution cases to `tests/unit/config.test.ts`.

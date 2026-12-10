@@ -11,7 +11,6 @@ import { fakeExecutor } from '../support/fake-executor.ts';
 import type { QueryHandler } from '../support/fake-pool.ts';
 import { createFakePool, databaseError, noRowsResult, rowsResult } from '../support/fake-pool.ts';
 
-const SERVER_URI = 'postgresql://u:p@h:5432/postgres';
 const APP_DB: ExplicitDatabase = { name: 'app', source: 'cli', uri: { uri: 'postgresql://h/app' } };
 
 type FakePool = ReturnType<typeof createFakePool>;
@@ -34,8 +33,14 @@ function datnames(names: string[]): QueryHandler {
     text.includes('pg_database') ? [rowsResult(names.map((datname) => ({ datname })))] : [noRowsResult];
 }
 
+/** A discovery source on `host`, resolved the way `src/config.ts` resolves `postgresql://u:p@host:5432/postgres`. */
+function serverAt(host: string, overrides: Partial<DiscoverySource> = {}): DiscoverySource {
+  const uri = { uri: `postgresql://u:p@${host}:5432/postgres`, label: `${host}:5432` };
+  return { uri, prefix: '', include: ['*'], exclude: [], ...overrides };
+}
+
 function source(overrides: Partial<DiscoverySource> = {}): DiscoverySource {
-  return { uri: { uri: SERVER_URI, label: 'h:5432' }, prefix: '', include: ['*'], exclude: [], ...overrides };
+  return serverAt('h', overrides);
 }
 
 function registry(options: Partial<RegistryOptions>) {
@@ -135,10 +140,7 @@ test('a name that rediscovery moves to another server gets a new pool and the ol
   const servers = { a: ['app'], b: [] as string[] };
   const opened: { url: string; fake: FakePool }[] = [];
   const reg = registry({
-    servers: [
-      source({ uri: { uri: 'postgresql://u:p@a:5432/postgres', label: 'a:5432' } }),
-      source({ uri: { uri: 'postgresql://u:p@b:5432/postgres', label: 'b:5432' } }),
-    ],
+    servers: [serverAt('a'), serverAt('b')],
     poolFactory: (url) => {
       const host = new URL(url).hostname === 'a' ? 'a' : 'b';
       const fake = createFakePool(({ text }) =>
@@ -216,8 +218,7 @@ test('an explicit database wins over a discovered one of the same name', async (
 
 test('rejects a name discovered on two servers unless a prefix separates them', async () => {
   const { poolFactory } = setup(datnames(['shared']));
-  const other = 'postgresql://u:p@other:5432/postgres';
-  const clash = registry({ poolFactory, servers: [source(), source({ uri: { uri: other, label: 'other:5432' } })] });
+  const clash = registry({ poolFactory, servers: [source(), serverAt('other')] });
 
   await expect(clash.use('shared', query)).rejects.toThrow(
     'Database "shared" is found on more than one server; set a distinct "prefix" on the servers in the config file.'
@@ -225,7 +226,7 @@ test('rejects a name discovered on two servers unless a prefix separates them', 
 
   const distinct = registry({
     poolFactory,
-    servers: [source(), source({ uri: { uri: other, label: 'other:5432' }, prefix: 'b-' })],
+    servers: [source(), serverAt('other', { prefix: 'b-' })],
   });
   await expect(distinct.use('b-shared', query)).resolves.toEqual([]);
 });
@@ -241,7 +242,7 @@ test('list shows a name found on two servers as an error entry', async () => {
   const { poolFactory } = setup(datnames(['shared']));
   const reg = registry({
     poolFactory,
-    servers: [source(), source({ uri: { uri: 'postgresql://u:p@other:5432/postgres', label: 'other:5432' } })],
+    servers: [source(), serverAt('other')],
   });
 
   const { servers } = await reg.list();
@@ -605,10 +606,7 @@ test('a cancelled discovery that settles after a newer one leaves no error on it
   };
   const reg = registry({
     poolFactory,
-    servers: [
-      source({ uri: { uri: 'postgresql://u:p@a:5432/postgres', label: 'a:5432' }, prefix: 'a-' }),
-      source({ uri: { uri: 'postgresql://u:p@b:5432/postgres', label: 'b:5432' }, prefix: 'b-' }),
-    ],
+    servers: [serverAt('a', { prefix: 'a-' }), serverAt('b', { prefix: 'b-' })],
   });
   const controller = new AbortController();
   const cancelled = reg.list({ signal: controller.signal }).then(

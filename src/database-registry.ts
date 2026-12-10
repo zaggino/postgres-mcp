@@ -121,7 +121,7 @@ class IdlePool {
   #timer: NodeJS.Timeout | null = null;
   #deadline: number | null = null;
   /** Set by `retire` while calls are in flight; called when the last one finishes. */
-  #onDrained: (() => void) | null = null;
+  #onDrained: ((value: undefined) => void) | null = null;
   #lastError: string | null = null;
 
   constructor(uri: string, poolFactory: PoolFactory, idleMinutes: number) {
@@ -160,7 +160,7 @@ class IdlePool {
       this.#inFlight -= 1;
       if (this.#inFlight === 0) {
         if (this.#onDrained) {
-          this.#onDrained();
+          this.#onDrained(undefined);
         } else {
           this.#armTimer();
         }
@@ -182,9 +182,7 @@ class IdlePool {
     this.#clearTimer();
     if (this.#inFlight > 0) {
       const { promise, resolve } = Promise.withResolvers<undefined>();
-      this.#onDrained = () => {
-        resolve(undefined);
-      };
+      this.#onDrained = resolve;
       await promise;
     }
     await this.#closeQuietly();

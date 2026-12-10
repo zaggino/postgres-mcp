@@ -73,7 +73,6 @@ function expandUri(raw: string, env: NodeJS.ProcessEnv): UriSpec {
 }
 
 /**
- * The URI discovery connects with and its `host:port` label, or why the URI is unusable with whatever host it names.
  * A missing port becomes 5432 and a missing database `postgres`, instead of what pg would pick (`PGPORT`, and
  * `PGDATABASE` or the user name), so a bare `postgresql://user:password@host` works. A `port` query parameter is the
  * port pg uses, so the label takes it over the URL's own.

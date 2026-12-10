@@ -555,7 +555,9 @@ class RecordingClient implements ClientLike {
   }
 
   query(text: string, values?: readonly unknown[]): Promise<QueryResultLike[]> {
-    return this.#record(() => (values ? this.#client.query(text, values) : this.#client.query(text)));
+    return this.#record(() =>
+      values !== undefined && values.length > 0 ? this.#client.query(text, values) : this.#client.query(text)
+    );
   }
 
   queryArrays(text: string): Promise<ArrayResultLike[]> {
@@ -691,7 +693,7 @@ async function executeWithClient<R>(
       reusable = false;
     }
     if (!cancelled) {
-      if (failure !== undefined && lost) {
+      if (lost) {
         conn.markInvalid(failure.error);
       } else {
         conn.markReachable();

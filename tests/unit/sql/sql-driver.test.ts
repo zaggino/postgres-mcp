@@ -510,19 +510,15 @@ test('a 57014 on a later statement is judged by that statement alone, not by the
     return [noRowsResult];
   });
   const timed = new SqlDriver({ conn: driver.connect(), statementTimeoutSeconds: 30 });
-  vi.spyOn(performance, 'now').mockImplementation(() => now);
+  const clock = vi.spyOn(performance, 'now').mockImplementation(() => now);
 
-  let failure: unknown;
-  try {
-    failure = await timed
-      .transaction(async (tx) => {
-        await tx.executeResultSet('SELECT slow');
-        return await tx.executeResultSet('SELECT cancelled');
-      })
-      .catch((error: unknown) => error);
-  } finally {
-    vi.restoreAllMocks();
-  }
+  const failure: unknown = await timed
+    .transaction(async (tx) => {
+      await tx.executeResultSet('SELECT slow');
+      return await tx.executeResultSet('SELECT cancelled');
+    })
+    .catch((error: unknown) => error);
+  clock.mockRestore();
 
   expect(failure).toBeInstanceOf(pg.DatabaseError);
 });

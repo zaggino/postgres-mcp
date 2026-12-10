@@ -13,18 +13,16 @@ function accessModeClause({ accessMode, statementTimeoutSeconds: seconds }: Data
     : 'Access mode is unrestricted: execute_sql can write, the other tools run read-only, and statements have no timeout.';
 }
 
-/** Whether the cancel_query tool is registered; it is only in unrestricted mode. */
-export function offersCancelQuery(registry: DatabaseRegistry): boolean {
-  return registry.accessMode === AccessMode.UNRESTRICTED;
-}
-
 /** Sent to every client at initialization; each clause costs tokens in every session, so keep them short. */
-export function serverInstructions(registry: DatabaseRegistry): string {
+export function serverInstructions(
+  registry: DatabaseRegistry,
+  { offersCancelQuery }: { offersCancelQuery: boolean }
+): string {
   const { explicit, serverCount, prefixed } = registry.describe();
   const restrictedRefusals =
     registry.accessMode === AccessMode.RESTRICTED ? ', restricted mode refusing a legitimate read-only query' : '';
   const clauses = [
-    offersCancelQuery(registry)
+    offersCancelQuery
       ? 'Every tool except list_databases and cancel_query requires a "database" argument.'
       : 'Every tool except list_databases requires a "database" argument.',
     explicit.length > 0 ? `Configured databases: ${explicit.join(', ')}.` : '',
@@ -34,7 +32,7 @@ export function serverInstructions(registry: DatabaseRegistry): string {
     prefixed ? "Discovered names carry their server's prefix; inside the database the name is unprefixed." : '',
     accessModeClause(registry),
     'Cancelling a call cancels its running statement.',
-    offersCancelQuery(registry) ? 'Call cancel_query to list running calls or cancel one by call_id.' : '',
+    offersCancelQuery ? 'Call cancel_query to list running calls or cancel one by call_id.' : '',
     'Session state (settings, temporary tables, prepared statements, locks, hypothetical indexes) does not carry over between calls.',
     'An "Error:" result without isError is Postgres rejecting the statement; with isError the call failed for another reason (restricted-mode refusal, invalid argument, an extension missing or not preloaded, missing ANALYZE, connection, configuration or server failure). The index advisor tools set isError on every failure, a Postgres rejection included.',
     'analyze_db_health reports a failing check on its own line and still runs the others.',

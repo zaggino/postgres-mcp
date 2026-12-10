@@ -4,11 +4,11 @@ import { advisorResultSchema } from '../index/advisor-result.ts';
 import { DatabaseTuningAdvisor } from '../index/dta-calc.ts';
 import { MAX_NUM_INDEX_TUNING_QUERIES } from '../index/index-opt-base.ts';
 import { TextPresentation } from '../index/presentation.ts';
-import { defineStructuredDatabaseTool } from './define.ts';
+import { DatabaseTool } from './define.ts';
 
 const maxIndexSizeSchema = z.number().int().positive().default(10_000).describe('Max index size in MB');
 
-export const analyzeWorkloadIndexesTool = defineStructuredDatabaseTool({
+export const analyzeWorkloadIndexesTool = DatabaseTool.structured({
   name: 'analyze_workload_indexes',
   description: 'Analyze frequently executed queries in the database and recommend optimal indexes',
   inputSchema: {
@@ -21,7 +21,7 @@ export const analyzeWorkloadIndexesTool = defineStructuredDatabaseTool({
     new TextPresentation(new DatabaseTuningAdvisor(sqlDriver)).analyzeWorkload(max_index_size_mb),
 });
 
-export const analyzeQueryIndexesTool = defineStructuredDatabaseTool({
+export const analyzeQueryIndexesTool = DatabaseTool.structured({
   name: 'analyze_query_indexes',
   description: `Analyze a list of (up to ${MAX_NUM_INDEX_TUNING_QUERIES}) SQL queries and recommend optimal indexes`,
   inputSchema: {

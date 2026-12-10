@@ -7,7 +7,7 @@ import type { SqlExecutor } from '../sql/safe-sql.ts';
 import { SafeSqlDriver, queryRows } from '../sql/safe-sql.ts';
 import type { Row } from '../sql/sql-driver.ts';
 import type { ToolArgs } from './define.ts';
-import { defineDatabaseTool } from './define.ts';
+import { DatabaseTool } from './define.ts';
 import { formatTextResponse } from './result.ts';
 
 /*
@@ -62,6 +62,15 @@ async function listSchemas(sqlDriver: SqlExecutor): Promise<CallToolResult> {
   }));
   return formatTextResponse(toJson(schemas));
 }
+
+export const listSchemasTool = DatabaseTool.text({
+  name: 'list_schemas',
+  description: 'List all schemas in the database',
+  inputSchema: {},
+  annotations: { title: 'List Schemas', readOnlyHint: true },
+  errorLog: 'Error listing schemas',
+  body: listSchemas,
+});
 
 interface TableSummary {
   schema: string;
@@ -236,6 +245,15 @@ export async function listObjects(
   return formatTextResponse(toJson(await objectKinds[object_type].list(sqlDriver, schema_name)));
 }
 
+export const listObjectsTool = DatabaseTool.text({
+  name: 'list_objects',
+  description: 'List objects in a schema',
+  inputSchema: listObjectsInput,
+  annotations: { title: 'List Objects', readOnlyHint: true },
+  errorLog: 'Error listing objects',
+  body: listObjects,
+});
+
 /** The columns, constraints and indexes of the table or view with this oid. */
 async function tableContents(sqlDriver: SqlExecutor, oid: number) {
   // A generated column's expression is in pg_attrdef too, but it is not a default. A column of a NOT NULL domain
@@ -325,25 +343,7 @@ async function getObjectDetails(
   return formatTextResponse(toJson(await objectKinds[object_type].details(sqlDriver, schema_name, object_name)));
 }
 
-export const listSchemasTool = defineDatabaseTool({
-  name: 'list_schemas',
-  description: 'List all schemas in the database',
-  inputSchema: {},
-  annotations: { title: 'List Schemas', readOnlyHint: true },
-  errorLog: 'Error listing schemas',
-  body: listSchemas,
-});
-
-export const listObjectsTool = defineDatabaseTool({
-  name: 'list_objects',
-  description: 'List objects in a schema',
-  inputSchema: listObjectsInput,
-  annotations: { title: 'List Objects', readOnlyHint: true },
-  errorLog: 'Error listing objects',
-  body: listObjects,
-});
-
-export const getObjectDetailsTool = defineDatabaseTool({
+export const getObjectDetailsTool = DatabaseTool.text({
   name: 'get_object_details',
   description: 'Show detailed information about a database object',
   inputSchema: getObjectDetailsInput,

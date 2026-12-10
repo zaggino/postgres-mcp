@@ -11,8 +11,8 @@ import { decodeArrayColumns } from '../sql/array-types.ts';
 import { AccessMode } from '../sql/driver-factory.ts';
 import { requireHypopg } from '../sql/extension-utils.ts';
 import type { SqlExecutor } from '../sql/safe-sql.ts';
-import type { DatabaseTool, ToolArgs } from './define.ts';
-import { defineDatabaseTool } from './define.ts';
+import type { ToolArgs } from './define.ts';
+import { DatabaseTool } from './define.ts';
 import { formatError, formatTextResponse } from './result.ts';
 
 const HYPOTHETICAL_INDEXES_DESCRIPTION = `Hypothetical indexes to simulate, e.g. [{"table": "users", "columns": ["email"]}, {"table": "orders", "columns": ["user_id", "created_at"], "using": "btree"}]. Omit, or pass an empty list or null, for none.`;
@@ -76,7 +76,7 @@ async function explainQuery(
   return formatError(result);
 }
 
-export const explainQueryTool = defineDatabaseTool({
+export const explainQueryTool = DatabaseTool.text({
   name: 'explain_query',
   description:
     'Explains the execution plan for a SQL query, showing how the database will execute it and provides detailed cost estimates.',
@@ -142,7 +142,7 @@ export async function executeSql(
 
 /** Described and annotated by the access mode: only unrestricted mode can write. */
 export function executeSqlTool(accessMode: AccessMode): DatabaseTool {
-  return defineDatabaseTool({
+  return DatabaseTool.text({
     name: 'execute_sql',
     ...(accessMode === AccessMode.UNRESTRICTED
       ? {

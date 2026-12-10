@@ -6,7 +6,7 @@ import { PG_STAT_STATEMENTS } from '../sql/extension-utils.ts';
 import type { SqlExecutor } from '../sql/safe-sql.ts';
 import { TopQueriesCalc } from '../top-queries/top-queries-calc.ts';
 import type { ToolArgs } from './define.ts';
-import { defineDatabaseTool } from './define.ts';
+import { DatabaseTool } from './define.ts';
 import { formatTextResponse } from './result.ts';
 
 const HEALTH_DESCRIPTION =
@@ -21,7 +21,7 @@ const HEALTH_DESCRIPTION =
   '- all - runs all checks\n' +
   "You can optionally specify a single health check or a comma-separated list of health checks. The default is 'all' checks.";
 
-export const analyzeDbHealthTool = defineDatabaseTool({
+export const analyzeDbHealthTool = DatabaseTool.text({
   name: 'analyze_db_health',
   description: HEALTH_DESCRIPTION,
   inputSchema: {
@@ -75,7 +75,7 @@ async function getTopQueries(
   }
 }
 
-export const getTopQueriesTool = defineDatabaseTool({
+export const getTopQueriesTool = DatabaseTool.text({
   name: 'get_top_queries',
   description: `Reports the slowest or most resource-intensive queries using data from the '${PG_STAT_STATEMENTS}' extension.`,
   inputSchema: getTopQueriesInput,

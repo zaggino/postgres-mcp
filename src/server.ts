@@ -49,28 +49,33 @@ export function createServer(registry: DatabaseRegistry): McpServer {
 
   /**
    * Register a tool that runs against a named database: adds the required `database` argument, tracks the call for
-   * cancel_query, and turns a failure into an `Error:` result (logged under `errorLog`, except a UsageError). A tool
-   * with an `outputSchema` reports failures by throwing, and the SDK refuses a result with neither `isError` nor valid
-   * `structuredContent`, so every failure of such a tool is flagged here, statement rejections included. A tool
-   * annotated `readOnlyHint` gets a driver that runs every statement in a READ ONLY transaction in both access modes.
+   * cancel_query, and turns a failure into the tool's failure result (logged under `errorLog`, except a UsageError).
+   * A tool annotated `readOnlyHint` gets a driver that runs every statement in a READ ONLY transaction in both access
+   * modes.
    */
-  const registerDatabaseTool = ({ name, errorLog, inputSchema, run, ...config }: DatabaseTool): void => {
-    const readOnly = config.annotations.readOnlyHint === true;
+  const registerDatabaseTool = (tool: DatabaseTool): void => {
+    const { outputSchema } = tool;
+    const { name, description, annotations, errorLog, inputSchema } = tool.config;
+    const readOnly = annotations.readOnlyHint === true;
     server.registerTool<z.ZodRawShape, z.ZodRawShape>(
       name,
-      { ...config, inputSchema: { database: databaseSchema, ...inputSchema } },
+      {
+        description,
+        annotations,
+        inputSchema: { database: databaseSchema, ...inputSchema },
+        ...(outputSchema && { outputSchema }),
+      },
       async (args, { signal }) => {
-        const database = databaseSchema.parse(args.database);
         try {
+          const database = databaseSchema.parse(args.database);
           return await calls.track(name, database, signal, (callSignal) =>
-            registry.use(database, (sqlDriver) => run(sqlDriver, args), { signal: callSignal, readOnly })
+            registry.use(database, (sqlDriver) => tool.run(sqlDriver, args), { signal: callSignal, readOnly })
           );
         } catch (error) {
           if (!(error instanceof UsageError)) {
             log('ERROR', `${errorLog}: ${errorMessage(error)}`);
           }
-          const result = formatError(error);
-          return config.outputSchema ? { ...result, isError: true } : result;
+          return tool.failure(error);
         }
       }
     );

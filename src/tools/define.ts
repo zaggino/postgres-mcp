@@ -26,7 +26,7 @@ function toolArgs<Shape extends z.ZodRawShape>(args: Record<string, unknown>): T
 }
 
 /**
- * A database tool as `createServer` registers it. Only `text` and `structured` build one (the private fields keep an
+ * A database tool as `createServer` registers it. Only `text` and `structured` build one (the private field keeps an
  * object literal from passing as one), so a tool with an `outputSchema` always answers with `structuredContent` and
  * flags every failure.
  */
@@ -34,27 +34,24 @@ export class DatabaseTool {
   readonly config: ToolConfig<z.ZodRawShape>;
   readonly outputSchema: z.ZodRawShape | undefined;
   readonly #run: Run;
-  readonly #failure: (error: unknown) => CallToolResult;
 
-  private constructor(
-    config: ToolConfig<z.ZodRawShape>,
-    outputSchema: z.ZodRawShape | undefined,
-    run: Run,
-    failure: (error: unknown) => CallToolResult
-  ) {
+  private constructor(config: ToolConfig<z.ZodRawShape>, outputSchema: z.ZodRawShape | undefined, run: Run) {
     this.config = config;
     this.outputSchema = outputSchema;
     this.#run = run;
-    this.#failure = failure;
   }
 
   run(sqlDriver: SqlExecutor, args: Record<string, unknown>): Promise<CallToolResult> {
     return this.#run(sqlDriver, args);
   }
 
-  /** The result for a failure of `run` or of the call around it. */
+  /**
+   * The result for a failure of `run` or of the call around it. A structured tool flags every failure, statement
+   * rejections included: the SDK refuses a result with neither `isError` nor valid `structuredContent`.
+   */
   failure(error: unknown): CallToolResult {
-    return this.#failure(error);
+    const result = formatError(error);
+    return this.outputSchema ? { ...result, isError: true } : result;
   }
 
   /** A tool whose result is text; its body may return an error result. */
@@ -64,18 +61,12 @@ export class DatabaseTool {
   }: ToolConfig<Shape> & {
     body: (sqlDriver: SqlExecutor, args: ToolArgs<Shape>) => Promise<CallToolResult>;
   }): DatabaseTool {
-    return new DatabaseTool(
-      config,
-      undefined,
-      (sqlDriver, args) => body(sqlDriver, toolArgs<Shape>(args)),
-      formatError
-    );
+    return new DatabaseTool(config, undefined, (sqlDriver, args) => body(sqlDriver, toolArgs<Shape>(args)));
   }
 
   /**
    * A tool with an `outputSchema`. Its body returns the structured result, sent as `structuredContent` and as JSON
-   * text, and reports a failure by throwing. Every failure sets `isError`, statement rejections included: the SDK
-   * refuses a result with neither `isError` nor valid `structuredContent`.
+   * text, and reports a failure by throwing.
    */
   static structured<Shape extends z.ZodRawShape, Output extends z.ZodRawShape>({
     body,
@@ -85,14 +76,9 @@ export class DatabaseTool {
     outputSchema: z.ZodObject<Output>;
     body: (sqlDriver: SqlExecutor, args: ToolArgs<Shape>) => Promise<z.output<z.ZodObject<Output>>>;
   }): DatabaseTool {
-    return new DatabaseTool(
-      config,
-      outputSchema.shape,
-      async (sqlDriver, args) => {
-        const result = await body(sqlDriver, toolArgs<Shape>(args));
-        return { content: [{ type: 'text', text: toJson(result) }], structuredContent: result };
-      },
-      (error) => ({ ...formatError(error), isError: true })
-    );
+    return new DatabaseTool(config, outputSchema.shape, async (sqlDriver, args) => {
+      const result = await body(sqlDriver, toolArgs<Shape>(args));
+      return { content: [{ type: 'text', text: toJson(result) }], structuredContent: result };
+    });
   }
 }

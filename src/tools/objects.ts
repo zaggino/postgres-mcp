@@ -238,6 +238,7 @@ const listObjectsInput = {
   object_type: objectTypeSchema,
 };
 
+/** Exported for the tests, which call the body directly. */
 export async function listObjects(
   sqlDriver: SqlExecutor,
   { schema_name, object_type }: ToolArgs<typeof listObjectsInput>

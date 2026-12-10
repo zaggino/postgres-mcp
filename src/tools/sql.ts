@@ -120,6 +120,7 @@ const executeSqlInput = {
   sql: z.string().describe('SQL to run'),
 };
 
+/** Exported for the tests, which call the body directly. */
 export async function executeSql(
   sqlDriver: SqlExecutor,
   { sql }: ToolArgs<typeof executeSqlInput>

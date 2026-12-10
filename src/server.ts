@@ -54,7 +54,6 @@ export function createServer(registry: DatabaseRegistry): McpServer {
    * modes.
    */
   const registerDatabaseTool = (tool: DatabaseTool): void => {
-    const { outputSchema } = tool;
     const { name, description, annotations, errorLog, inputSchema } = tool.config;
     const readOnly = annotations.readOnlyHint === true;
     server.registerTool<z.ZodRawShape, z.ZodRawShape>(
@@ -63,10 +62,11 @@ export function createServer(registry: DatabaseRegistry): McpServer {
         description,
         annotations,
         inputSchema: { database: databaseSchema, ...inputSchema },
-        ...(outputSchema && { outputSchema }),
+        outputSchema: tool.outputSchema,
       },
       async (args, { signal }) => {
         try {
+          // The SDK has validated it; the parse only narrows its type to string.
           const database = databaseSchema.parse(args.database);
           return await calls.track(name, database, signal, (callSignal) =>
             registry.use(database, (sqlDriver) => tool.run(sqlDriver, args), { signal: callSignal, readOnly })

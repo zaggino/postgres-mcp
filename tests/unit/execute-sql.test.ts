@@ -6,7 +6,7 @@ import { decodeArrayColumns } from '../../src/sql/array-types.ts';
 import { AccessMode } from '../../src/sql/driver-factory.ts';
 import { SafeSqlDriver } from '../../src/sql/safe-sql.ts';
 import { QueryCancelledError } from '../../src/sql/sql-driver.ts';
-import { executeSql } from '../../src/tools/analysis.ts';
+import { executeSql } from '../../src/tools/sql.ts';
 import { fakeExecutor } from '../support/fake-executor.ts';
 import { arrayRowsResult, databaseError, noRowsResult, rowsResult } from '../support/fake-pool.ts';
 import type { QueryHandler } from '../support/fake-pool.ts';
@@ -123,7 +123,7 @@ test('execute_sql fails with the cancellation when the call is cancelled during 
   });
   const controller = new AbortController();
 
-  const call = registry.use('a', (driver) => executeSql(driver, SQL), { signal: controller.signal });
+  const call = registry.use('a', (driver) => executeSql(driver, { sql: SQL }), { signal: controller.signal });
   const settled = call.catch((error: unknown) => error);
   await vi.waitFor(() => {
     expect(fakes.get('a')?.queries.some((query) => isLookup(query.text))).toBe(true);

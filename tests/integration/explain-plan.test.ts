@@ -6,7 +6,7 @@ import * as cell from '../../src/sql/cells.ts';
 import { IndexDefinition } from '../../src/sql/index-definition.ts';
 import { queryRows } from '../../src/sql/safe-sql.ts';
 import { SqlDriver } from '../../src/sql/sql-driver.ts';
-import { executeSql } from '../../src/tools/analysis.ts';
+import { executeSql } from '../../src/tools/sql.ts';
 import { describeWithPostgres } from '../support/postgres.ts';
 import { restrictedDriver } from '../support/restricted.ts';
 
@@ -252,10 +252,9 @@ describeWithPostgres('explain plan with a real database', (postgres) => {
     await queryRows(sqlDriver, 'CREATE EXTENSION IF NOT EXISTS hypopg');
     const pidBefore = await backendPid();
 
-    const result = await executeSql(
-      restrictedDriver(sqlDriver),
-      "SELECT * FROM hypopg_create_index('CREATE INDEX ON test_orders (status)')"
-    );
+    const result = await executeSql(restrictedDriver(sqlDriver), {
+      sql: "SELECT * FROM hypopg_create_index('CREATE INDEX ON test_orders (status)')",
+    });
 
     expect(result.isError).toBeUndefined();
     const left = cell.single(await queryRows(sqlDriver, 'SELECT count(*)::int AS n FROM hypopg_list_indexes'));

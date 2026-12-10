@@ -1,10 +1,13 @@
 import type { CallToolResult } from '@modelcontextprotocol/sdk/types.js';
+import { z } from 'zod';
 
 import { toJson } from '../json.ts';
 import * as cell from '../sql/cells.ts';
 import type { SqlExecutor } from '../sql/safe-sql.ts';
 import { SafeSqlDriver, queryRows } from '../sql/safe-sql.ts';
 import type { Row } from '../sql/sql-driver.ts';
+import type { ToolArgs } from './define.ts';
+import { DatabaseTool } from './define.ts';
 import { formatTextResponse } from './result.ts';
 
 /*
@@ -32,7 +35,7 @@ const TABLE_PRIVILEGES = privilegesSql('has_table_privilege', 'c.oid', [
 ]);
 const SEQUENCE_PRIVILEGES = privilegesSql('has_sequence_privilege', 'c.oid', ['USAGE', 'SELECT', 'UPDATE']);
 
-export async function listSchemas(sqlDriver: SqlExecutor): Promise<CallToolResult> {
+async function listSchemas(sqlDriver: SqlExecutor): Promise<CallToolResult> {
   const rows = await queryRows(
     sqlDriver,
     `
@@ -59,6 +62,15 @@ export async function listSchemas(sqlDriver: SqlExecutor): Promise<CallToolResul
   }));
   return formatTextResponse(toJson(schemas));
 }
+
+export const listSchemasTool = DatabaseTool.text({
+  name: 'list_schemas',
+  description: 'List all schemas in the database',
+  inputSchema: {},
+  annotations: { title: 'List Schemas', readOnlyHint: true },
+  errorLog: 'Error listing schemas',
+  body: listSchemas,
+});
 
 interface TableSummary {
   schema: string;
@@ -206,8 +218,8 @@ const extensionKind: ObjectKind = {
 };
 
 /** The object types list_objects and get_object_details accept; the tool schema is built from this list. */
-export const OBJECT_TYPES = ['table', 'view', 'sequence', 'extension'] as const;
-export type ObjectType = (typeof OBJECT_TYPES)[number];
+const OBJECT_TYPES = ['table', 'view', 'sequence', 'extension'] as const;
+type ObjectType = (typeof OBJECT_TYPES)[number];
 
 const objectKinds: Record<ObjectType, ObjectKind> = {
   table: tableKind('table', 'BASE TABLE', ['r', 'p']),
@@ -216,13 +228,32 @@ const objectKinds: Record<ObjectType, ObjectKind> = {
   extension: extensionKind,
 };
 
+const objectTypeSchema = z
+  .enum(OBJECT_TYPES)
+  .default('table')
+  .describe(`Object type: ${OBJECT_TYPES.map((type) => `'${type}'`).join(', ')}`);
+
+const listObjectsInput = {
+  schema_name: z.string().describe('Schema name'),
+  object_type: objectTypeSchema,
+};
+
+/** Exported for the tests, which call the body directly. */
 export async function listObjects(
   sqlDriver: SqlExecutor,
-  schemaName: string,
-  objectType: ObjectType
+  { schema_name, object_type }: ToolArgs<typeof listObjectsInput>
 ): Promise<CallToolResult> {
-  return formatTextResponse(toJson(await objectKinds[objectType].list(sqlDriver, schemaName)));
+  return formatTextResponse(toJson(await objectKinds[object_type].list(sqlDriver, schema_name)));
 }
+
+export const listObjectsTool = DatabaseTool.text({
+  name: 'list_objects',
+  description: 'List objects in a schema',
+  inputSchema: listObjectsInput,
+  annotations: { title: 'List Objects', readOnlyHint: true },
+  errorLog: 'Error listing objects',
+  body: listObjects,
+});
 
 /** The columns, constraints and indexes of the table or view with this oid. */
 async function tableContents(sqlDriver: SqlExecutor, oid: number) {
@@ -300,11 +331,24 @@ async function tableContents(sqlDriver: SqlExecutor, oid: number) {
   return { columns, constraints, indexes };
 }
 
-export async function getObjectDetails(
+const getObjectDetailsInput = {
+  schema_name: z.string().describe('Schema name'),
+  object_name: z.string().describe('Object name'),
+  object_type: objectTypeSchema,
+};
+
+async function getObjectDetails(
   sqlDriver: SqlExecutor,
-  schemaName: string,
-  objectName: string,
-  objectType: ObjectType
+  { schema_name, object_name, object_type }: ToolArgs<typeof getObjectDetailsInput>
 ): Promise<CallToolResult> {
-  return formatTextResponse(toJson(await objectKinds[objectType].details(sqlDriver, schemaName, objectName)));
+  return formatTextResponse(toJson(await objectKinds[object_type].details(sqlDriver, schema_name, object_name)));
 }
+
+export const getObjectDetailsTool = DatabaseTool.text({
+  name: 'get_object_details',
+  description: 'Show detailed information about a database object',
+  inputSchema: getObjectDetailsInput,
+  annotations: { title: 'Get Object Details', readOnlyHint: true },
+  errorLog: 'Error getting object details',
+  body: getObjectDetails,
+});

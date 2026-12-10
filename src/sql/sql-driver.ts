@@ -116,21 +116,6 @@ export function isStatementError(error: unknown): error is pg.DatabaseError {
   );
 }
 
-type FailureKind = 'answered' | 'cancelled' | 'connection';
-
-/**
- * What an error the client threw says about the connection. `answered`: Postgres rejected the statement, so the
- * connection works. `cancelled`: the caller gave up, which says nothing about it. `connection`: anything else,
- * deliberately including errors that are not from Postgres at all (a lost socket, a client-side failure), because when
- * it is unclear whether the connection survived it is not reused.
- */
-function failureKind(error: unknown): FailureKind {
-  if (isStatementError(error)) {
-    return 'answered';
-  }
-  return error instanceof QueryCancelledError ? 'cancelled' : 'connection';
-}
-
 /** Raised when the caller's AbortSignal cancelled the statement. Deliberately not a pg.DatabaseError. */
 export class QueryCancelledError extends Error {
   constructor(options?: { cause?: unknown }) {
@@ -160,6 +145,15 @@ export class QueryTimeoutError extends Error {
     );
     this.name = 'QueryTimeoutError';
     this.seconds = seconds;
+  }
+}
+
+/** The timeout error as upstream words it in restricted mode. */
+export class RestrictedQueryTimeoutError extends QueryTimeoutError {
+  constructor(seconds: number, options?: { cause?: unknown }) {
+    super(seconds, options);
+    this.message = `Query execution timed out after ${seconds} seconds in restricted mode. Consider simplifying your query or increasing the timeout.`;
+    this.name = 'RestrictedQueryTimeoutError';
   }
 }
 
@@ -504,40 +498,39 @@ export function poolCacheKey(executor: QueryExecutor): DbConnPool | QueryExecuto
 
 /** What executeWithClient needs; the precheck goes to the call's ClientExecutor instead. */
 interface ExecutionOptions extends SessionOptions {
-  forceReadonly: boolean;
+  readOnly: boolean;
   signal: AbortSignal | undefined;
 }
 
 interface ErrorContext {
   statementTimeoutSeconds: number;
+  restrictedSession: boolean;
   signal: AbortSignal | undefined;
-  /** performance.now() just before the user query was sent; null if it never was. */
-  queryStartedAt: number | null;
+  /** performance.now() just before the last statement was sent; null if none was. */
+  lastSentAt: number | null;
 }
 
 /**
  * The error the call fails with. `clientError` is the part of `error`'s cause chain the client threw, if any: only
- * that can be a cancel or a timeout, a body's own error passes through.
+ * that can be a timeout, a body's own error passes through.
  */
 function mapExecutionError(error: unknown, clientError: unknown, context: ErrorContext): unknown {
-  const { statementTimeoutSeconds, signal, queryStartedAt } = context;
+  const { statementTimeoutSeconds, restrictedSession, signal, lastSentAt } = context;
   if (signal?.aborted) {
     return new QueryCancelledError({ cause: error });
   }
-  if (clientError instanceof QueryCancelledError) {
-    return clientError;
-  }
-  // A 57014 is a timeout only when the query ran at least the timeout; any other cancel (e.g. pg_cancel_backend
+  // A 57014 is a timeout only when the statement ran at least the timeout; any other cancel (e.g. pg_cancel_backend
   // from elsewhere) passes through. Compared by elapsed time, not message text, so it is locale-independent.
   if (
     statementTimeoutSeconds > 0 &&
     clientError instanceof pg.DatabaseError &&
     clientError.code === '57014' &&
-    queryStartedAt !== null &&
-    performance.now() - queryStartedAt >= statementTimeoutSeconds * 1000
+    lastSentAt !== null &&
+    performance.now() - lastSentAt >= statementTimeoutSeconds * 1000
   ) {
     logLine(`Query execution timed out after ${statementTimeoutSeconds} seconds`);
-    return new QueryTimeoutError(statementTimeoutSeconds, { cause: clientError });
+    const Timeout = restrictedSession ? RestrictedQueryTimeoutError : QueryTimeoutError;
+    return new Timeout(statementTimeoutSeconds, { cause: clientError });
   }
   return error;
 }
@@ -546,6 +539,8 @@ function mapExecutionError(error: unknown, clientError: unknown, context: ErrorC
 class RecordingClient implements ClientLike {
   readonly #client: ClientLike;
   readonly #thrown = new WeakSet<object>();
+  /** performance.now() just before the last statement was sent; null before the first. */
+  lastSentAt: number | null = null;
 
   constructor(client: ClientLike) {
     this.#client = client;
@@ -582,6 +577,7 @@ class RecordingClient implements ClientLike {
   }
 
   async #record<T>(send: () => Promise<T>): Promise<T> {
+    this.lastSentAt = performance.now();
     try {
       return await send();
     } catch (error) {
@@ -617,8 +613,8 @@ async function runUserQuery<R>(
 }
 
 /** The statements that open and close a call's transaction: a read-only one is rolled back. */
-function transactionStatements(forceReadonly: boolean): { begin: string; end: string } {
-  return forceReadonly ? { begin: 'BEGIN TRANSACTION READ ONLY', end: 'ROLLBACK' } : { begin: 'BEGIN', end: 'COMMIT' };
+function transactionStatements(readOnly: boolean): { begin: string; end: string } {
+  return readOnly ? { begin: 'BEGIN TRANSACTION READ ONLY', end: 'ROLLBACK' } : { begin: 'BEGIN', end: 'COMMIT' };
 }
 
 /**
@@ -630,14 +626,15 @@ function transactionStatements(forceReadonly: boolean): { begin: string; end: st
  * connection-level failure, untouched after a cancel.
  */
 async function executeWithClient<R>(
-  client: RecordingClient,
+  checkedOut: ClientLike,
   conn: DbConnPool,
   run: (client: ClientLike) => Promise<R>,
   options: ExecutionOptions
 ): Promise<R> {
-  const { forceReadonly, statementTimeoutSeconds, signal } = options;
+  const { readOnly, statementTimeoutSeconds, restrictedSession, signal } = options;
+  const client = new RecordingClient(checkedOut);
   const settings = sessionSettings(options);
-  const { begin, end } = transactionStatements(forceReadonly);
+  const { begin, end } = transactionStatements(readOnly);
   // node-postgres runs in autocommit, so a transaction is opened explicitly
   // for every query to keep the closing COMMIT/ROLLBACK meaningful.
   let transactionStarted = false;
@@ -661,6 +658,8 @@ async function executeWithClient<R>(
     conn.markReachable();
     return result;
   } catch (error) {
+    // Before ROLLBACK, which stamps the client too.
+    const { lastSentAt } = client;
     if (transactionStarted) {
       try {
         await client.query('ROLLBACK');
@@ -671,14 +670,21 @@ async function executeWithClient<R>(
     }
     logLine(`Error executing query: ${errorMessage(error)}`);
     const clientError = client.clientCause(error);
-    const thrown = mapExecutionError(error, clientError, { statementTimeoutSeconds, signal, queryStartedAt });
-    const clientKind = clientError === undefined ? undefined : failureKind(clientError);
-    // Judged on the client's error: a cancel can mask a connection that died under BEGIN.
-    if (clientKind === 'connection' || (thrown instanceof QueryCancelledError && queryStartedAt !== null)) {
+    const thrown = mapExecutionError(error, clientError, {
+      statementTimeoutSeconds,
+      restrictedSession,
+      signal,
+      lastSentAt: queryStartedAt === null ? null : lastSentAt,
+    });
+    // Judged on the client's error: a cancel can mask a connection that died under BEGIN. A non-Postgres error counts
+    // as lost too, because it is unclear whether the connection survived it.
+    const lost = clientError !== undefined && !isStatementError(clientError);
+    const cancelled = thrown instanceof QueryCancelledError;
+    if (lost || (cancelled && queryStartedAt !== null)) {
       reusable = false;
     }
-    if (!(thrown instanceof QueryCancelledError)) {
-      if (clientKind === 'connection') {
+    if (!cancelled) {
+      if (lost) {
         conn.markInvalid(clientError);
       } else {
         conn.markReachable();
@@ -836,15 +842,19 @@ export interface SqlDriverOptions {
 class ClientExecutor implements QueryExecutor {
   readonly pool: DbConnPool;
   readonly #client: ClientLike;
+  readonly #signal: AbortSignal | undefined;
 
-  constructor(client: ClientLike, pool: DbConnPool) {
+  constructor(client: ClientLike, pool: DbConnPool, signal: AbortSignal | undefined) {
     this.#client = client;
     this.pool = pool;
+    this.#signal = signal;
   }
 
   /** Sends a query through the client and returns the last result. */
   async #send<T>(options: QueryOptions, send: () => Promise<T[]>): Promise<T | undefined> {
     const { precheck } = options;
+    // A cancel request that landed between two queries of the body hit nothing, so the next query must not be sent.
+    throwIfCancelled(this.#signal);
     if (precheck) {
       const result = (await this.#client.query(precheck.query)).at(-1);
       if (!result) {
@@ -853,6 +863,7 @@ class ClientExecutor implements QueryExecutor {
       }
       precheck.check(result.rows);
     }
+    throwIfCancelled(this.#signal);
     return (await send()).at(-1);
   }
 
@@ -920,30 +931,22 @@ export class SqlDriver implements SqlExecutor {
     params?: readonly unknown[] | null,
     options: QueryOptions = {}
   ): Promise<ResultSet> {
-    return await this.#oneShot((tx, precheck) => tx.executeResultSet(query, params, precheck), options);
+    return await this.transaction((tx) => tx.executeResultSet(query, params, options), options);
   }
 
   /** Like executeResultSet without parameters, with rows as arrays so duplicate column names keep every value. */
   async executeTable(query: string, options: QueryOptions = {}): Promise<Table> {
-    return await this.#oneShot((tx, precheck) => tx.executeTable(query, precheck), options);
-  }
-
-  /** One statement in a transaction of its own: the session option opens it, the precheck runs inside it. */
-  async #oneShot<R>(
-    run: (tx: QueryExecutor, precheck: QueryOptions) => Promise<R>,
-    { restrictedSession, precheck }: QueryOptions
-  ): Promise<R> {
-    return await this.transaction((tx) => run(tx, precheck ? { precheck } : {}), { restrictedSession });
+    return await this.transaction((tx) => tx.executeTable(query, options), options);
   }
 
   async transaction<R>(fn: (tx: QueryExecutor) => Promise<R>, options: TransactionOptions = {}): Promise<R> {
     // Checking before connecting avoids opening a connection for a call that is already cancelled.
     throwIfCancelled(this.signal);
     const conn = this.conn ?? this.connect();
-    const client = new RecordingClient(await this.#checkout(conn));
-    return await executeWithClient(client, conn, (c) => fn(new ClientExecutor(c, conn)), {
+    const client = await this.#checkout(conn);
+    return await executeWithClient(client, conn, (c) => fn(new ClientExecutor(c, conn, this.signal)), {
       restrictedSession: options.restrictedSession ?? false,
-      forceReadonly: this.readOnly,
+      readOnly: this.readOnly,
       statementTimeoutSeconds: this.statementTimeoutSeconds,
       signal: this.signal,
     });

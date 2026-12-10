@@ -1,6 +1,7 @@
 import type { Socket } from 'node:net';
 import { createServer as createNetServer } from 'node:net';
 
+import pg from 'pg';
 import { expect, test, vi } from 'vitest';
 
 import { queryRows } from '../../../src/sql/safe-sql.ts';
@@ -495,4 +496,47 @@ test('poolConfig keeps an application_name given in the URI', () => {
 
 test('poolConfig keeps an application_name given by PGAPPNAME', () => {
   expect(poolConfig('postgresql://user:pass@localhost/db', { PGAPPNAME: 'mine' }).application_name).toBeUndefined();
+});
+
+test('a 57014 on a later statement is judged by that statement alone, not by the time since the body began', async () => {
+  let now = 0;
+  const { driver } = driverFor(({ text }) => {
+    if (text === 'SELECT slow') {
+      now += 60_000;
+    }
+    if (text === 'SELECT cancelled') {
+      throw databaseError('canceling statement due to user request', '57014');
+    }
+    return [noRowsResult];
+  });
+  const timed = new SqlDriver({ conn: driver.connect(), statementTimeoutSeconds: 30 });
+  vi.spyOn(performance, 'now').mockImplementation(() => now);
+
+  const pending = timed.transaction(async (tx) => {
+    await tx.executeResultSet('SELECT slow');
+    return await tx.executeResultSet('SELECT cancelled');
+  });
+  const failure: unknown = await pending.catch((error: unknown) => error);
+  vi.restoreAllMocks();
+
+  expect(failure).toBeInstanceOf(pg.DatabaseError);
+});
+
+test('a call cancelled between two queries of a transaction never sends the second', async () => {
+  const controller = new AbortController();
+  const { fake, conn } = driverFor(({ text }) => {
+    if (text === 'SELECT first') {
+      controller.abort();
+    }
+    return [noRowsResult];
+  });
+  const cancellable = new SqlDriver({ conn, signal: controller.signal });
+
+  const pending = cancellable.transaction(async (tx) => {
+    await tx.executeResultSet('SELECT first');
+    return await tx.executeResultSet('SELECT second');
+  });
+
+  await expect(pending).rejects.toBeInstanceOf(QueryCancelledError);
+  expect(issued(fake)).not.toContain('SELECT second');
 });

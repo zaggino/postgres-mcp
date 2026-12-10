@@ -104,7 +104,7 @@ Replace the tuples with `{ query, stmt, weight }`, `{ indexes, cost }` and `{ qu
 
 ## 2026-11-28 · Minor · Refactor · `SqlExecutor` carries parameters only `SafeSqlDriver` uses
 
-`executeResultSet(query, params?, forceReadonly?, options?)` and `executeTable(query, forceReadonly?, options?)` are the public seam, but only `SafeSqlDriver` passes `params` and `forceReadonly` to its inner driver, and `SafeSqlDriver` ignores the `forceReadonly` it receives. `options` (`QueryOptions`) also has no public user left: only `SafeSqlDriver` passes `restrictedSession` and `precheck`, and `SafeSqlDriver` ignores any it is given. Type `SafeSqlDriver`'s inner driver as the concrete driver contract and shrink the public seam to `executeResultSet(query, options?)` and `executeTable(query, options?)`. Also move the static `SafeSqlDriver.executeParamQuery`, which works on any executor, to a free function next to `queryRows`.
+`executeResultSet(query, params?, options?)` is part of the public seam, but only `SafeSqlDriver` passes `params` to its inner driver. `options` (`QueryOptions`, also on `executeTable`) has no public user left: only `SafeSqlDriver` passes `restrictedSession` and `precheck`, and `SafeSqlDriver` ignores any it is given. Type `SafeSqlDriver`'s inner driver as the concrete driver contract and shrink the public seam to `executeResultSet(query)` and `executeTable(query)`. Also move the static `SafeSqlDriver.executeParamQuery`, which works on any executor, to a free function next to `queryRows`.
 
 ## 2026-11-28 · Minor · Refactor · The outputSchema rule is held by convention, not types
 
@@ -128,15 +128,7 @@ The `privileges` arrays in `src/tools/objects.ts` come from `has_table_privilege
 
 ## 2026-11-29 · Minor · Bug · A failed array-type lookup can still follow a COMMIT the SQL issued itself
 
-In unrestricted mode, SQL that ends its own transaction (`COMMIT; SELECT ...`) has its later statements and the array-type lookup (`decodeArrayColumns`, run as `executeTable`'s transform in `src/sql/sql-driver.ts`) run outside the call's transaction, so a cancelled or timed-out lookup returns `isError` after a committed write. Remedy idea: report such a failure as the undecoded result with a warning when the transaction is no longer open. `pg` exposes no flag for that; a `SELECT txid_current_if_assigned()` or tracking the `ReadyForQuery` status would be needed.
-
-## 2026-11-29 · Minor · Refactor · One transaction primitive on SqlExecutor
-
-`executeTable`'s `transform` (`TableOptions` in `src/sql/sql-driver.ts`) is a one-caller hook for "run more queries in the call's transaction". A `SqlExecutor.transaction(fn, forceReadonly?, options?)` that hands `fn` the client-bound executor (wrapped in a `SafeSqlDriver` in restricted mode) would make `executeResultSet`/`executeTable` one-liners over it, let `execute_sql` call `decodeArrayColumns` itself, and remove `TableOptions`. The call's own statement would then be validated after `BEGIN` too (the transform's queries already are). The positional `forceReadonly` argument can go at the same time: `SafeSqlDriver` and `ClientExecutor` ignore it, read-only tools get a read-only `SqlDriver` through `registry.use(..., { readOnly })`, and the only production caller that passes `true` is `SafeSqlDriver` to its inner driver (`src/sql/safe-sql.ts`), where every restricted-mode tool is already read-only.
-
-## 2026-11-29 · Minor · Refactor · Transform failures are classified by error identity
-
-`SqlDriver.executeTable` in `src/sql/sql-driver.ts` decides whether a failed `transform` lost the connection by asking `ClientExecutor.threw(error)`, which looks the error object up in a `WeakSet` of what the client threw; `failureKind` and `mapExecutionError` then special-case `TransformError`. This holds only while the client's error object reaches the transform's `catch` unchanged: a transform or wrapper that rethrows it as a new error with `{ cause }` turns a lost socket into a kept connection and a pool marked reachable, and no test pins it. Either record the client's last failure on `ClientExecutor` and give `TransformError` a precomputed failure kind, or wrap what a `ClientLike` throws that is neither a `pg.DatabaseError` nor a cancellation in a `ConnectionLostError` at checkout, so `failureKind` is purely type-based (this fits "One transaction primitive on SqlExecutor").
+In unrestricted mode, SQL that ends its own transaction (`COMMIT; SELECT ...`) has its later statements and the array-type lookup (`decodeArrayColumns`, which `executeSql` in `src/tools/analysis.ts` runs in the call's `transaction`) run outside the call's transaction, so a cancelled or timed-out lookup returns `isError` after a committed write. Remedy idea: report such a failure as the undecoded result with a warning when the transaction is no longer open. `pg` exposes no flag for that; a `SELECT txid_current_if_assigned()` or tracking the `ReadyForQuery` status would be needed.
 
 ## 2026-11-29 · Minor · Refactor · The restricted-mode rule checks read raw parse-tree JSON
 
@@ -156,7 +148,7 @@ The precheck (`shadowPrecheck` in `src/sql/shadow-check.ts`, run by `ClientExecu
 
 ## 2026-11-30 · Minor · Performance · The shadow precheck adds a round trip to every restricted statement
 
-`SafeSqlDriver` in `src/sql/safe-sql.ts` sends `shadowPrecheck` (`src/sql/shadow-check.ts`) before every restricted statement, including each internal query of the health checks and every `EXPLAIN` the index advisor sends, and again for each query an `executeTable` transform sends through its nested `SafeSqlDriver`. The operator list always holds the implicit comparison set, and the unseen-cast, domain CHECK and range arms take no names, so they never skip; the type arm is a recursive query over `pg_type`, and the `trusted_owner` CTE calls `pg_has_role` once per role. Remembering the names already cleared on the call's `ClientExecutor` (`src/sql/sql-driver.ts`) for the rest of its transaction would remove the repeats.
+`SafeSqlDriver` in `src/sql/safe-sql.ts` sends `shadowPrecheck` (`src/sql/shadow-check.ts`) before every restricted statement, including each internal query of the health checks and every `EXPLAIN` the index advisor sends, and again for each query a `transaction` body sends through its nested `SafeSqlDriver`. The operator list always holds the implicit comparison set, and the unseen-cast, domain CHECK and range arms take no names, so they never skip; the type arm is a recursive query over `pg_type`, and the `trusted_owner` CTE calls `pg_has_role` once per role. Remembering the names already cleared on the call's `ClientExecutor` (`src/sql/sql-driver.ts`) for the rest of its transaction would remove the repeats.
 
 ## 2026-11-30 · Minor · Performance · The session reset adds two round trips to every call
 

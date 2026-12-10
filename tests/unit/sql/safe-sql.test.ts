@@ -100,7 +100,7 @@ describe('name checks', () => {
     await queryRows(safeDriver, 'SELECT 1 OPERATOR(pg_catalog.+) 2');
 
     expect(executeResultSet).toHaveBeenCalledOnce();
-    expect(precheckOf(executeResultSet.mock.calls[0]?.[3]).query).toContain(`ANY ('{"=","<>","<",">","<=",">="}'::`);
+    expect(precheckOf(executeResultSet.mock.calls[0]?.[2]).query).toContain(`ANY ('{"=","<>","<",">","<=",">="}'::`);
   });
 });
 
@@ -113,7 +113,7 @@ describe('shadow precheck', () => {
 
     await queryRows(safeDriver, query);
 
-    expect(precheckOf(executeResultSet.mock.calls[0]?.[3]).query).toContain(`ANY ('{"${name}"}'::pg_catalog.name[])`);
+    expect(precheckOf(executeResultSet.mock.calls[0]?.[2]).query).toContain(`ANY ('{"${name}"}'::pg_catalog.name[])`);
   });
 
   it('asks the catalog about attribute names off the allowlist only', async () => {
@@ -121,7 +121,7 @@ describe('shadow precheck', () => {
 
     await queryRows(safeDriver, 'SELECT (t).abs, (t).pg_cancel_backend FROM t');
 
-    const { query } = precheckOf(executeResultSet.mock.calls[0]?.[3]);
+    const { query } = precheckOf(executeResultSet.mock.calls[0]?.[2]);
     expect(query).toContain(`ANY ('{"abs","pg_cancel_backend"}'::pg_catalog.name[])`);
     expect(query).toContain(`ANY ('{"pg_cancel_backend"}'::pg_catalog.name[])`);
   });
@@ -131,19 +131,17 @@ describe('shadow precheck', () => {
 
     await new SafeSqlDriver(inner, []).executeTable('SELECT lower(a) FROM t');
 
-    expect(precheckOf(inner.executeTable.mock.calls[0]?.[2]).query).toContain(`ANY ('{"lower"}'::pg_catalog.name[])`);
+    expect(precheckOf(inner.executeTable.mock.calls[0]?.[1]).query).toContain(`ANY ('{"lower"}'::pg_catalog.name[])`);
   });
 
   it('names the unqualified functions and operators of the query, plus the implicit comparisons', async () => {
     const { safeDriver, executeResultSet } = setup();
 
     await safeDriver.executeResultSet(
-      "SELECT lower(a) || pg_catalog.upper(b) FROM t WHERE a ~~ 'x%' AND b BETWEEN 1 AND 2",
-      null,
-      true
+      "SELECT lower(a) || pg_catalog.upper(b) FROM t WHERE a ~~ 'x%' AND b BETWEEN 1 AND 2"
     );
 
-    const { query } = precheckOf(executeResultSet.mock.calls[0]?.[3]);
+    const { query } = precheckOf(executeResultSet.mock.calls[0]?.[2]);
     expect(query).toContain(`ANY ('{"lower"}'::pg_catalog.name[])`);
     expect(query).toContain(`ANY ('{"=","<>","<",">","<=",">=","||","~~","BETWEEN"}'::pg_catalog.name[])`);
   });
@@ -153,7 +151,7 @@ describe('shadow precheck', () => {
 
     await queryRows(safeDriver, `SELECT '1'::d, text(1), ('a').t`);
 
-    expect(precheckOf(executeResultSet.mock.calls[0]?.[3]).query).toContain(
+    expect(precheckOf(executeResultSet.mock.calls[0]?.[2]).query).toContain(
       `ANY ('{"d","text","t"}'::pg_catalog.name[])`
     );
   });
@@ -163,13 +161,13 @@ describe('shadow precheck', () => {
 
     await queryRows(safeDriver, 'SELECT * FROM t TABLESAMPLE bernoulli(1)');
 
-    expect(precheckOf(executeResultSet.mock.calls[0]?.[3]).query).toContain(`ANY ('{"bernoulli"}'::pg_catalog.name[])`);
+    expect(precheckOf(executeResultSet.mock.calls[0]?.[2]).query).toContain(`ANY ('{"bernoulli"}'::pg_catalog.name[])`);
   });
 
   it('refuses the call naming each object every arm of the precheck found', async () => {
     const { safeDriver, executeResultSet } = setup();
     await queryRows(safeDriver, 'SELECT 1');
-    const { check } = precheckOf(executeResultSet.mock.calls[0]?.[3]);
+    const { check } = precheckOf(executeResultSet.mock.calls[0]?.[2]);
 
     expect(() => {
       check([
@@ -213,7 +211,7 @@ async function runsReadOnly(...queries: string[]): Promise<true | string> {
       return `rejected ${query}: ${String(error)}`;
     }
   }
-  const expected = queries.map((query) => [PREFIX + query, null, true, { restrictedSession: true }]);
+  const expected = queries.map((query) => [PREFIX + query, null, { restrictedSession: true }]);
   return (
     isDeepStrictEqual(withoutPrecheck(executeResultSet.mock.calls), expected) ||
     `unexpected calls: ${JSON.stringify(executeResultSet.mock.calls)}`
@@ -882,7 +880,21 @@ describe('SafeSqlDriver.executeTable', () => {
     await new SafeSqlDriver(inner, []).executeTable('SELECT 1');
 
     expect(inner.executeTable.mock.calls).toEqual([
-      [`${PREFIX}SELECT 1`, true, { restrictedSession: true, precheck: expect.any(Object) as unknown }],
+      [`${PREFIX}SELECT 1`, { restrictedSession: true, precheck: expect.any(Object) as unknown }],
     ]);
+  });
+});
+
+describe('SafeSqlDriver.transaction', () => {
+  it('validates and prefixes the queries of the body, and never sends a refused one', async () => {
+    const inner = fakeExecutor(() => []);
+
+    await new SafeSqlDriver(inner, []).transaction(async (tx) => {
+      await expect(tx.executeResultSet('DROP TABLE t')).rejects.toThrow('Error validating query');
+      await tx.executeResultSet('SELECT 1');
+    });
+
+    expect(inner.executeResultSet).toHaveBeenCalledOnce();
+    expect(inner.executeResultSet.mock.calls[0]?.[0]).toBe(`${PREFIX}SELECT 1`);
   });
 });

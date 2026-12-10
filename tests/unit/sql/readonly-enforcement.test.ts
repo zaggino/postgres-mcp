@@ -7,14 +7,14 @@ import { createFakePool, noRowsResult, rowsResult } from '../../support/fake-poo
 import { connectClient } from '../../support/mcp-client.ts';
 import { createTestRegistry } from '../../support/registry.ts';
 
-async function beginStatementFor(accessMode: AccessMode, forceReadonly?: boolean): Promise<string | undefined> {
+async function beginStatementFor(accessMode: AccessMode, readOnly?: boolean): Promise<string | undefined> {
   const fake = createFakePool(({ text }) => [
     text.includes('pg_catalog.pg_proc') ? noRowsResult : rowsResult([{ test: 'value' }]),
   ]);
   const conn = new DbConnPool('postgresql://user:pass@localhost/db', () => fake.pool);
-  const driver = getSqlDriver(accessMode, conn, { statementTimeoutSeconds: 0, trustedRoles: [] });
+  const driver = getSqlDriver(accessMode, conn, { statementTimeoutSeconds: 0, trustedRoles: [], readOnly });
 
-  await driver.executeResultSet('SELECT 1', null, forceReadonly);
+  await driver.executeResultSet('SELECT 1');
 
   return fake.queries.find((q) => q.text.startsWith('BEGIN'))?.text;
 }
@@ -23,24 +23,16 @@ test('unrestricted mode is not read-only by default', async () => {
   await expect(beginStatementFor(AccessMode.UNRESTRICTED)).resolves.toBe('BEGIN');
 });
 
-test('unrestricted mode honours forceReadonly=true', async () => {
+test('unrestricted mode honours readOnly=true', async () => {
   await expect(beginStatementFor(AccessMode.UNRESTRICTED, true)).resolves.toBe('BEGIN TRANSACTION READ ONLY');
-});
-
-test('unrestricted mode honours forceReadonly=false', async () => {
-  await expect(beginStatementFor(AccessMode.UNRESTRICTED, false)).resolves.toBe('BEGIN');
 });
 
 test('restricted mode is read-only by default', async () => {
   await expect(beginStatementFor(AccessMode.RESTRICTED)).resolves.toBe('BEGIN TRANSACTION READ ONLY');
 });
 
-test('restricted mode stays read-only when forceReadonly=false is passed', async () => {
+test('restricted mode stays read-only when readOnly=false is passed', async () => {
   await expect(beginStatementFor(AccessMode.RESTRICTED, false)).resolves.toBe('BEGIN TRANSACTION READ ONLY');
-});
-
-test('restricted mode stays read-only when forceReadonly=true is passed', async () => {
-  await expect(beginStatementFor(AccessMode.RESTRICTED, true)).resolves.toBe('BEGIN TRANSACTION READ ONLY');
 });
 
 async function statementsSentBy(name: string, args: Record<string, unknown>): Promise<string[]> {

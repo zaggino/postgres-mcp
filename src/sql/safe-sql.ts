@@ -2,7 +2,7 @@ import type { Identifier } from './literal.ts';
 import { paramSqlToQuery } from './literal.ts';
 import { QueryValidator } from './query-validator.ts';
 import { shadowPrecheck } from './shadow-check.ts';
-import type { DbConnPool, QueryOptions, ResultSet, Row, SqlExecutor, Table, TableOptions } from './sql-driver.ts';
+import type { DbConnPool, QueryOptions, ResultSet, Row, SqlExecutor, Table } from './sql-driver.ts';
 import { QueryTimeoutError } from './sql-driver.ts';
 
 const SQL_COMMENT_PREFIX = '/* postgres-mcp */';
@@ -44,32 +44,22 @@ export class SafeSqlDriver implements SqlExecutor {
     this.#trustedRoles = trustedRoles;
   }
 
-  // The read-only argument of both execute methods is accepted for interface compatibility but ignored:
-  // restricted mode always runs read-only.
-  async executeResultSet(
-    query: string,
-    params: readonly unknown[] | null = null,
-    _forceReadonly = true
-  ): Promise<ResultSet> {
+  async executeResultSet(query: string, params: readonly unknown[] | null = null): Promise<ResultSet> {
     return await this.#restricted(query, (prefixed, checkedOptions) =>
-      this.sqlDriver.executeResultSet(prefixed, params, true, checkedOptions)
+      this.sqlDriver.executeResultSet(prefixed, params, checkedOptions)
     );
   }
 
-  // The transform's own queries run through a SafeSqlDriver too, so they are validated and prefixed.
-  async executeTable(query: string, _forceReadonly = true, { transform }: TableOptions = {}): Promise<Table> {
+  async executeTable(query: string): Promise<Table> {
     return await this.#restricted(query, (prefixed, checkedOptions) =>
-      this.sqlDriver.executeTable(
-        prefixed,
-        true,
-        // The outer #restricted maps the timeout, so the nested SafeSqlDriver's errors need no mapping.
-        transform
-          ? {
-              ...checkedOptions,
-              transform: (table, executor) => transform(table, new SafeSqlDriver(executor, this.#trustedRoles)),
-            }
-          : checkedOptions
-      )
+      this.sqlDriver.executeTable(prefixed, checkedOptions)
+    );
+  }
+
+  /** The queries of `fn` run through a SafeSqlDriver too, so they are validated and prefixed. */
+  async transaction<R>(fn: (tx: SqlExecutor) => Promise<R>): Promise<R> {
+    return await this.#mapTimeout(() =>
+      this.sqlDriver.transaction((tx) => fn(new SafeSqlDriver(tx, this.#trustedRoles)), { restrictedSession: true })
     );
   }
 
@@ -82,8 +72,13 @@ export class SafeSqlDriver implements SqlExecutor {
       precheck: shadowPrecheck(validator.names, this.#trustedRoles),
     };
     const prefixed = prefix(query);
+    return await this.#mapTimeout(() => run(prefixed, options));
+  }
+
+  // A nested SafeSqlDriver's errors need no mapping: the outermost call maps the timeout once.
+  async #mapTimeout<T>(run: () => Promise<T>): Promise<T> {
     try {
-      return await run(prefixed, options);
+      return await run();
     } catch (error) {
       if (error instanceof QueryTimeoutError) {
         throw new RestrictedQueryTimeoutError(error.seconds, { cause: error.cause });

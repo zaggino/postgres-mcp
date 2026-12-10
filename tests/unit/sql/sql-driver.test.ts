@@ -22,10 +22,10 @@ const TWO_ROWS = [
   { id: 2, name: 'test2' },
 ];
 
-function driverFor(handler?: QueryHandler) {
+function driverFor(handler?: QueryHandler, readOnly = false) {
   const fake = createFakePool(handler);
   const conn = new DbConnPool('postgresql://user:pass@localhost/db', () => fake.pool);
-  return { fake, conn, driver: new SqlDriver({ conn }) };
+  return { fake, conn, driver: new SqlDriver({ conn, readOnly }) };
 }
 
 // Statements issued after the connection probe.
@@ -33,12 +33,13 @@ function issued(fake: ReturnType<typeof createFakePool>): string[] {
   return fake.queries.map((q) => q.text).slice(1);
 }
 
-test('executeResultSet with forceReadonly wraps the query in a read-only transaction rolled back afterwards', async () => {
-  const { fake, driver } = driverFor(({ text }) =>
-    text === 'SELECT * FROM test' ? [rowsResult(TWO_ROWS)] : [noRowsResult]
+test('a read-only driver wraps the query in a read-only transaction rolled back afterwards', async () => {
+  const { fake, driver } = driverFor(
+    ({ text }) => (text === 'SELECT * FROM test' ? [rowsResult(TWO_ROWS)] : [noRowsResult]),
+    true
   );
 
-  const result = (await driver.executeResultSet('SELECT * FROM test', null, true)).rows;
+  const result = (await driver.executeResultSet('SELECT * FROM test')).rows;
 
   expect(issued(fake)).toEqual(['BEGIN TRANSACTION READ ONLY', 'SELECT * FROM test', 'ROLLBACK']);
   expect(result).toHaveLength(2);
@@ -46,7 +47,7 @@ test('executeResultSet with forceReadonly wraps the query in a read-only transac
   expect(result[1]?.name).toBe('test2');
 });
 
-test('executeResultSet without forceReadonly commits the transaction', async () => {
+test('a driver that is not read-only commits the transaction', async () => {
   const { fake, driver } = driverFor(({ text }) =>
     text.startsWith('UPDATE') ? [rowsResult(TWO_ROWS)] : [noRowsResult]
   );
@@ -65,10 +66,10 @@ test('a statement Postgres rejects is rolled back and keeps the pool and its con
     return [noRowsResult];
   });
 
-  await expect(driver.executeResultSet('SELEC 1', null, true)).rejects.toThrow('syntax error');
+  await expect(driver.executeResultSet('SELEC 1')).rejects.toThrow('syntax error');
   await queryRows(driver, 'SELECT 2');
 
-  expect(issued(fake)).toEqual(['BEGIN TRANSACTION READ ONLY', 'SELEC 1', 'ROLLBACK', 'BEGIN', 'SELECT 2', 'COMMIT']);
+  expect(issued(fake)).toEqual(['BEGIN', 'SELEC 1', 'ROLLBACK', 'BEGIN', 'SELECT 2', 'COMMIT']);
   expect(conn.isValid).toBe(true);
   expect(conn.lastError).toBeNull();
   expect(fake.releases).toEqual([undefined, false, false]);
@@ -81,15 +82,15 @@ const HYPO_FUNCTIONS = [
 const HYPO_CALL = 'SELECT "Hypo Schema"."hypopg_reset"(); SELECT "Hypo Schema"."hypopg_unhide_all_indexes"()';
 
 test('the session is reset on the same connection after a committed call and after a rejected one', async () => {
-  const { fake, driver } = driverFor(({ text }) => {
+  const { fake, conn, driver } = driverFor(({ text }) => {
     if (text === 'SELEC 1') {
       throw databaseError('syntax error at or near "SELEC"', '42601');
     }
     return [noRowsResult];
   });
 
-  await driver.executeResultSet('SELECT 2', null, false);
-  await expect(driver.executeResultSet('SELEC 1', null, true)).rejects.toThrow('syntax error');
+  await driver.executeResultSet('SELECT 2');
+  await expect(new SqlDriver({ conn, readOnly: true }).executeResultSet('SELEC 1')).rejects.toThrow('syntax error');
 
   expect(fake.log.slice(1)).toEqual([
     'BEGIN',
@@ -121,17 +122,21 @@ test('a failed session reset destroys the connection and keeps the call result',
     hypopgFunctions: HYPO_FUNCTIONS,
     failReset: true,
   });
-  const driver = new SqlDriver({ conn: new DbConnPool('postgresql://user:pass@localhost/db', () => fake.pool) });
+  const driver = new SqlDriver({
+    conn: new DbConnPool('postgresql://user:pass@localhost/db', () => fake.pool),
+    readOnly: true,
+  });
 
-  const result = await driver.executeResultSet('SELECT 2', null, true);
+  const result = await driver.executeResultSet('SELECT 2');
 
   expect(result.rows).toEqual(TWO_ROWS);
   expect(fake.releases).toEqual([undefined, true]);
 });
 
 test('a refused precheck rolls the call back before its query is sent and keeps the connection', async () => {
-  const { fake, conn, driver } = driverFor(({ text }) =>
-    text === 'SELECT shadows' ? [rowsResult(TWO_ROWS)] : [noRowsResult]
+  const { fake, conn, driver } = driverFor(
+    ({ text }) => (text === 'SELECT shadows' ? [rowsResult(TWO_ROWS)] : [noRowsResult]),
+    true
   );
   const precheck = {
     query: 'SELECT shadows',
@@ -140,8 +145,8 @@ test('a refused precheck rolls the call back before its query is sent and keeps 
     },
   };
 
-  await expect(driver.executeResultSet('SELECT 1', null, true, { precheck })).rejects.toThrow('2 shadows');
-  await driver.executeResultSet('SELECT 1', null, true, { precheck: { ...precheck, check: () => {} } });
+  await expect(driver.executeResultSet('SELECT 1', null, { precheck })).rejects.toThrow('2 shadows');
+  await driver.executeResultSet('SELECT 1', null, { precheck: { ...precheck, check: () => {} } });
 
   expect(issued(fake)).toEqual([
     'BEGIN TRANSACTION READ ONLY',
@@ -157,10 +162,10 @@ test('a refused precheck rolls the call back before its query is sent and keeps 
 });
 
 test('a precheck that returns no result refuses the call, never sends the query and keeps the connection', async () => {
-  const { fake, driver } = driverFor(({ text }) => (text === 'SELECT shadows' ? [] : [noRowsResult]));
+  const { fake, driver } = driverFor(({ text }) => (text === 'SELECT shadows' ? [] : [noRowsResult]), true);
   const precheck = { query: 'SELECT shadows', check: () => {} };
 
-  await expect(driver.executeResultSet('SELECT 1', null, true, { precheck })).rejects.toThrow(
+  await expect(driver.executeResultSet('SELECT 1', null, { precheck })).rejects.toThrow(
     new CallRefusedError('The precheck query returned no result')
   );
 
@@ -187,6 +192,57 @@ test('a lost connection destroys the client and makes the next call reconnect', 
 
   expect(fake.queries.filter((q) => q.text === 'SELECT 1')).toHaveLength(2);
   expect(conn.lastError).toBeNull();
+});
+
+test('a transaction runs its queries between one BEGIN and one COMMIT and returns the body value', async () => {
+  const { fake, driver } = driverFor(({ text }) => (text === 'SELECT 1' ? [rowsResult(TWO_ROWS)] : [noRowsResult]));
+
+  const count = await driver.transaction(async (tx) => {
+    const first = await tx.executeResultSet('SELECT 1');
+    await tx.executeResultSet('SELECT 2');
+    return first.rows.length;
+  });
+
+  expect(count).toBe(2);
+  expect(issued(fake)).toEqual(['BEGIN', 'SELECT 1', 'SELECT 2', 'COMMIT']);
+});
+
+test('a transaction body that throws its own error rolls back, rethrows it and keeps the connection', async () => {
+  const { fake, conn, driver } = driverFor();
+  const failure = new Error('body failed');
+
+  await expect(
+    driver.transaction(async (tx) => {
+      await tx.executeResultSet('SELECT 1');
+      throw failure;
+    })
+  ).rejects.toBe(failure);
+
+  expect(issued(fake)).toEqual(['BEGIN', 'SELECT 1', 'ROLLBACK']);
+  expect(fake.releases).toEqual([undefined, false]);
+  expect(conn.isValid).toBe(true);
+});
+
+test('a transaction body that wraps a lost-connection error destroys the client and invalidates the pool', async () => {
+  const { fake, conn, driver } = driverFor(({ text }) => {
+    if (text === 'SELECT 2') {
+      throw new Error('Connection terminated unexpectedly');
+    }
+    return [noRowsResult];
+  });
+
+  await expect(
+    driver.transaction(async (tx) => {
+      try {
+        await tx.executeResultSet('SELECT 2');
+      } catch (error) {
+        throw new Error('wrapped', { cause: error });
+      }
+    })
+  ).rejects.toThrow('wrapped');
+
+  expect(conn.isValid).toBe(false);
+  expect(fake.releases.at(-1)).toBe(true);
 });
 
 test('a statement error whose rollback fails destroys the connection', async () => {
@@ -372,7 +428,7 @@ test('executeResultSet reports no columns when the last statement of a multi-sta
 test('executeResultSet passes params to the query', async () => {
   const { fake, driver } = driverFor(() => [rowsResult(TWO_ROWS)]);
 
-  await driver.executeResultSet('SELECT * FROM test WHERE id = $1', [1], true);
+  await driver.executeResultSet('SELECT * FROM test WHERE id = $1', [1]);
 
   expect(fake.queries).toContainEqual({
     text: 'SELECT * FROM test WHERE id = $1',

@@ -181,6 +181,44 @@ test('list labels a server with the port of its port query parameter', async () 
   expect(servers).toEqual([{ server: 'h:6543', databases: [] }]);
 });
 
+test('a server uri with its own database discovers through that database', async () => {
+  const { urls, poolFactory } = setup(datnames([]));
+  const reg = registry({ poolFactory, servers: [source({ uri: { uri: 'postgresql://u:p@h:6543/other' } })] });
+
+  await reg.list();
+
+  expect(urls).toEqual(['postgresql://u:p@h:6543/other']);
+});
+
+test('a server uri ending in a slash discovers through the postgres database on its own port', async () => {
+  const { urls, poolFactory } = setup(datnames([]));
+  const reg = registry({ poolFactory, servers: [source({ uri: { uri: 'postgresql://u:p@h:6543/' } })] });
+
+  await reg.list();
+
+  expect(urls).toEqual(['postgresql://u:p@h:6543/postgres']);
+});
+
+test('a server whose uri is an error lists the error and its databases are unknown', async () => {
+  const { urls, poolFactory } = setup(datnames(['one']));
+  const error = 'environment variable SERVER_URI is not set';
+  const reg = registry({ poolFactory, servers: [source({ uri: { error }, prefix: 'p-' })] });
+
+  await expect(reg.list()).resolves.toEqual({ servers: [{ server: '', prefix: 'p-', error, databases: [] }] });
+  await expect(reg.use('p-one', query)).rejects.toThrow(`Unknown database "p-one"`);
+  expect(urls).toEqual([]);
+});
+
+test('a server uri that is not a postgres URL lists its host with the error', async () => {
+  const { urls, poolFactory } = setup();
+  const reg = registry({ poolFactory, servers: [source({ uri: { uri: 'mysql://db.example/x' } })] });
+
+  await expect(reg.list()).resolves.toEqual({
+    servers: [{ server: 'db.example', error: 'Server uri must be a postgres:// or postgresql:// URL', databases: [] }],
+  });
+  expect(urls).toEqual([]);
+});
+
 test('a second call restarts the idle timer', async () => {
   const { fakes, poolFactory } = setup();
   const reg = registry({ poolFactory, idleMinutes: 5, databases: [APP_DB] });
@@ -378,6 +416,19 @@ test('a pool whose last query failed still lists as open while its idle timer ru
   const { cli } = await reg.list();
 
   expect(cli?.[0]).toMatchObject({ database: 'app', state: 'open', idle_seconds_left: 300 });
+});
+
+test('after a successful call the pool lists as open with the idle seconds counting down', async () => {
+  const { poolFactory } = setup();
+  const reg = registry({ poolFactory, idleMinutes: 5, databases: [APP_DB] });
+  await reg.use('app', query);
+
+  const before = await reg.list();
+  await vi.advanceTimersByTimeAsync(60_000);
+  const after = await reg.list();
+
+  expect(before.cli).toEqual([{ database: 'app', state: 'open', idle_seconds_left: 300 }]);
+  expect(after.cli).toEqual([{ database: 'app', state: 'open', idle_seconds_left: 240 }]);
 });
 
 test('an open pool with a call running lists without idle seconds', async () => {

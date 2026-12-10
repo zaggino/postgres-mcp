@@ -45,6 +45,18 @@ describe('--database resolution', () => {
     );
   });
 
+  it('rejects a name that does not start with a letter or digit', () => {
+    expect(() => resolveConfig(cli({ databases: ['-app'] }), {}, noFile)).toThrow(
+      /argument --database: invalid name '-app'/u
+    );
+  });
+
+  it('rejects a name given twice', () => {
+    expect(() => resolveConfig(cli({ databases: ['app', 'app'] }), {}, noFile)).toThrow(
+      /argument --database: duplicate name 'app'/u
+    );
+  });
+
   it('rejects --database together with --config', () => {
     expect(() => resolveConfig(cli({ databases: ['a'], configPath: 'c.json' }), {}, noFile)).toThrow(
       /mutually exclusive/u
@@ -67,6 +79,13 @@ describe(parseCli, () => {
 
   it('rejects a negative --idle-minutes', () => {
     expect(() => parseCli(['--database', 'a', '--idle-minutes=-1'])).toThrow(/--idle-minutes: must be between 0 and/u);
+  });
+
+  it('accepts --idle-minutes up to what a timer can hold and rejects one more', () => {
+    expect(parseCli(['--database', 'a', '--idle-minutes=35791'])?.idleMinutes).toBe(35_791);
+    expect(() => parseCli(['--database', 'a', '--idle-minutes=35792'])).toThrow(
+      /--idle-minutes: must be between 0 and 35791/u
+    );
   });
 
   it('rejects a negative or non-integer --statement-timeout', () => {
@@ -119,6 +138,21 @@ describe('config file', () => {
   it('reports an unset variable on the entry', () => {
     const result = withConfig({ databases: { app: { uri: '${MISSING}' } } });
     expect(result.databases[0]?.uri).toEqual({ error: 'environment variable MISSING is not set' });
+  });
+
+  it('reports a config file it cannot read', () => {
+    const unreadable = (): string => {
+      throw new Error('ENOENT: no such file or directory');
+    };
+    expect(() => resolveConfig(cli({ configPath: 'c.json' }), {}, unreadable)).toThrow(
+      'cannot read config file c.json: ENOENT: no such file or directory'
+    );
+  });
+
+  it('rejects an idleMinutes above what a timer can hold', () => {
+    expect(() => withConfig({ idleMinutes: 35_792, databases: { a: { uri: 'postgres://h/d' } } })).toThrow(
+      /idleMinutes/u
+    );
   });
 
   it('accepts comments and trailing commas', () => {

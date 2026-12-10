@@ -20,8 +20,9 @@ export interface ExplicitDatabase {
 }
 
 /**
- * A server URI as discovery connects with it, resolved by `src/config.ts`. The label is only host and port, so user
- * names and query parameters stay out of tool output; it is empty when the URI cannot be parsed.
+ * A server URI as discovery connects with it, built only by `resolveServer` in `src/config.ts`; the registry trusts it.
+ * The label is only host and port, so user names and query parameters stay out of tool output; it is empty when the
+ * URI cannot be parsed or its variable is unset.
  */
 export type ResolvedServer = UriSpec & { label: string };
 
@@ -174,7 +175,8 @@ class IdlePool {
 
   /**
    * Stop handing out this pool; it closes once its calls in flight finish. The promise settles when it has closed and
-   * never rejects.
+   * never rejects. A `use` after `retire` is not supported: its pool would never close, so the caller must stop handing
+   * the pool out first, as the registry does by removing it from `#pools`.
    */
   async retire(): Promise<void> {
     this.#clearTimer();
@@ -289,13 +291,17 @@ export class DatabaseRegistry {
     this.#poolFactory = options.poolFactory ?? defaultPoolFactory;
     this.#getSqlDriver = options.getSqlDriver ?? defaultGetSqlDriver;
     this.#explicit = options.databases;
-    this.#sources = options.servers.map((source): SourceState => ({
-      source,
-      pool: 'uri' in source.uri ? new IdlePool(source.uri.uri, this.#poolFactory, this.#idleMinutes) : null,
-      matches: createMatcher(source),
-      found: new Map(),
-      error: 'error' in source.uri ? source.uri.error : null,
-    }));
+    this.#sources = options.servers.map((source): SourceState => {
+      const { uri } = source;
+      const usable = 'uri' in uri;
+      return {
+        source,
+        pool: usable ? new IdlePool(uri.uri, this.#poolFactory, this.#idleMinutes) : null,
+        matches: createMatcher(source),
+        found: new Map(),
+        error: usable ? null : uri.error,
+      };
+    });
     this.#catalog = this.#buildCatalog();
   }
 

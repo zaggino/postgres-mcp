@@ -36,7 +36,14 @@ describeWithPostgres('DatabaseRegistry discovery', ({ connectionString }) => {
       statementTimeoutSeconds: defaultStatementTimeoutSeconds(AccessMode.RESTRICTED),
       trustedRoles: [],
       databases: [],
-      servers: [{ uri: { uri: connectionString(), label: '' }, prefix: 'x-', include: ['mcp_disc_*'], exclude: [] }],
+      servers: [
+        {
+          uri: { uri: connectionString(), label: new URL(connectionString()).host },
+          prefix: 'x-',
+          include: ['mcp_disc_*'],
+          exclude: [],
+        },
+      ],
     });
   });
 

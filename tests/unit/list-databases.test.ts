@@ -40,7 +40,7 @@ test('list_databases lists closed databases by name under their source without o
   expect(fakes.size).toBe(0);
 });
 
-test('list_databases names a discovery server by host and port only, never its credentials or options', async () => {
+test('list_databases shows a discovery server by its label, never its connect uri with credentials or options', async () => {
   const { registry } = createTestRegistry([], {
     handler: ({ text }) => (text.includes('pg_database') ? [rowsResult([{ datname: 'app' }])] : [noRowsResult]),
     servers: [

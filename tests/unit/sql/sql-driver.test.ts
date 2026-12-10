@@ -512,12 +512,17 @@ test('a 57014 on a later statement is judged by that statement alone, not by the
   const timed = new SqlDriver({ conn: driver.connect(), statementTimeoutSeconds: 30 });
   vi.spyOn(performance, 'now').mockImplementation(() => now);
 
-  const pending = timed.transaction(async (tx) => {
-    await tx.executeResultSet('SELECT slow');
-    return await tx.executeResultSet('SELECT cancelled');
-  });
-  const failure: unknown = await pending.catch((error: unknown) => error);
-  vi.restoreAllMocks();
+  let failure: unknown;
+  try {
+    failure = await timed
+      .transaction(async (tx) => {
+        await tx.executeResultSet('SELECT slow');
+        return await tx.executeResultSet('SELECT cancelled');
+      })
+      .catch((error: unknown) => error);
+  } finally {
+    vi.restoreAllMocks();
+  }
 
   expect(failure).toBeInstanceOf(pg.DatabaseError);
 });

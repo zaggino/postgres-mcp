@@ -454,12 +454,12 @@ export interface Precheck {
   check: (rows: Row[]) => void;
 }
 
-/** Per-call options of the `SqlExecutor` execute methods. */
+/** Per-call options of the `QueryExecutor` execute methods. */
 export interface QueryOptions {
   /**
    * Sets `standard_conforming_strings = on` and puts `pg_catalog` first on `search_path` in the session before the
    * call's transaction, so the server reads literals and resolves bare function names the way the restricted-mode
-   * validator assumes; restricted mode sets it.
+   * validator assumes; restricted mode sets it. A timeout of such a call is reported as a RestrictedQueryTimeoutError.
    */
   restrictedSession?: boolean;
   /**
@@ -506,16 +506,22 @@ interface ErrorContext {
   statementTimeoutSeconds: number;
   restrictedSession: boolean;
   signal: AbortSignal | undefined;
-  /** performance.now() just before the last statement was sent; null if none was. */
-  lastSentAt: number | null;
+  /** Whether the body ran: a 57014 under the session settings or BEGIN is never reported as a timeout. */
+  bodyStarted: boolean;
+}
+
+/** An error the client threw, and performance.now() just before the statement that threw it was sent. */
+interface ClientFailure {
+  error: unknown;
+  sentAt: number;
 }
 
 /**
- * The error the call fails with. `clientError` is the part of `error`'s cause chain the client threw, if any: only
- * that can be a timeout, a body's own error passes through.
+ * The error the call fails with. `failure` is the part of `error`'s cause chain the client threw, if any: only that
+ * can be a timeout, a body's own error passes through.
  */
-function mapExecutionError(error: unknown, clientError: unknown, context: ErrorContext): unknown {
-  const { statementTimeoutSeconds, restrictedSession, signal, lastSentAt } = context;
+function mapExecutionError(error: unknown, failure: ClientFailure | undefined, context: ErrorContext): unknown {
+  const { statementTimeoutSeconds, restrictedSession, signal, bodyStarted } = context;
   if (signal?.aborted) {
     return new QueryCancelledError({ cause: error });
   }
@@ -523,24 +529,26 @@ function mapExecutionError(error: unknown, clientError: unknown, context: ErrorC
   // from elsewhere) passes through. Compared by elapsed time, not message text, so it is locale-independent.
   if (
     statementTimeoutSeconds > 0 &&
-    clientError instanceof pg.DatabaseError &&
-    clientError.code === '57014' &&
-    lastSentAt !== null &&
-    performance.now() - lastSentAt >= statementTimeoutSeconds * 1000
+    bodyStarted &&
+    failure !== undefined &&
+    failure.error instanceof pg.DatabaseError &&
+    failure.error.code === '57014' &&
+    performance.now() - failure.sentAt >= statementTimeoutSeconds * 1000
   ) {
     logLine(`Query execution timed out after ${statementTimeoutSeconds} seconds`);
     const Timeout = restrictedSession ? RestrictedQueryTimeoutError : QueryTimeoutError;
-    return new Timeout(statementTimeoutSeconds, { cause: clientError });
+    return new Timeout(statementTimeoutSeconds, { cause: failure.error });
   }
   return error;
 }
 
-/** Wraps a checked-out client and remembers every error it throws, so a failure can be traced to the client. */
+/**
+ * Wraps a checked-out client and remembers every error it throws with when its statement was sent, so a failure can
+ * be traced to the client and a timeout measured per statement, as Postgres applies statement_timeout.
+ */
 class RecordingClient implements ClientLike {
   readonly #client: ClientLike;
-  readonly #thrown = new WeakSet<object>();
-  /** performance.now() just before the last statement was sent; null before the first. */
-  lastSentAt: number | null = null;
+  readonly #thrown = new WeakMap<object, number>();
 
   constructor(client: ClientLike) {
     this.#client = client;
@@ -563,12 +571,13 @@ class RecordingClient implements ClientLike {
   }
 
   /** The first error in `error`'s cause chain (itself included) that the client threw, or undefined. */
-  clientCause(error: unknown): unknown {
+  clientCause(error: unknown): ClientFailure | undefined {
     const seen = new Set<object>();
     let current = error;
     while (typeof current === 'object' && current !== null && !seen.has(current)) {
-      if (this.#thrown.has(current)) {
-        return current;
+      const sentAt = this.#thrown.get(current);
+      if (sentAt !== undefined) {
+        return { error: current, sentAt };
       }
       seen.add(current);
       current = 'cause' in current ? current.cause : undefined;
@@ -577,12 +586,12 @@ class RecordingClient implements ClientLike {
   }
 
   async #record<T>(send: () => Promise<T>): Promise<T> {
-    this.lastSentAt = performance.now();
+    const sentAt = performance.now();
     try {
       return await send();
     } catch (error) {
       if (typeof error === 'object' && error !== null) {
-        this.#thrown.add(error);
+        this.#thrown.set(error, sentAt);
       }
       throw error;
     }
@@ -638,7 +647,7 @@ async function executeWithClient<R>(
   // node-postgres runs in autocommit, so a transaction is opened explicitly
   // for every query to keep the closing COMMIT/ROLLBACK meaningful.
   let transactionStarted = false;
-  let queryStartedAt: number | null = null;
+  let bodyStarted = false;
   let reusable = true;
   try {
     if (settings.length > 0) {
@@ -649,7 +658,7 @@ async function executeWithClient<R>(
     transactionStarted = true;
 
     const result = await runUserQuery(client, run, signal, () => {
-      queryStartedAt = performance.now();
+      bodyStarted = true;
     });
 
     await client.query(end);
@@ -658,8 +667,6 @@ async function executeWithClient<R>(
     conn.markReachable();
     return result;
   } catch (error) {
-    // Before ROLLBACK, which stamps the client too.
-    const { lastSentAt } = client;
     if (transactionStarted) {
       try {
         await client.query('ROLLBACK');
@@ -669,23 +676,23 @@ async function executeWithClient<R>(
       }
     }
     logLine(`Error executing query: ${errorMessage(error)}`);
-    const clientError = client.clientCause(error);
-    const thrown = mapExecutionError(error, clientError, {
+    const failure = client.clientCause(error);
+    const thrown = mapExecutionError(error, failure, {
       statementTimeoutSeconds,
       restrictedSession,
       signal,
-      lastSentAt: queryStartedAt === null ? null : lastSentAt,
+      bodyStarted,
     });
     // Judged on the client's error: a cancel can mask a connection that died under BEGIN. A non-Postgres error counts
     // as lost too, because it is unclear whether the connection survived it.
-    const lost = clientError !== undefined && !isStatementError(clientError);
+    const lost = failure !== undefined && !isStatementError(failure.error);
     const cancelled = thrown instanceof QueryCancelledError;
-    if (lost || (cancelled && queryStartedAt !== null)) {
+    if (lost || (cancelled && bodyStarted)) {
       reusable = false;
     }
     if (!cancelled) {
-      if (lost) {
-        conn.markInvalid(clientError);
+      if (failure !== undefined && lost) {
+        conn.markInvalid(failure.error);
       } else {
         conn.markReachable();
       }

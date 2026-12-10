@@ -71,7 +71,7 @@ export interface RegistryListing {
 /** A database that cannot be used: unknown, misconfigured, ambiguous, or its driver cannot be created. */
 export class DatabaseAccessError extends UsageError {}
 
-export const NOT_A_POSTGRES_URL = 'Server uri must be a postgres:// or postgresql:// URL';
+const NOT_A_POSTGRES_URL = 'Server uri must be a postgres:// or postgresql:// URL';
 
 const DEFAULT_PORT = '5432';
 const DEFAULT_DATABASE = 'postgres';
@@ -80,32 +80,32 @@ const POSTGRES_PROTOCOLS = new Set(['postgres:', 'postgresql:']);
 const REGEX_METACHARACTERS = /[.+^${}()|[\]\\]/gu;
 
 /**
- * Only host and port of the URI discovery connects with: user names and query parameters stay out of tool output.
- * A `port` query parameter is the port pg uses, so it wins over the URL's own.
+ * A server URI as discovery uses it. The label is only host and port, so user names and query parameters stay out of
+ * tool output; it is empty when the URI cannot be parsed.
  */
-function serverLabel(uri: string): string {
-  try {
-    if (!isPostgresUrl(uri)) {
-      return new URL(uri).host;
-    }
-    const url = new URL(serverUriWithDefaults(uri));
-    return url.hostname ? `${url.hostname}:${url.searchParams.get('port') ?? url.port}` : '';
-  } catch {
-    return '';
-  }
-}
+export type ResolvedServer = { uri: string; label: string } | { error: string; label: string };
 
 /**
- * The URI discovery connects with: a missing port becomes 5432 and a missing database `postgres`, instead of what pg
- * would pick (`PGPORT`, and `PGDATABASE` or the user name), so a bare `postgresql://user:password@host` works.
+ * A missing port becomes 5432 and a missing database `postgres`, instead of what pg would pick (`PGPORT`, and
+ * `PGDATABASE` or the user name), so a bare `postgresql://user:password@host` works. A `port` query parameter is the
+ * port pg uses, so the label takes it over the URL's own.
  */
-function serverUriWithDefaults(serverUri: string): string {
-  const url = new URL(serverUri);
+export function resolveServerUri(uri: string): ResolvedServer {
+  let url: URL;
+  try {
+    url = new URL(uri);
+  } catch {
+    return { error: NOT_A_POSTGRES_URL, label: '' };
+  }
+  if (!POSTGRES_PROTOCOLS.has(url.protocol)) {
+    return { error: NOT_A_POSTGRES_URL, label: url.host };
+  }
   url.port ||= DEFAULT_PORT;
   if (url.pathname === '' || url.pathname === '/') {
     url.pathname = `/${DEFAULT_DATABASE}`;
   }
-  return url.toString();
+  const label = url.hostname ? `${url.hostname}:${url.searchParams.get('port') ?? url.port}` : '';
+  return { uri: url.toString(), label };
 }
 
 /**
@@ -132,14 +132,6 @@ function globToRegExp(glob: string): RegExp {
   return new RegExp(`^${pattern}$`, 'su');
 }
 
-export function isPostgresUrl(uri: string): boolean {
-  try {
-    return POSTGRES_PROTOCOLS.has(new URL(uri).protocol);
-  } catch {
-    return false;
-  }
-}
-
 /**
  * The longest idle time a timer can hold (setTimeout accepts at most 2^31 - 1 ms; larger values would fire at once).
  * It bounds both `IdlePool` here and the HTTP session timer in `src/transports/sessions.ts`.
@@ -155,7 +147,8 @@ class IdlePool {
   #inFlight = 0;
   #timer: NodeJS.Timeout | null = null;
   #deadline: number | null = null;
-  #retired = false;
+  /** Set by `retire` while calls are in flight; called once the last one has finished and the pool has closed. */
+  #onDrained: (() => void) | null = null;
   #lastError: string | null = null;
 
   constructor(uri: string, poolFactory: PoolFactory, idleMinutes: number) {
@@ -172,11 +165,6 @@ class IdlePool {
   // still runs, so it counts as open.
   get isOpen(): boolean {
     return Boolean(this.#conn?.pool);
-  }
-
-  /** Retired and with no call left in flight, so its pool is closed or closing. */
-  get isFinished(): boolean {
-    return this.#retired && this.#inFlight === 0;
   }
 
   /** Why the last call could not reach the database; carried from a closed pool into the next until a call reaches it. */
@@ -198,8 +186,8 @@ class IdlePool {
     } finally {
       this.#inFlight -= 1;
       if (this.#inFlight === 0) {
-        if (this.#retired) {
-          this.#closeInBackground();
+        if (this.#onDrained) {
+          void this.#closeInBackground().then(this.#onDrained);
         } else {
           this.#armTimer();
         }
@@ -212,13 +200,21 @@ class IdlePool {
     await this.#detach()?.close();
   }
 
-  /** Stop handing out this pool; it closes once its calls in flight finish. */
-  retire(): void {
-    this.#retired = true;
+  /**
+   * Stop handing out this pool; it closes once its calls in flight finish. The promise settles when it has closed and
+   * never rejects.
+   */
+  async retire(): Promise<void> {
     this.#clearTimer();
     if (this.#inFlight === 0) {
-      this.#closeInBackground();
+      await this.#closeInBackground();
+      return;
     }
+    const { promise, resolve } = Promise.withResolvers<undefined>();
+    this.#onDrained = () => {
+      resolve(undefined);
+    };
+    await promise;
   }
 
   // A call arriving while the old pool is ending gets a fresh DbConnPool instead of the closing one.
@@ -231,12 +227,13 @@ class IdlePool {
     return conn;
   }
 
-  #closeInBackground(): void {
-    this.#detach()
-      ?.close()
-      .catch((error: unknown) => {
-        logLine(`Error closing idle connection pool: ${errorMessage(error)}`);
-      });
+  /** Never rejects: a close failure is logged. */
+  async #closeInBackground(): Promise<void> {
+    try {
+      await this.#detach()?.close();
+    } catch (error) {
+      logLine(`Error closing idle connection pool: ${errorMessage(error)}`);
+    }
   }
 
   #clearTimer(): void {
@@ -255,7 +252,7 @@ class IdlePool {
     const timer = setTimeout(() => {
       this.#timer = null;
       this.#deadline = null;
-      this.#closeInBackground();
+      void this.#closeInBackground();
     }, this.#idleMs);
     timer.unref();
     this.#timer = timer;
@@ -264,7 +261,9 @@ class IdlePool {
 
 interface SourceState {
   source: DiscoverySource;
-  pool: IdlePool | null;
+  label: string;
+  /** The URI discovery connects with and its pool; null when the server URI is unusable, which `error` then says. */
+  target: { uri: string; pool: IdlePool } | null;
   /** Whether a discovered database name passes the source's include and exclude globs. */
   matches: (datname: string) => boolean;
   /** Discovered database name to its URI (or why it cannot be used), from the last successful run. */
@@ -319,14 +318,21 @@ export class DatabaseRegistry {
     this.#poolFactory = options.poolFactory ?? defaultPoolFactory;
     this.#getSqlDriver = options.getSqlDriver ?? defaultGetSqlDriver;
     this.#explicit = options.databases;
-    this.#sources = options.servers.map((source) => ({
-      source,
-      pool: null,
-      matches: createMatcher(source),
-      found: new Map(),
-      error: null,
-    }));
+    this.#sources = options.servers.map((source) => this.#sourceState(source));
     this.#catalog = this.#buildCatalog();
+  }
+
+  #sourceState(source: DiscoverySource): SourceState {
+    const server: ResolvedServer =
+      'error' in source.uri ? { ...source.uri, label: '' } : resolveServerUri(source.uri.uri);
+    const state = { source, label: server.label, matches: createMatcher(source), found: new Map<string, UriSpec>() };
+    return 'error' in server
+      ? { ...state, target: null, error: server.error }
+      : {
+          ...state,
+          target: { uri: server.uri, pool: new IdlePool(server.uri, this.#poolFactory, this.#idleMinutes) },
+          error: null,
+        };
   }
 
   describe(): { explicit: string[]; serverCount: number; prefixed: boolean } {
@@ -368,8 +374,8 @@ export class DatabaseRegistry {
 
   /** Why discovery may have missed a name: the servers whose last run failed. */
   #discoveryFailures(): string {
-    const failures = this.#sources.flatMap(({ source, error }) =>
-      error ? [`${'uri' in source.uri ? serverLabel(source.uri.uri) : source.prefix}: ${error}`] : []
+    const failures = this.#sources.flatMap(({ source, label, error }) =>
+      error ? [`${label || source.prefix}: ${error}`] : []
     );
     return failures.length > 0 ? ` Discovery failed on ${failures.join('; ')}.` : '';
   }
@@ -398,15 +404,12 @@ export class DatabaseRegistry {
       }
     }
     if (this.#sources.length > 0) {
-      listing.servers = this.#sources.map(({ source, found, error }): ServerListing => {
-        const message = 'error' in source.uri ? source.uri.error : error;
-        return {
-          server: 'uri' in source.uri ? serverLabel(source.uri.uri) : '',
-          ...(source.prefix && { prefix: source.prefix }),
-          ...(message && { error: message }),
-          databases: this.#listDatabases((name, entry) => entry.source === 'server' && found.has(name)),
-        };
-      });
+      listing.servers = this.#sources.map(({ source, label, found, error }): ServerListing => ({
+        server: label,
+        ...(source.prefix && { prefix: source.prefix }),
+        ...(error && { error }),
+        databases: this.#listDatabases((name, entry) => entry.source === 'server' && found.has(name)),
+      }));
     }
     return listing;
   }
@@ -443,7 +446,7 @@ export class DatabaseRegistry {
     const pools = [
       ...this.#pools.values(),
       ...this.#retired,
-      ...this.#sources.flatMap(({ pool }) => (pool ? [pool] : [])),
+      ...this.#sources.flatMap(({ target }) => (target ? [target.pool] : [])),
     ];
     await Promise.all(pools.map((pool) => pool.close()));
   }
@@ -475,14 +478,9 @@ export class DatabaseRegistry {
     for (const [name, pool] of this.#pools) {
       const entry = this.#catalog.get(name);
       if (!entry || 'error' in entry.uri || entry.uri.uri !== pool.uri) {
-        pool.retire();
         this.#pools.delete(name);
         this.#retired.add(pool);
-      }
-    }
-    for (const pool of this.#retired) {
-      if (pool.isFinished) {
-        this.#retired.delete(pool);
+        void pool.retire().then(() => this.#retired.delete(pool));
       }
     }
   }
@@ -524,20 +522,14 @@ export class DatabaseRegistry {
   }
 
   async #discoverSource(state: SourceState, signal: AbortSignal): Promise<void> {
-    const { source } = state;
-    if ('error' in source.uri) {
-      state.error = source.uri.error;
+    const { source, target } = state;
+    if (!target) {
       return;
     }
-    if (!isPostgresUrl(source.uri.uri)) {
-      state.error = NOT_A_POSTGRES_URL;
-      return;
-    }
-    const serverUri = serverUriWithDefaults(source.uri.uri);
+    const { uri: serverUri, pool } = target;
 
     try {
-      state.pool ??= new IdlePool(serverUri, this.#poolFactory, this.#idleMinutes);
-      const rows = await state.pool.use((conn) =>
+      const rows = await pool.use((conn) =>
         queryRows(this.#createDriver(conn, serverUri, { signal }), DISCOVERY_QUERY)
       );
 

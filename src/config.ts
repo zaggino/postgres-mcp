@@ -5,7 +5,7 @@ import { z } from 'zod';
 import type { CliOptions } from './cli.ts';
 import { CliError } from './cli.ts';
 import type { DiscoverySource, ExplicitDatabase, RegistryOptions, UriSpec } from './database-registry.ts';
-import { MAX_IDLE_MINUTES, NOT_A_POSTGRES_URL, isPostgresUrl } from './database-registry.ts';
+import { MAX_IDLE_MINUTES, resolveServerUri } from './database-registry.ts';
 import { errorMessage } from './errors.ts';
 import {
   ACCESS_MODES,
@@ -128,8 +128,10 @@ function configServer(
   index: number,
   env: NodeJS.ProcessEnv
 ): DiscoverySource {
-  if (!server.uri.includes('${') && !isPostgresUrl(server.uri)) {
-    throw new CliError(`invalid config: servers.${index}.uri: ${NOT_A_POSTGRES_URL}`);
+  // A literal URI fails at startup; one built from ${VAR} reports its error in list_databases instead.
+  const literal = server.uri.includes('${') ? null : resolveServerUri(server.uri);
+  if (literal && 'error' in literal) {
+    throw new CliError(`invalid config: servers.${index}.uri: ${literal.error}`);
   }
   return { uri: expandUri(server.uri, env), prefix: server.prefix, include: server.include, exclude: server.exclude };
 }

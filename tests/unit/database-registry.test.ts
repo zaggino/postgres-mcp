@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, expect, test, vi } from 'vitest';
 
 import type { DiscoverySource, ExplicitDatabase, RegistryOptions } from '../../src/database-registry.ts';
-import { DatabaseAccessError, DatabaseRegistry } from '../../src/database-registry.ts';
+import { DatabaseAccessError, DatabaseRegistry, resolveServerUri } from '../../src/database-registry.ts';
 import { AccessMode, getSqlDriver } from '../../src/sql/driver-factory.ts';
 import { getPostgresVersion, resetPostgresVersionCache } from '../../src/sql/extension-utils.ts';
 import type { SqlExecutor } from '../../src/sql/safe-sql.ts';
@@ -35,7 +35,7 @@ function datnames(names: string[]): QueryHandler {
 }
 
 function source(overrides: Partial<DiscoverySource> = {}): DiscoverySource {
-  return { uri: { uri: SERVER_URI }, prefix: '', include: ['*'], exclude: [], ...overrides };
+  return { uri: resolveServerUri(SERVER_URI), prefix: '', include: ['*'], exclude: [], ...overrides };
 }
 
 function registry(options: Partial<RegistryOptions>) {
@@ -136,8 +136,8 @@ test('a name that rediscovery moves to another server gets a new pool and the ol
   const opened: { url: string; fake: FakePool }[] = [];
   const reg = registry({
     servers: [
-      source({ uri: { uri: 'postgresql://u:p@a:5432/postgres' } }),
-      source({ uri: { uri: 'postgresql://u:p@b:5432/postgres' } }),
+      source({ uri: resolveServerUri('postgresql://u:p@a:5432/postgres') }),
+      source({ uri: resolveServerUri('postgresql://u:p@b:5432/postgres') }),
     ],
     poolFactory: (url) => {
       const host = new URL(url).hostname === 'a' ? 'a' : 'b';
@@ -163,7 +163,7 @@ test('a name that rediscovery moves to another server gets a new pool and the ol
 
 test('a server uri without port or database discovers through the postgres database on port 5432', async () => {
   const { urls, poolFactory } = setup(datnames(['one']));
-  const reg = registry({ poolFactory, servers: [source({ uri: { uri: 'postgresql://u:p@h' } })] });
+  const reg = registry({ poolFactory, servers: [source({ uri: resolveServerUri('postgresql://u:p@h') })] });
 
   const { servers } = await reg.list();
   await reg.use('one', query);
@@ -174,7 +174,7 @@ test('a server uri without port or database discovers through the postgres datab
 
 test('list labels a server with the port of its port query parameter', async () => {
   const { poolFactory } = setup(datnames([]));
-  const reg = registry({ poolFactory, servers: [source({ uri: { uri: 'postgresql://u:p@h?port=6543' } })] });
+  const reg = registry({ poolFactory, servers: [source({ uri: resolveServerUri('postgresql://u:p@h?port=6543') })] });
 
   const { servers } = await reg.list();
 
@@ -183,7 +183,7 @@ test('list labels a server with the port of its port query parameter', async () 
 
 test('a server uri with its own database discovers through that database', async () => {
   const { urls, poolFactory } = setup(datnames([]));
-  const reg = registry({ poolFactory, servers: [source({ uri: { uri: 'postgresql://u:p@h:6543/other' } })] });
+  const reg = registry({ poolFactory, servers: [source({ uri: resolveServerUri('postgresql://u:p@h:6543/other') })] });
 
   await reg.list();
 
@@ -192,7 +192,7 @@ test('a server uri with its own database discovers through that database', async
 
 test('a server uri ending in a slash discovers through the postgres database on its own port', async () => {
   const { urls, poolFactory } = setup(datnames([]));
-  const reg = registry({ poolFactory, servers: [source({ uri: { uri: 'postgresql://u:p@h:6543/' } })] });
+  const reg = registry({ poolFactory, servers: [source({ uri: resolveServerUri('postgresql://u:p@h:6543/') })] });
 
   await reg.list();
 
@@ -202,7 +202,7 @@ test('a server uri ending in a slash discovers through the postgres database on 
 test('a server whose uri is an error lists the error and its databases are unknown', async () => {
   const { urls, poolFactory } = setup(datnames(['one']));
   const error = 'environment variable SERVER_URI is not set';
-  const reg = registry({ poolFactory, servers: [source({ uri: { error }, prefix: 'p-' })] });
+  const reg = registry({ poolFactory, servers: [source({ uri: { error, label: '' }, prefix: 'p-' })] });
 
   await expect(reg.list()).resolves.toEqual({ servers: [{ server: '', prefix: 'p-', error, databases: [] }] });
   await expect(reg.use('p-one', query)).rejects.toThrow(`Unknown database "p-one"`);
@@ -211,7 +211,7 @@ test('a server whose uri is an error lists the error and its databases are unkno
 
 test('a server uri that is not a postgres URL lists its host with the error', async () => {
   const { urls, poolFactory } = setup();
-  const reg = registry({ poolFactory, servers: [source({ uri: { uri: 'mysql://db.example/x' } })] });
+  const reg = registry({ poolFactory, servers: [source({ uri: resolveServerUri('mysql://db.example/x') })] });
 
   await expect(reg.list()).resolves.toEqual({
     servers: [{ server: 'db.example', error: 'Server uri must be a postgres:// or postgresql:// URL', databases: [] }],
@@ -263,13 +263,16 @@ test('an explicit database wins over a discovered one of the same name', async (
 test('rejects a name discovered on two servers unless a prefix separates them', async () => {
   const { poolFactory } = setup(datnames(['shared']));
   const other = 'postgresql://u:p@other:5432/postgres';
-  const clash = registry({ poolFactory, servers: [source(), source({ uri: { uri: other } })] });
+  const clash = registry({ poolFactory, servers: [source(), source({ uri: resolveServerUri(other) })] });
 
   await expect(clash.use('shared', query)).rejects.toThrow(
     'Database "shared" is found on more than one server; set a distinct "prefix" on the servers in the config file.'
   );
 
-  const distinct = registry({ poolFactory, servers: [source(), source({ uri: { uri: other }, prefix: 'b-' })] });
+  const distinct = registry({
+    poolFactory,
+    servers: [source(), source({ uri: resolveServerUri(other), prefix: 'b-' })],
+  });
   await expect(distinct.use('b-shared', query)).resolves.toEqual([]);
 });
 
@@ -284,7 +287,7 @@ test('list shows a name found on two servers as an error entry', async () => {
   const { poolFactory } = setup(datnames(['shared']));
   const reg = registry({
     poolFactory,
-    servers: [source(), source({ uri: { uri: 'postgresql://u:p@other:5432/postgres' } })],
+    servers: [source(), source({ uri: resolveServerUri('postgresql://u:p@other:5432/postgres') })],
   });
 
   const { servers } = await reg.list();
@@ -649,8 +652,8 @@ test('a cancelled discovery that settles after a newer one leaves no error on it
   const reg = registry({
     poolFactory,
     servers: [
-      source({ uri: { uri: 'postgresql://u:p@a:5432/postgres' }, prefix: 'a-' }),
-      source({ uri: { uri: 'postgresql://u:p@b:5432/postgres' }, prefix: 'b-' }),
+      source({ uri: resolveServerUri('postgresql://u:p@a:5432/postgres'), prefix: 'a-' }),
+      source({ uri: resolveServerUri('postgresql://u:p@b:5432/postgres'), prefix: 'b-' }),
     ],
   });
   const controller = new AbortController();

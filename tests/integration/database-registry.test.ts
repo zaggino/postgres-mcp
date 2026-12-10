@@ -1,6 +1,6 @@
 import { afterAll, beforeAll, expect, test } from 'vitest';
 
-import { DatabaseRegistry } from '../../src/database-registry.ts';
+import { DatabaseRegistry, resolveServerUri } from '../../src/database-registry.ts';
 import { AccessMode, defaultStatementTimeoutSeconds } from '../../src/sql/driver-factory.ts';
 import { queryRows } from '../../src/sql/safe-sql.ts';
 import { defaultPoolFactory } from '../../src/sql/sql-driver.ts';
@@ -36,7 +36,7 @@ describeWithPostgres('DatabaseRegistry discovery', ({ connectionString }) => {
       statementTimeoutSeconds: defaultStatementTimeoutSeconds(AccessMode.RESTRICTED),
       trustedRoles: [],
       databases: [],
-      servers: [{ uri: { uri: connectionString() }, prefix: 'x-', include: ['mcp_disc_*'], exclude: [] }],
+      servers: [{ uri: resolveServerUri(connectionString()), prefix: 'x-', include: ['mcp_disc_*'], exclude: [] }],
     });
   });
 

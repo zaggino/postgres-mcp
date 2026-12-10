@@ -1,5 +1,6 @@
 import { expect, it as test, vi } from 'vitest';
 
+import { resolveServerUri } from '../../src/database-registry.ts';
 import { createServer } from '../../src/server.ts';
 import { queryRows } from '../../src/sql/safe-sql.ts';
 import { noRowsResult, rowsResult } from '../support/fake-pool.ts';
@@ -45,7 +46,7 @@ test('list_databases names a discovery server by host and port only, never its c
     handler: ({ text }) => (text.includes('pg_database') ? [rowsResult([{ datname: 'app' }])] : [noRowsResult]),
     servers: [
       {
-        uri: { uri: 'postgresql://u:secret@db.example:5433/postgres?sslpassword=x' },
+        uri: resolveServerUri('postgresql://u:secret@db.example:5433/postgres?sslpassword=x'),
         prefix: 'p-',
         include: ['*'],
         exclude: [],
@@ -128,7 +129,7 @@ test('cancelling list_databases cancels the discovery query on the server', asyn
       const fake = fakes.get('postgres');
       return text.includes('pg_database') && fake ? fake.hang() : [noRowsResult];
     },
-    servers: [{ uri: { uri: 'postgresql://u:p@h:5432/postgres' }, prefix: '', include: ['*'], exclude: [] }],
+    servers: [{ uri: resolveServerUri('postgresql://u:p@h:5432/postgres'), prefix: '', include: ['*'], exclude: [] }],
   });
   const client = await connectClient(createServer(registry));
   const controller = new AbortController();

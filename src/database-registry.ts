@@ -19,8 +19,14 @@ export interface ExplicitDatabase {
   uri: UriSpec;
 }
 
+/**
+ * A server URI as discovery uses it (`resolveServerUri`). The label is only host and port, so user names and query
+ * parameters stay out of tool output; it is empty when the URI cannot be parsed.
+ */
+export type ResolvedServer = UriSpec & { label: string };
+
 export interface DiscoverySource {
-  uri: UriSpec;
+  uri: ResolvedServer;
   prefix: string;
   include: string[];
   exclude: string[];
@@ -78,12 +84,6 @@ const DEFAULT_DATABASE = 'postgres';
 const DISCOVERY_QUERY = 'SELECT datname FROM pg_database WHERE datallowconn AND NOT datistemplate ORDER BY datname';
 const POSTGRES_PROTOCOLS = new Set(['postgres:', 'postgresql:']);
 const REGEX_METACHARACTERS = /[.+^${}()|[\]\\]/gu;
-
-/**
- * A server URI as discovery uses it. The label is only host and port, so user names and query parameters stay out of
- * tool output; it is empty when the URI cannot be parsed.
- */
-export type ResolvedServer = { uri: string; label: string } | { error: string; label: string };
 
 /**
  * A missing port becomes 5432 and a missing database `postgres`, instead of what pg would pick (`PGPORT`, and
@@ -147,7 +147,7 @@ class IdlePool {
   #inFlight = 0;
   #timer: NodeJS.Timeout | null = null;
   #deadline: number | null = null;
-  /** Set by `retire` while calls are in flight; called once the last one has finished and the pool has closed. */
+  /** Set by `retire` while calls are in flight; called when the last one finishes. */
   #onDrained: (() => void) | null = null;
   #lastError: string | null = null;
 
@@ -187,7 +187,7 @@ class IdlePool {
       this.#inFlight -= 1;
       if (this.#inFlight === 0) {
         if (this.#onDrained) {
-          void this.#closeInBackground().then(this.#onDrained);
+          this.#onDrained();
         } else {
           this.#armTimer();
         }
@@ -206,15 +206,14 @@ class IdlePool {
    */
   async retire(): Promise<void> {
     this.#clearTimer();
-    if (this.#inFlight === 0) {
-      await this.#closeInBackground();
-      return;
+    if (this.#inFlight > 0) {
+      const { promise, resolve } = Promise.withResolvers<undefined>();
+      this.#onDrained = () => {
+        resolve(undefined);
+      };
+      await promise;
     }
-    const { promise, resolve } = Promise.withResolvers<undefined>();
-    this.#onDrained = () => {
-      resolve(undefined);
-    };
-    await promise;
+    await this.#closeQuietly();
   }
 
   // A call arriving while the old pool is ending gets a fresh DbConnPool instead of the closing one.
@@ -228,7 +227,7 @@ class IdlePool {
   }
 
   /** Never rejects: a close failure is logged. */
-  async #closeInBackground(): Promise<void> {
+  async #closeQuietly(): Promise<void> {
     try {
       await this.#detach()?.close();
     } catch (error) {
@@ -252,7 +251,7 @@ class IdlePool {
     const timer = setTimeout(() => {
       this.#timer = null;
       this.#deadline = null;
-      void this.#closeInBackground();
+      void this.#closeQuietly();
     }, this.#idleMs);
     timer.unref();
     this.#timer = timer;
@@ -261,13 +260,13 @@ class IdlePool {
 
 interface SourceState {
   source: DiscoverySource;
-  label: string;
-  /** The URI discovery connects with and its pool; null when the server URI is unusable, which `error` then says. */
+  /** The URI discovery connects with and its pool; null when the server URI is unusable. */
   target: { uri: string; pool: IdlePool } | null;
   /** Whether a discovered database name passes the source's include and exclude globs. */
   matches: (datname: string) => boolean;
   /** Discovered database name to its URI (or why it cannot be used), from the last successful run. */
   found: Map<string, UriSpec>;
+  /** Why the last discovery run failed; for a source without a target, why its URI is unusable, which never clears. */
   error: string | null;
 }
 
@@ -318,21 +317,17 @@ export class DatabaseRegistry {
     this.#poolFactory = options.poolFactory ?? defaultPoolFactory;
     this.#getSqlDriver = options.getSqlDriver ?? defaultGetSqlDriver;
     this.#explicit = options.databases;
-    this.#sources = options.servers.map((source) => this.#sourceState(source));
+    this.#sources = options.servers.map((source): SourceState => ({
+      source,
+      target:
+        'uri' in source.uri
+          ? { uri: source.uri.uri, pool: new IdlePool(source.uri.uri, this.#poolFactory, this.#idleMinutes) }
+          : null,
+      matches: createMatcher(source),
+      found: new Map(),
+      error: 'error' in source.uri ? source.uri.error : null,
+    }));
     this.#catalog = this.#buildCatalog();
-  }
-
-  #sourceState(source: DiscoverySource): SourceState {
-    const server: ResolvedServer =
-      'error' in source.uri ? { ...source.uri, label: '' } : resolveServerUri(source.uri.uri);
-    const state = { source, label: server.label, matches: createMatcher(source), found: new Map<string, UriSpec>() };
-    return 'error' in server
-      ? { ...state, target: null, error: server.error }
-      : {
-          ...state,
-          target: { uri: server.uri, pool: new IdlePool(server.uri, this.#poolFactory, this.#idleMinutes) },
-          error: null,
-        };
   }
 
   describe(): { explicit: string[]; serverCount: number; prefixed: boolean } {
@@ -374,8 +369,8 @@ export class DatabaseRegistry {
 
   /** Why discovery may have missed a name: the servers whose last run failed. */
   #discoveryFailures(): string {
-    const failures = this.#sources.flatMap(({ source, label, error }) =>
-      error ? [`${label || source.prefix}: ${error}`] : []
+    const failures = this.#sources.flatMap(({ source, error }) =>
+      error ? [`${source.uri.label || source.prefix}: ${error}`] : []
     );
     return failures.length > 0 ? ` Discovery failed on ${failures.join('; ')}.` : '';
   }
@@ -404,8 +399,8 @@ export class DatabaseRegistry {
       }
     }
     if (this.#sources.length > 0) {
-      listing.servers = this.#sources.map(({ source, label, found, error }): ServerListing => ({
-        server: label,
+      listing.servers = this.#sources.map(({ source, found, error }): ServerListing => ({
+        server: source.uri.label,
         ...(source.prefix && { prefix: source.prefix }),
         ...(error && { error }),
         databases: this.#listDatabases((name, entry) => entry.source === 'server' && found.has(name)),

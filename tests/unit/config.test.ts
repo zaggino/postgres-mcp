@@ -151,7 +151,7 @@ describe('config file', () => {
 
   it('rejects an idleMinutes above what a timer can hold', () => {
     expect(() => withConfig({ idleMinutes: 35_792, databases: { a: { uri: 'postgres://h/d' } } })).toThrow(
-      /idleMinutes/u
+      /idleMinutes: .*35791/u
     );
   });
 
@@ -193,8 +193,21 @@ describe('config file', () => {
   it('applies defaults to a server', () => {
     const result = withConfig({ servers: [{ uri: 'postgres://h/postgres' }] });
     expect(result.servers).toEqual([
-      { uri: { uri: 'postgres://h/postgres' }, prefix: '', include: ['*'], exclude: [] },
+      { uri: { uri: 'postgres://h:5432/postgres', label: 'h:5432' }, prefix: '', include: ['*'], exclude: [] },
     ]);
+  });
+
+  it('reports an unset variable in a server uri on the server instead of throwing', () => {
+    const result = withConfig({ servers: [{ uri: '${MISSING}' }] });
+    expect(result.servers[0]?.uri).toEqual({ error: 'environment variable MISSING is not set', label: '' });
+  });
+
+  it('reports a server uri from a variable that is not a postgres URL on the server instead of throwing', () => {
+    const result = withConfig({ servers: [{ uri: '${U}' }] }, { U: 'mysql://h/d' });
+    expect(result.servers[0]?.uri).toEqual({
+      error: 'Server uri must be a postgres:// or postgresql:// URL',
+      label: 'h',
+    });
   });
 });
 

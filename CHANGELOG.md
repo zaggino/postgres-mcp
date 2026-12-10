@@ -1,5 +1,20 @@
 # Changelog
 
+## [1.1.1](https://github.com/zaggino/postgres-mcp/compare/v1.1.0...v1.1.1) (2026-12-10)
+
+
+### Bug Fixes
+
+* **advisor:** credit columns in DML-level WITH and ordinal ORDER BY ([#65](https://github.com/zaggino/postgres-mcp/issues/65)) ([ca23ff3](https://github.com/zaggino/postgres-mcp/commit/ca23ff3ede8b4f7088606c0c12f0ab5dc8e8e3e0))
+* **advisor:** key target-list aliases by the query level that defines them ([#60](https://github.com/zaggino/postgres-mcp/issues/60)) ([648ca86](https://github.com/zaggino/postgres-mcp/commit/648ca865b1c2aca7ab07fad7237597963562ad1d))
+* **advisor:** resolve columns against the query level that can see them ([#61](https://github.com/zaggino/postgres-mcp/issues/61)) ([23809d3](https://github.com/zaggino/postgres-mcp/commit/23809d3859643eb2295a836ae946cb564ec813ea))
+* **advisor:** resolve workload tables by schema ([#66](https://github.com/zaggino/postgres-mcp/issues/66)) ([96099e3](https://github.com/zaggino/postgres-mcp/commit/96099e34186cf7260885993bb3fde4f859365dd6))
+* **explain:** report a missing hypothetical-index plan as a clear error ([#64](https://github.com/zaggino/postgres-mcp/issues/64)) ([fbee3a9](https://github.com/zaggino/postgres-mcp/commit/fbee3a96be11a26e5ddfc7c1cb880fda909499a4))
+* **index:** quote index columns in the hypothetical CREATE INDEX ([#67](https://github.com/zaggino/postgres-mcp/issues/67)) ([6983c03](https://github.com/zaggino/postgres-mcp/commit/6983c03c485f4734c24c41384d3d39f12bca563e))
+* **main:** cancel running statements and bound shutdown ([#58](https://github.com/zaggino/postgres-mcp/issues/58)) ([4e3a35f](https://github.com/zaggino/postgres-mcp/commit/4e3a35fdb1f74e40abf5dd4b01d7062b0a3b7a2e))
+* **registry:** cancel discovery when every call waiting on it is cancelled ([#68](https://github.com/zaggino/postgres-mcp/issues/68)) ([af290a7](https://github.com/zaggino/postgres-mcp/commit/af290a7919208e3c52d3659f04b2014c6df68829))
+* **sql:** send query cancel requests over TLS when the connection uses it ([#62](https://github.com/zaggino/postgres-mcp/issues/62)) ([c9c3d54](https://github.com/zaggino/postgres-mcp/commit/c9c3d546bfbf98c9cfd34020864dabd9ccd64062))
+
 ## [1.1.0](https://github.com/zaggino/postgres-mcp/compare/v1.0.0...v1.1.0) (2026-12-02)
 
 

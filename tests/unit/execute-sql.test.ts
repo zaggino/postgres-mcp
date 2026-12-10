@@ -1,11 +1,12 @@
 import { CallToolResultSchema } from '@modelcontextprotocol/sdk/types.js';
-import { expect, it as test } from 'vitest';
+import { expect, it as test, vi } from 'vitest';
 
 import { createServer } from '../../src/server.ts';
 import { decodeArrayColumns } from '../../src/sql/array-types.ts';
 import { AccessMode } from '../../src/sql/driver-factory.ts';
 import { SafeSqlDriver } from '../../src/sql/safe-sql.ts';
 import { QueryCancelledError } from '../../src/sql/sql-driver.ts';
+import { executeSql } from '../../src/tools/analysis.ts';
 import { fakeExecutor } from '../support/fake-executor.ts';
 import { arrayRowsResult, databaseError, noRowsResult, rowsResult } from '../support/fake-pool.ts';
 import type { QueryHandler } from '../support/fake-pool.ts';
@@ -114,13 +115,23 @@ test('restricted execute_sql runs the array type lookup through restricted-mode 
 });
 
 test('execute_sql fails with the cancellation when the call is cancelled during the type lookup', async () => {
-  const { call } = await run(
-    handlerWith(() => {
-      throw new QueryCancelledError();
-    })
-  );
+  const { registry, fakes } = createTestRegistry(['a'], {
+    handler: handlerWith(() => {
+      const fake = fakes.get('a');
+      return fake ? fake.hang() : [noRowsResult];
+    }),
+  });
+  const controller = new AbortController();
 
-  await expect(call()).resolves.toContain('Query cancelled');
+  const call = registry.use('a', (driver) => executeSql(driver, SQL), { signal: controller.signal });
+  const settled = call.catch((error: unknown) => error);
+  await vi.waitFor(() => {
+    expect(fakes.get('a')?.queries.some((query) => isLookup(query.text))).toBe(true);
+  });
+  controller.abort();
+
+  await expect(settled).resolves.toBeInstanceOf(QueryCancelledError);
+  expect(fakes.get('a')?.cancel).toHaveBeenCalledOnce();
 });
 
 test('execute_sql keeps every column of a result with duplicate column names, renaming the later ones', async () => {

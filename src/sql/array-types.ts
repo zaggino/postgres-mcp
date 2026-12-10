@@ -2,7 +2,7 @@ import pg from 'pg';
 
 import * as cell from './cells.ts';
 import { SafeSqlDriver } from './safe-sql.ts';
-import type { DbConnPool, SqlExecutor, Table } from './sql-driver.ts';
+import type { DbConnPool, QueryExecutor, Table } from './sql-driver.ts';
 import { poolCacheKey } from './sql-driver.ts';
 import { arrayLiteralParser } from './type-parsers.ts';
 
@@ -29,9 +29,9 @@ WHERE a.typcategory = 'A' AND t.oid = ANY({})`;
 const SCALAR_OIDS = new Set<number>(Object.values(pg.types.builtins));
 
 // Array-ness per type OID per connection pool (see poolCacheKey).
-const caches = new WeakMap<DbConnPool | SqlExecutor, Map<number, ArrayType | null>>();
+const caches = new WeakMap<DbConnPool | QueryExecutor, Map<number, ArrayType | null>>();
 
-function cacheFor(executor: SqlExecutor): Map<number, ArrayType | null> {
+function cacheFor(executor: QueryExecutor): Map<number, ArrayType | null> {
   const key = poolCacheKey(executor);
   let cache = caches.get(key);
   if (!cache) {
@@ -41,7 +41,7 @@ function cacheFor(executor: SqlExecutor): Map<number, ArrayType | null> {
   return cache;
 }
 
-async function lookUp(executor: SqlExecutor, oids: readonly number[], cache: Map<number, ArrayType | null>) {
+async function lookUp(executor: QueryExecutor, oids: readonly number[], cache: Map<number, ArrayType | null>) {
   const rows = await SafeSqlDriver.executeParamQuery(executor, LOOKUP_SQL, [oids]);
   const found = new Map<number, ArrayType>();
   for (const row of rows) {
@@ -57,10 +57,10 @@ async function lookUp(executor: SqlExecutor, oids: readonly number[], cache: Map
 
 /**
  * Replaces the text cells of array columns that pg has no parser for (enum, composite, domain, box, lseg, ... arrays)
- * with the parsed array. Cells pg already parsed, and NULLs, stay as they are. It runs as `executeTable`'s transform,
- * inside the statement's transaction, so a failed lookup rolls the statement back and fails the call.
+ * with the parsed array. Cells pg already parsed, and NULLs, stay as they are. It runs inside execute_sql's
+ * transaction, so a failed lookup rolls the statement back and fails the call.
  */
-export async function decodeArrayColumns(table: Table, executor: SqlExecutor): Promise<Table> {
+export async function decodeArrayColumns(table: Table, executor: QueryExecutor): Promise<Table> {
   const textOids = new Set<number>();
   for (const [index, column] of table.columns.entries()) {
     if (!SCALAR_OIDS.has(column.typeOid) && table.rows.some((row) => typeof row[index] === 'string')) {

@@ -45,7 +45,12 @@ export function getSqlDriver(
   conn: DbConnPool,
   { signal, statementTimeoutSeconds, readOnly, trustedRoles }: SqlDriverFactoryOptions
 ): SqlExecutor {
-  const baseDriver = new SqlDriver({ conn, signal, statementTimeoutSeconds, readOnly });
+  const baseDriver = new SqlDriver({
+    conn,
+    signal,
+    statementTimeoutSeconds,
+    readOnly: readOnly === true || accessMode === AccessMode.RESTRICTED,
+  });
 
   if (accessMode === AccessMode.RESTRICTED) {
     return new SafeSqlDriver(baseDriver, trustedRoles);

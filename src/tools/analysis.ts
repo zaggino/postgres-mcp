@@ -3,6 +3,7 @@ import type { CallToolResult } from '@modelcontextprotocol/sdk/types.js';
 import type { ErrorResult } from '../artifacts.ts';
 import { ExplainPlanArtifact } from '../artifacts.ts';
 import { DatabaseHealthTool } from '../database-health/database-health.ts';
+import { errorMessage } from '../errors.ts';
 import { ExplainPlanTool } from '../explain/explain-plan.ts';
 import type { HypotheticalIndex } from '../explain/hypothetical-index.ts';
 import { checkHypotheticalIndexes } from '../explain/hypothetical-index.ts';
@@ -70,8 +71,23 @@ function uniqueColumnKeys(names: readonly string[]): string[] {
   });
 }
 
+/** A failure of the array decoding; the statement was rolled back. */
+class ResultProcessingError extends Error {
+  constructor(cause: unknown) {
+    super(`The statement was rolled back because processing its result failed: ${errorMessage(cause)}`, { cause });
+    this.name = 'ResultProcessingError';
+  }
+}
+
 export async function executeSql(sqlDriver: SqlExecutor, sql: string): Promise<CallToolResult> {
-  const { columns, rows } = await sqlDriver.executeTable(sql, false, { transform: decodeArrayColumns });
+  const { columns, rows } = await sqlDriver.transaction(async (tx) => {
+    const table = await tx.executeTable(sql);
+    try {
+      return await decodeArrayColumns(table, tx);
+    } catch (error) {
+      throw new ResultProcessingError(error);
+    }
+  });
   if (columns.length === 0) {
     return formatTextResponse('No results');
   }

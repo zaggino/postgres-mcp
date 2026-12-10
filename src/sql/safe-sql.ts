@@ -2,25 +2,18 @@ import type { Identifier } from './literal.ts';
 import { paramSqlToQuery } from './literal.ts';
 import { QueryValidator } from './query-validator.ts';
 import { shadowPrecheck } from './shadow-check.ts';
-import type { DbConnPool, QueryOptions, ResultSet, Row, SqlExecutor, Table, TableOptions } from './sql-driver.ts';
-import { QueryTimeoutError } from './sql-driver.ts';
+import type { DbConnPool, QueryExecutor, QueryOptions, ResultSet, Row, SqlExecutor, Table } from './sql-driver.ts';
 
 const SQL_COMMENT_PREFIX = '/* postgres-mcp */';
 
-/** The timeout error as upstream words it in restricted mode. */
-export class RestrictedQueryTimeoutError extends QueryTimeoutError {
-  constructor(seconds: number, options?: { cause?: unknown }) {
-    super(seconds, options);
-    this.message = `Query execution timed out after ${seconds} seconds in restricted mode. Consider simplifying your query or increasing the timeout.`;
-    this.name = 'RestrictedQueryTimeoutError';
-  }
-}
-
-export type { SqlExecutor } from './sql-driver.ts';
+export type { QueryExecutor, SqlExecutor } from './sql-driver.ts';
 export { poolCacheKey } from './sql-driver.ts';
 
+/** The session options of every restricted call, a one-shot query and a transaction alike. */
+const RESTRICTED_SESSION = { restrictedSession: true } as const;
+
 /** The rows of the last statement's result; empty when it returned no rows or no result set. */
-export async function queryRows(executor: SqlExecutor, query: string): Promise<Row[]> {
+export async function queryRows(executor: QueryExecutor, query: string): Promise<Row[]> {
   return (await executor.executeResultSet(query)).rows;
 }
 
@@ -30,46 +23,29 @@ function prefix(query: string): string {
 }
 
 /** Wraps an executor so only read-only, allowlisted SQL reaches the database. */
-export class SafeSqlDriver implements SqlExecutor {
-  readonly sqlDriver: SqlExecutor;
+class SafeQueryExecutor<E extends QueryExecutor = QueryExecutor> implements QueryExecutor {
+  protected readonly inner: E;
   /** Roles whose members' objects the precheck trusts like a superuser's (`shadowPrecheck`). */
-  readonly #trustedRoles: readonly string[];
+  protected readonly trustedRoles: readonly string[];
 
   get pool(): DbConnPool | undefined {
-    return this.sqlDriver.pool;
+    return this.inner.pool;
   }
 
-  constructor(sqlDriver: SqlExecutor, trustedRoles: readonly string[]) {
-    this.sqlDriver = sqlDriver;
-    this.#trustedRoles = trustedRoles;
+  constructor(inner: E, trustedRoles: readonly string[]) {
+    this.inner = inner;
+    this.trustedRoles = trustedRoles;
   }
 
-  // The read-only argument of both execute methods is accepted for interface compatibility but ignored:
-  // restricted mode always runs read-only.
-  async executeResultSet(
-    query: string,
-    params: readonly unknown[] | null = null,
-    _forceReadonly = true
-  ): Promise<ResultSet> {
+  async executeResultSet(query: string, params: readonly unknown[] | null = null): Promise<ResultSet> {
     return await this.#restricted(query, (prefixed, checkedOptions) =>
-      this.sqlDriver.executeResultSet(prefixed, params, true, checkedOptions)
+      this.inner.executeResultSet(prefixed, params, checkedOptions)
     );
   }
 
-  // The transform's own queries run through a SafeSqlDriver too, so they are validated and prefixed.
-  async executeTable(query: string, _forceReadonly = true, { transform }: TableOptions = {}): Promise<Table> {
+  async executeTable(query: string): Promise<Table> {
     return await this.#restricted(query, (prefixed, checkedOptions) =>
-      this.sqlDriver.executeTable(
-        prefixed,
-        true,
-        // The outer #restricted maps the timeout, so the nested SafeSqlDriver's errors need no mapping.
-        transform
-          ? {
-              ...checkedOptions,
-              transform: (table, executor) => transform(table, new SafeSqlDriver(executor, this.#trustedRoles)),
-            }
-          : checkedOptions
-      )
+      this.inner.executeTable(prefixed, checkedOptions)
     );
   }
 
@@ -78,18 +54,18 @@ export class SafeSqlDriver implements SqlExecutor {
     const validator = new QueryValidator();
     await validator.validate(query);
     const options: QueryOptions = {
-      restrictedSession: true,
-      precheck: shadowPrecheck(validator.names, this.#trustedRoles),
+      ...RESTRICTED_SESSION,
+      precheck: shadowPrecheck(validator.names, this.trustedRoles),
     };
     const prefixed = prefix(query);
-    try {
-      return await run(prefixed, options);
-    } catch (error) {
-      if (error instanceof QueryTimeoutError) {
-        throw new RestrictedQueryTimeoutError(error.seconds, { cause: error.cause });
-      }
-      throw error;
-    }
+    return await run(prefixed, options);
+  }
+}
+
+/** A SafeQueryExecutor that can also open a transaction, whose queries are validated and prefixed too. */
+export class SafeSqlDriver extends SafeQueryExecutor<SqlExecutor> implements SqlExecutor {
+  async transaction<R>(fn: (tx: QueryExecutor) => Promise<R>): Promise<R> {
+    return await this.inner.transaction((tx) => fn(new SafeQueryExecutor(tx, this.trustedRoles)), RESTRICTED_SESSION);
   }
 
   static sqlToQuery(sql: string | Identifier): string {
@@ -100,7 +76,11 @@ export class SafeSqlDriver implements SqlExecutor {
     return SafeSqlDriver.sqlToQuery(paramSqlToQuery(query, params));
   }
 
-  static executeParamQuery(sqlDriver: SqlExecutor, query: string, params?: readonly unknown[] | null): Promise<Row[]> {
+  static executeParamQuery(
+    sqlDriver: QueryExecutor,
+    query: string,
+    params?: readonly unknown[] | null
+  ): Promise<Row[]> {
     if (params && params.length > 0) {
       return queryRows(sqlDriver, SafeSqlDriver.paramSqlToQuery(query, params));
     }

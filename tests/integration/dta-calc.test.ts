@@ -10,9 +10,10 @@ import { IndexTuningResult } from '../../src/index/index-opt-base.ts';
 import { SqlBindParams } from '../../src/sql/bind-params.ts';
 import { CatalogColumns } from '../../src/sql/catalog-columns.ts';
 import * as cell from '../../src/sql/cells.ts';
-import { SafeSqlDriver, queryRows } from '../../src/sql/safe-sql.ts';
+import { queryRows } from '../../src/sql/safe-sql.ts';
 import { SqlDriver } from '../../src/sql/sql-driver.ts';
 import { describeWithPostgres } from '../support/postgres.ts';
+import { restrictedDriver } from '../support/restricted.ts';
 
 interface WorkloadQuery {
   calls: number;
@@ -1225,7 +1226,7 @@ describeWithPostgres('database tuning advisor', (postgres) => {
       );
 
       const unrestricted = await new DatabaseTuningAdvisor(sqlDriver).getTableSize('"Size Test"');
-      const restricted = await new DatabaseTuningAdvisor(new SafeSqlDriver(sqlDriver, [])).getTableSize('"Size Test"');
+      const restricted = await new DatabaseTuningAdvisor(restrictedDriver(sqlDriver)).getTableSize('"Size Test"');
 
       expect(expected).toBeGreaterThan(0);
       expect(unrestricted).toBe(expected);
@@ -1248,7 +1249,7 @@ describeWithPostgres('database tuning advisor', (postgres) => {
       const sql = 'SELECT name FROM cc_users JOIN cc_orders ON cc_users.id = cc_orders.user_id WHERE total > 10';
       const expected = { cc_users: ['id', 'name'], cc_orders: ['total', 'user_id'] };
 
-      for (const driver of [sqlDriver, new SafeSqlDriver(sqlDriver, [])]) {
+      for (const driver of [sqlDriver, restrictedDriver(sqlDriver)]) {
         const columns = await new SqlBindParams(driver, new CatalogColumns(driver)).extractColumns(sql);
         expect(Object.fromEntries([...columns].map(([table, cols]) => [table, [...cols].sort()]))).toEqual(expected);
       }
@@ -1267,7 +1268,7 @@ describeWithPostgres('database tuning advisor', (postgres) => {
     try {
       const sql = 'SELECT dta_q.items.z FROM dta_q.items WHERE dta_q.items.y = 5 AND id = 1';
 
-      for (const driver of [sqlDriver, new SafeSqlDriver(sqlDriver, [])]) {
+      for (const driver of [sqlDriver, restrictedDriver(sqlDriver)]) {
         const columns = await new SqlBindParams(driver, new CatalogColumns(driver)).extractColumns(sql);
         expect(Object.fromEntries([...columns].map(([table, cols]) => [table, [...cols].sort()]))).toEqual({
           'dta_q.items': ['id', 'y', 'z'],
@@ -1296,7 +1297,7 @@ describeWithPostgres('database tuning advisor', (postgres) => {
     try {
       const queries = ['SELECT id, note FROM dta_s2."Items" WHERE y = $1'];
 
-      for (const driver of [sqlDriver, new SafeSqlDriver(sqlDriver, [])]) {
+      for (const driver of [sqlDriver, restrictedDriver(sqlDriver)]) {
         await queryRows(sqlDriver, 'SELECT hypopg_reset()');
         const dta = new DatabaseTuningAdvisor(driver, { budgetMb: 100, maxRuntimeSeconds: 120, maxIndexWidth: 3 });
         const session = await dta.analyzeWorkload({ queryList: queries, minCalls: 1, minAvgTimeMs: 0 });
@@ -1322,7 +1323,7 @@ describeWithPostgres('database tuning advisor', (postgres) => {
     try {
       const queries = ['SELECT id, note FROM dta_mixed WHERE "OrderDate" = $1'];
 
-      for (const driver of [sqlDriver, new SafeSqlDriver(sqlDriver, [])]) {
+      for (const driver of [sqlDriver, restrictedDriver(sqlDriver)]) {
         await queryRows(sqlDriver, 'SELECT hypopg_reset()');
         const dta = new DatabaseTuningAdvisor(driver, { budgetMb: 100, maxRuntimeSeconds: 120, maxIndexWidth: 3 });
         const session = await dta.analyzeWorkload({ queryList: queries, minCalls: 1, minAvgTimeMs: 0 });
@@ -1358,7 +1359,7 @@ describeWithPostgres('database tuning advisor', (postgres) => {
     url.password = 'dta_limited_pw';
     const limited = new SqlDriver({ engineUrl: url.toString() });
     try {
-      for (const driver of [limited, new SafeSqlDriver(limited, [])]) {
+      for (const driver of [limited, restrictedDriver(limited)]) {
         const dta = new DatabaseTuningAdvisor(driver, { budgetMb: 100, maxRuntimeSeconds: 120, maxIndexWidth: 3 });
         const session = await dta.analyzeWorkload({
           queryList: ['SELECT id FROM dta_pub.items WHERE y = $1'],

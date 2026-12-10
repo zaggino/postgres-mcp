@@ -1,8 +1,8 @@
 import pg from 'pg';
 import { vi } from 'vitest';
 
-import type { SqlExecutor } from '../../src/sql/safe-sql.ts';
-import type { QueryOptions, ResultSet, Row, Table, TableOptions } from '../../src/sql/sql-driver.ts';
+import type { QueryExecutor, SqlExecutor } from '../../src/sql/safe-sql.ts';
+import type { QueryOptions, ResultSet, Row, Table } from '../../src/sql/sql-driver.ts';
 
 /** Rows, a full result set (to express columns with zero rows), or `undefined` for a statement with no result set. */
 export type FakeResult = Row[] | ResultSet | undefined;
@@ -25,26 +25,24 @@ export function sentQueries(executeResultSet: {
   return executeResultSet.mock.calls.map(([query]) => query);
 }
 
-/** An executor whose `executeResultSet` and `executeTable` are spies answering through `handler`. */
+/**
+ * An executor whose `executeResultSet` and `executeTable` are spies answering through `handler`. Its `transaction` runs
+ * the body on the same executor and is not a spy.
+ */
 export function fakeExecutor(handler: RowHandler) {
   const executeResultSet = vi.fn(
-    async (
-      query: string,
-      params?: readonly unknown[] | null,
-      _forceReadonly?: boolean,
-      _options?: QueryOptions
-    ): Promise<ResultSet> => toResultSet(await handler(query, params))
+    async (query: string, params?: readonly unknown[] | null, _options?: QueryOptions): Promise<ResultSet> =>
+      toResultSet(await handler(query, params))
   );
-  const executeTable = vi.fn(
-    async (query: string, _forceReadonly?: boolean, options?: TableOptions): Promise<Table> => {
-      const { columns, rows } = toResultSet(await handler(query, null));
-      const table = {
-        columns: columns.map((name) => ({ name, typeOid: pg.types.builtins.TEXT })),
-        rows: rows.map((row) => columns.map((name) => row[name])),
-      };
-      return options?.transform ? await options.transform(table, executor) : table;
-    }
-  );
-  const executor = { executeResultSet, executeTable } satisfies SqlExecutor;
+  const executeTable = vi.fn(async (query: string, _options?: QueryOptions): Promise<Table> => {
+    const { columns, rows } = toResultSet(await handler(query, null));
+    return {
+      columns: columns.map((name) => ({ name, typeOid: pg.types.builtins.TEXT })),
+      rows: rows.map((row) => columns.map((name) => row[name])),
+    };
+  });
+  // A Mock would lose the generic signature of `transaction`.
+  const transaction = async <R>(fn: (tx: QueryExecutor) => Promise<R>): Promise<R> => await fn(executor);
+  const executor = { executeResultSet, executeTable, transaction } satisfies SqlExecutor;
   return executor;
 }

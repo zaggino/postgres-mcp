@@ -197,6 +197,20 @@ describe('config file', () => {
     ]);
   });
 
+  it.each([
+    ['postgresql://u:p@h', 'postgresql://u:p@h:5432/postgres', 'h:5432'],
+    ['postgresql://u:p@h:6543/', 'postgresql://u:p@h:6543/postgres', 'h:6543'],
+    ['postgresql://u:p@h:6543/other', 'postgresql://u:p@h:6543/other', 'h:6543'],
+    ['postgresql://u:p@h?port=6543', 'postgresql://u:p@h:5432/postgres?port=6543', 'h:6543'],
+    [
+      'postgresql://u:secret@db.example:5433/postgres?sslpassword=x',
+      'postgresql://u:secret@db.example:5433/postgres?sslpassword=x',
+      'db.example:5433',
+    ],
+  ])('resolves server uri %s to %s, labelled by host and port only', (raw, uri, label) => {
+    expect(withConfig({ servers: [{ uri: raw }] }).servers[0]?.uri).toEqual({ uri, label });
+  });
+
   it('reports an unset variable in a server uri on the server instead of throwing', () => {
     const result = withConfig({ servers: [{ uri: '${MISSING}' }] });
     expect(result.servers[0]?.uri).toEqual({ error: 'environment variable MISSING is not set', label: '' });

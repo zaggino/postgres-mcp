@@ -1,6 +1,5 @@
 import { expect, it as test } from 'vitest';
 
-import { resolveServerUri } from '../../src/database-registry.ts';
 import { createServer } from '../../src/server.ts';
 import { AccessMode } from '../../src/sql/driver-factory.ts';
 import { connectClient } from '../support/mcp-client.ts';
@@ -56,7 +55,7 @@ test('the instructions state a non-default statement timeout', async () => {
 
 test('the instructions mention discovered-name prefixes only when a server has a prefix', async () => {
   const server = (prefix: string) => ({
-    uri: resolveServerUri('postgresql://u:p@h/postgres'),
+    uri: { uri: 'postgresql://u:p@h:5432/postgres', label: 'h:5432' },
     prefix,
     include: ['*'],
     exclude: [],

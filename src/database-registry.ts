@@ -20,8 +20,8 @@ export interface ExplicitDatabase {
 }
 
 /**
- * A server URI as discovery uses it (`resolveServerUri`). The label is only host and port, so user names and query
- * parameters stay out of tool output; it is empty when the URI cannot be parsed.
+ * A server URI as discovery connects with it, resolved by `src/config.ts`. The label is only host and port, so user
+ * names and query parameters stay out of tool output; it is empty when the URI cannot be parsed.
  */
 export type ResolvedServer = UriSpec & { label: string };
 
@@ -77,36 +77,8 @@ export interface RegistryListing {
 /** A database that cannot be used: unknown, misconfigured, ambiguous, or its driver cannot be created. */
 export class DatabaseAccessError extends UsageError {}
 
-const NOT_A_POSTGRES_URL = 'Server uri must be a postgres:// or postgresql:// URL';
-
-const DEFAULT_PORT = '5432';
-const DEFAULT_DATABASE = 'postgres';
 const DISCOVERY_QUERY = 'SELECT datname FROM pg_database WHERE datallowconn AND NOT datistemplate ORDER BY datname';
-const POSTGRES_PROTOCOLS = new Set(['postgres:', 'postgresql:']);
 const REGEX_METACHARACTERS = /[.+^${}()|[\]\\]/gu;
-
-/**
- * A missing port becomes 5432 and a missing database `postgres`, instead of what pg would pick (`PGPORT`, and
- * `PGDATABASE` or the user name), so a bare `postgresql://user:password@host` works. A `port` query parameter is the
- * port pg uses, so the label takes it over the URL's own.
- */
-export function resolveServerUri(uri: string): ResolvedServer {
-  let url: URL;
-  try {
-    url = new URL(uri);
-  } catch {
-    return { error: NOT_A_POSTGRES_URL, label: '' };
-  }
-  if (!POSTGRES_PROTOCOLS.has(url.protocol)) {
-    return { error: NOT_A_POSTGRES_URL, label: url.host };
-  }
-  url.port ||= DEFAULT_PORT;
-  if (url.pathname === '' || url.pathname === '/') {
-    url.pathname = `/${DEFAULT_DATABASE}`;
-  }
-  const label = url.hostname ? `${url.hostname}:${url.searchParams.get('port') ?? url.port}` : '';
-  return { uri: url.toString(), label };
-}
 
 /**
  * The URI of a discovered database. pg decodes the URL path with `decodeURI`, which leaves `%2F`, `%3F`, `%23`
@@ -260,13 +232,13 @@ class IdlePool {
 
 interface SourceState {
   source: DiscoverySource;
-  /** The URI discovery connects with and its pool; null when the server URI is unusable. */
-  target: { uri: string; pool: IdlePool } | null;
+  /** The pool discovery connects through; null when the server URI is unusable. */
+  pool: IdlePool | null;
   /** Whether a discovered database name passes the source's include and exclude globs. */
   matches: (datname: string) => boolean;
   /** Discovered database name to its URI (or why it cannot be used), from the last successful run. */
   found: Map<string, UriSpec>;
-  /** Why the last discovery run failed; for a source without a target, why its URI is unusable, which never clears. */
+  /** Why the last discovery run failed; for a source without a pool, why its URI is unusable, which never clears. */
   error: string | null;
 }
 
@@ -319,10 +291,7 @@ export class DatabaseRegistry {
     this.#explicit = options.databases;
     this.#sources = options.servers.map((source): SourceState => ({
       source,
-      target:
-        'uri' in source.uri
-          ? { uri: source.uri.uri, pool: new IdlePool(source.uri.uri, this.#poolFactory, this.#idleMinutes) }
-          : null,
+      pool: 'uri' in source.uri ? new IdlePool(source.uri.uri, this.#poolFactory, this.#idleMinutes) : null,
       matches: createMatcher(source),
       found: new Map(),
       error: 'error' in source.uri ? source.uri.error : null,
@@ -441,7 +410,7 @@ export class DatabaseRegistry {
     const pools = [
       ...this.#pools.values(),
       ...this.#retired,
-      ...this.#sources.flatMap(({ target }) => (target ? [target.pool] : [])),
+      ...this.#sources.flatMap(({ pool }) => (pool ? [pool] : [])),
     ];
     await Promise.all(pools.map((pool) => pool.close()));
   }
@@ -517,11 +486,11 @@ export class DatabaseRegistry {
   }
 
   async #discoverSource(state: SourceState, signal: AbortSignal): Promise<void> {
-    const { source, target } = state;
-    if (!target) {
+    const { source, pool } = state;
+    if (!pool) {
       return;
     }
-    const { uri: serverUri, pool } = target;
+    const serverUri = pool.uri;
 
     try {
       const rows = await pool.use((conn) =>

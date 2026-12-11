@@ -9,7 +9,7 @@ import { CatalogColumns } from '../sql/catalog-columns.ts';
 import * as cell from '../sql/cells.ts';
 import { TableAliasVisitor } from '../sql/column-collector.ts';
 import { readPgStatStatements, requireHypopg } from '../sql/extension-utils.ts';
-import { IndexDefinition, uniqueIndexes } from '../sql/index-definition.ts';
+import { IndexDefinition } from '../sql/index-definition.ts';
 import { AstNode, parseSql } from '../sql/pg-ast.ts';
 import type { SqlExecutor } from '../sql/safe-sql.ts';
 import { SafeSqlDriver, queryRows } from '../sql/safe-sql.ts';
@@ -336,8 +336,7 @@ export abstract class IndexTuningBase {
     weightedWorkload: readonly QueryWeight[],
     indexes: readonly IndexDefinition[]
   ): Promise<number> {
-    const unique = uniqueIndexes(indexes);
-    const cacheKey = configurationKey(unique);
+    const cacheKey = configurationKey(indexes);
     const cached = this.costCache.get(cacheKey);
     if (cached !== undefined) {
       return cached;
@@ -349,7 +348,7 @@ export abstract class IndexTuningBase {
 
     let totalCost = 0;
     for (const { query: queryText, weight } of weightedWorkload) {
-      const planData = await this.getExplainPlanWithIndexes(queryText, unique);
+      const planData = await this.getExplainPlanWithIndexes(queryText, indexes);
       totalCost += IndexTuningBase.extractCostFromJsonPlan(planData) * weight;
     }
 

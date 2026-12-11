@@ -154,3 +154,15 @@ Add the retirement and listing cases to `tests/unit/database-registry.test.ts` a
 ## 2026-12-11 · Minor · Bug · The plan diff miscounts index scans
 
 `diffPlanTrees` in `src/artifacts.ts` counts index scans by looking for the substring `Index Scan` in each formatted plan line. An `Index Only Scan` does not match, and a `Bitmap Index Scan` does. So the "new index scans used" line in the `explain_query` comparison and the advisor's `explain_plan_diff` misses index-only scans and can report a bitmap scan as an index scan. Count by `PlanNode.nodeType` instead.
+
+## 2026-12-11 · Minor · Refactor · The index advisor carries raw EXPLAIN JSON instead of plan trees
+
+`ExplainPlanTool.generateExplainPlanWithHypotheticalIndexes` (`src/explain/explain-plan.ts`) returns the first EXPLAIN element as `unknown`, without the object check `runExplainQuery` makes. The advisor then validates it again in several places: `isEmptyPlan`, the `isJsonObject` copy in `getExplainPlanWithIndexes`, and `extractCostFromJsonPlan` in `src/index/index-opt-base.ts`, plus `ExplainPlanArtifact.formatPlanSummary` and `createPlanDiff` in `src/artifacts.ts`, which re-parse it inside `try`/`catch` and return `null`. Return a parsed `PlanNode` (or `null`) from one checked helper shared with `runExplainQuery`, and cache trees. Cost then becomes `totalCost`, and the advisor's before, after and diff plan text can use `formatPlanNode` and `diffPlanTrees` directly, the same comparison `HypotheticalPlanComparison` gives `explain_query`. Decide whether a non-numeric `Total Cost` still throws or becomes an infinite cost.
+
+## 2026-12-11 · Minor · Refactor · Advisor helpers take an index candidate where an index definition is enough
+
+`indexExists` and `filterCandidatesByQueryConditions` in `src/index/dta-calc.ts` take an `IndexCandidate` and only read `candidate.index`, and `estimateIndexSize` is called as `estimateIndexSize(c.index.table, c.index.columns)` in `dta-calc.ts` and `index-opt-base.ts`. Make them take an `IndexDefinition`, so only code that reads `potentialProblematicReason` handles candidates.
+
+## 2026-12-11 · Minor · Tests · No test for a failing current plan in the explain_query comparison
+
+`explainWithHypotheticalIndexes` in `src/explain/explain-plan.ts` returns the current plan's error, prefixed `Current plan:`, before it creates any hypothetical index. No unit test covers it. Add one to `tests/unit/explain/explain-plan.test.ts` where the plain EXPLAIN returns no rows, asserting the `Current plan:` error and that no `hypopg_create_index` query was sent.

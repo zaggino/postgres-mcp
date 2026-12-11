@@ -6,7 +6,6 @@ import { CatalogColumns } from '../sql/catalog-columns.ts';
 import * as cell from '../sql/cells.ts';
 import { getPostgresVersion } from '../sql/extension-utils.ts';
 import type { IndexDefinition } from '../sql/index-definition.ts';
-import { uniqueIndexes } from '../sql/index-definition.ts';
 import type { SqlExecutor } from '../sql/safe-sql.ts';
 import { SafeSqlDriver, queryRows } from '../sql/safe-sql.ts';
 import type { Row } from '../sql/sql-driver.ts';
@@ -42,15 +41,12 @@ const GENERIC_PLAN_MIN_VERSION = 16;
 
 interface ExplainOptions {
   readonly analyze?: boolean;
-  readonly genericPlan: boolean;
+  readonly genericPlan?: boolean;
   readonly hypotheticalIndexes?: readonly IndexDefinition[];
 }
 
 /** The EXPLAIN statement, preceded by one `hypopg_create_index` call per hypothetical index. */
-function explainStatement(
-  query: string,
-  { analyze = false, genericPlan, hypotheticalIndexes = [] }: ExplainOptions
-): string {
+function explainStatement(query: string, { analyze, genericPlan, hypotheticalIndexes = [] }: ExplainOptions): string {
   const options = ['FORMAT JSON'];
   if (analyze) {
     options.push('ANALYZE');
@@ -61,7 +57,7 @@ function explainStatement(
   if (hypotheticalIndexes.length > 0) {
     options.push('COSTS TRUE');
   }
-  const indexes = uniqueIndexes(hypotheticalIndexes);
+  const indexes = [...new Map(hypotheticalIndexes.map((idx) => [idx.key, idx])).values()];
   // The driver resets the session after the call, which drops these hypothetical indexes.
   const createIndexes = SafeSqlDriver.paramSqlToQuery(
     'SELECT hypopg_create_index({});'.repeat(indexes.length),
@@ -172,7 +168,7 @@ export class ExplainPlanTool {
     queryText: string,
     indexes: readonly IndexDefinition[]
   ): Promise<unknown> {
-    const planData = await this.explainJson(queryText, { genericPlan: false, hypotheticalIndexes: indexes });
+    const planData = await this.explainJson(queryText, { hypotheticalIndexes: indexes });
     return Array.isArray(planData) ? (planData[0] as unknown) : undefined;
   }
 

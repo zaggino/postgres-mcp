@@ -136,7 +136,9 @@ export class PlanNode {
 
 /** The ` on <table> using <index>` part of a node's line, for the parts the node has. */
 function nodeTarget(node: PlanNode): string {
-  return (node.relationName ? ` on ${node.relationName}` : '') + (node.indexName ? ` using ${node.indexName}` : '');
+  const on = node.relationName ? ` on ${node.relationName}` : '';
+  const using = node.indexName ? ` using ${node.indexName}` : '';
+  return on + using;
 }
 
 function formatPlanNode(node: PlanNode, level = 0): string {
@@ -175,7 +177,8 @@ function formatPlanNode(node: PlanNode, level = 0): string {
 }
 
 function extractNodeTypes(node: PlanNode, level = 0, result: string[] = []): string[] {
-  result.push(`${'  '.repeat(level)}→ ${node.nodeType}${nodeTarget(node)}`);
+  const indent = '  '.repeat(level);
+  result.push(`${indent}→ ${node.nodeType}${nodeTarget(node)}`);
   for (const child of node.children) {
     extractNodeTypes(child, level + 1, result);
   }

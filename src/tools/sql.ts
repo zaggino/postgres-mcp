@@ -1,8 +1,8 @@
 import type { CallToolResult } from '@modelcontextprotocol/sdk/types.js';
 import { z } from 'zod';
 
-import type { ErrorResult } from '../artifacts.ts';
-import { ExplainPlanArtifact } from '../artifacts.ts';
+import type { ExplainPlanArtifact, HypotheticalPlanComparison } from '../artifacts.ts';
+import { ErrorResult } from '../artifacts.ts';
 import { errorMessage } from '../errors.ts';
 import { ExplainPlanTool } from '../explain/explain-plan.ts';
 import { checkHypotheticalIndexes, INDEX_METHODS } from '../explain/hypothetical-index.ts';
@@ -15,7 +15,7 @@ import type { ToolArgs } from './define.ts';
 import { DatabaseTool } from './define.ts';
 import { formatError, formatTextResponse } from './result.ts';
 
-const HYPOTHETICAL_INDEXES_DESCRIPTION = `Hypothetical indexes to simulate, e.g. [{"table": "users", "columns": ["email"]}, {"table": "orders", "columns": ["user_id", "created_at"], "using": "btree"}]. Omit, or pass an empty list or null, for none.`;
+const HYPOTHETICAL_INDEXES_DESCRIPTION = `Hypothetical indexes to simulate, e.g. [{"table": "users", "columns": ["email"]}, {"table": "orders", "columns": ["user_id", "created_at"], "using": "btree"}]. The result shows the current plan, the plan with these indexes, and the difference. Omit, or pass an empty list or null, for none.`;
 
 const hypotheticalIndexSchema = z.strictObject({
   table: z.string().min(1).describe("Table to add the index to, e.g. 'users'"),
@@ -54,7 +54,7 @@ async function explainQuery(
 ): Promise<CallToolResult> {
   const hypotheticalIndexes = hypothetical_indexes ?? [];
   const explainTool = new ExplainPlanTool(sqlDriver);
-  let result: ExplainPlanArtifact | ErrorResult;
+  let result: ExplainPlanArtifact | HypotheticalPlanComparison | ErrorResult;
 
   // If hypothetical indexes are specified, check for HypoPG extension
   if (hypotheticalIndexes.length > 0) {
@@ -70,16 +70,16 @@ async function explainQuery(
     result = await explainTool.explain(sql);
   }
 
-  if (result instanceof ExplainPlanArtifact) {
-    return formatTextResponse(result.toText());
+  if (result instanceof ErrorResult) {
+    return formatError(result);
   }
-  return formatError(result);
+  return formatTextResponse(result.toText());
 }
 
 export const explainQueryTool = DatabaseTool.text({
   name: 'explain_query',
   description:
-    'Explains the execution plan for a SQL query, showing how the database will execute it and provides detailed cost estimates.',
+    'Explains the execution plan for a SQL query, showing how the database will execute it and provides detailed cost estimates. With hypothetical indexes, it shows the current plan, the plan with those indexes, and what changed between them.',
   inputSchema: explainQueryInput,
   annotations: { title: 'Explain Query', readOnlyHint: true },
   errorLog: 'Error explaining query',

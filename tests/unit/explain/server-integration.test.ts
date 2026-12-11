@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, expect, it as test, vi } from 'vitest';
 
-import { ExplainPlanArtifact } from '../../../src/artifacts.ts';
+import { ExplainPlanArtifact, HypotheticalPlanComparison } from '../../../src/artifacts.ts';
 import type { RegistryOptions } from '../../../src/database-registry.ts';
 import { createServer } from '../../../src/server.ts';
 import { IndexDefinition } from '../../../src/sql/index-definition.ts';
@@ -82,7 +82,7 @@ test('explain_query with analyze=true returns the plan with execution time', asy
 
 test('explain_query with hypothetical indexes explains with them when hypopg is installed', async () => {
   useDriver(fakeExecutor(() => [{ extversion: '1.0' }]));
-  explainTool.explainWithHypotheticalIndexes.mockResolvedValue(artifact());
+  explainTool.explainWithHypotheticalIndexes.mockResolvedValue(new HypotheticalPlanComparison(artifact(), artifact()));
   const indexes = [{ table: 'users', columns: ['email'] }];
 
   const text = await explainQuery({
@@ -90,7 +90,8 @@ test('explain_query with hypothetical indexes explains with them when hypopg is 
     hypothetical_indexes: indexes,
   });
 
-  expect(text).toContain('Seq Scan');
+  expect(text).toContain('Current plan:');
+  expect(text).toContain('Plan with hypothetical indexes:');
   expect(explainTool.explainWithHypotheticalIndexes).toHaveBeenCalledWith(
     "SELECT * FROM users WHERE email = 'test@example.com'",
     [IndexDefinition.fromElements('users', ['email'], 'btree')]

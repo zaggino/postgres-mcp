@@ -49,24 +49,6 @@ export async function getPostgresVersion(sqlDriver: SqlExecutor): Promise<number
   return version;
 }
 
-/** Returns `[meetsRequirement, message]`. */
-export async function checkPostgresVersionRequirement(
-  sqlDriver: SqlExecutor,
-  minVersion: number,
-  featureName: string
-): Promise<[boolean, string]> {
-  const pgVersion = await getPostgresVersion(sqlDriver);
-
-  if (pgVersion >= minVersion) {
-    return [true, `PostgreSQL version ${pgVersion} meets the requirement for ${featureName}`];
-  }
-
-  return [
-    false,
-    `This feature (${featureName}) requires PostgreSQL ${minVersion} or later. Your current version is PostgreSQL ${pgVersion}.`,
-  ];
-}
-
 function installedMessage(name: string, version: string, messageType: MessageType): string {
   return messageType === 'markdown'
     ? `The **${name}** extension (version ${version}) is already installed.`

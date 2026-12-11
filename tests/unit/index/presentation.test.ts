@@ -2,11 +2,8 @@ import { beforeAll, expect, test, vi } from 'vitest';
 
 import { advisorResultSchema } from '../../../src/index/advisor-result.ts';
 import { DatabaseTuningAdvisor } from '../../../src/index/dta-calc.ts';
-import {
-  IndexRecommendation,
-  IndexRecommendationAnalysis,
-  IndexTuningResult,
-} from '../../../src/index/index-opt-base.ts';
+import type { IndexCandidate } from '../../../src/index/index-opt-base.ts';
+import { indexCandidate, IndexTuningResult } from '../../../src/index/index-opt-base.ts';
 import { TextPresentation } from '../../../src/index/presentation.ts';
 import { loadParser } from '../../../src/sql/pg-ast.ts';
 import { fakeExecutor } from '../../support/fake-executor.ts';
@@ -16,22 +13,26 @@ beforeAll(async () => {
 });
 
 /** A presentation whose advisor recommends one index, with the given costs and problem reason. */
-function presentationWithRecommendation(baseCost: number, newCost: number, reason: string | null): TextPresentation {
+function presentationWithRecommendation(
+  baseCost: number,
+  newCost: number,
+  reason: IndexCandidate['potentialProblematicReason']
+): TextPresentation {
   const driver = fakeExecutor(() => []);
   const tuning = new DatabaseTuningAdvisor(driver);
-  const recommendation = new IndexRecommendation('public.t', ['a'], 'btree', 8192, reason);
   vi.spyOn(tuning, 'analyzeWorkload').mockImplementation(() => {
     const session = new IndexTuningResult(10);
     session.recommendations = [
-      new IndexRecommendationAnalysis({
-        definition: recommendation.definition,
-        indexRecommendation: recommendation,
+      {
+        ...indexCandidate('public.t', ['a']),
+        potentialProblematicReason: reason,
+        estimatedSizeBytes: 8192,
         individualBaseCost: baseCost,
         individualRecommendationCost: newCost,
         progressiveBaseCost: baseCost,
         progressiveRecommendationCost: newCost,
         queries: ['SELECT * FROM t WHERE a = 1'],
-      }),
+      },
     ];
     return Promise.resolve(session);
   });
@@ -59,6 +60,12 @@ test('a recommendation reports raw numbers, the size in bytes and a long text wa
   expect(parsed.query_impact[0]).toMatchObject({ base_cost: 100, new_cost: 25, improvement_multiple: 4 });
   expect(parsed.query_impact[0]?.before_explain_plan).toMatch(/^→ Seq Scan/u);
   expect(parsed.query_impact[0]?.after_explain_plan).toMatch(/^→ Index Scan/u);
+});
+
+test('a recommendation without a problem reason has no warning', async () => {
+  const result = await presentationWithRecommendation(100, 25, null).analyzeQueries(['SELECT 1'], 10_000);
+
+  expect(result.recommendations[0]).not.toHaveProperty('warning');
 });
 
 test('a cost that is not finite is reported as null', async () => {
@@ -95,16 +102,6 @@ test('a zero base cost has no improvement multiple', async () => {
   const result = await presentationWithRecommendation(0, 25, null).analyzeQueries(['SELECT 1'], 10_000);
 
   expect(result.summary).toMatchObject({ base_cost: 0, new_cost: 25, improvement_multiple: null });
-});
-
-test('a recommendation without a problem reason has no warning, and another reason gets the generic warning', async () => {
-  const plain = await presentationWithRecommendation(100, 25, null).analyzeQueries(['SELECT 1'], 10_000);
-  const wide = await presentationWithRecommendation(100, 25, 'wide').analyzeQueries(['SELECT 1'], 10_000);
-
-  expect(plain.recommendations[0]).not.toHaveProperty('warning');
-  expect(wide.recommendations[0]?.warning).toBe(
-    'This index is potentially problematic because it includes a wide column.'
-  );
 });
 
 test('a plan that cannot be read is reported as null plan text', async () => {

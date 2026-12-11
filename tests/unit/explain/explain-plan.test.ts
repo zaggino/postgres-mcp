@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
-import { ErrorResult, ExplainPlanArtifact } from '../../../src/artifacts.ts';
+import { ErrorResult, ExplainPlanArtifact, HypotheticalPlanComparison } from '../../../src/artifacts.ts';
 import { ExplainPlanTool } from '../../../src/explain/explain-plan.ts';
 import { parseJsonLossless } from '../../../src/json.ts';
 import { resetPostgresVersionCache } from '../../../src/sql/extension-utils.ts';
@@ -9,13 +9,14 @@ import type { SqlExecutor } from '../../../src/sql/safe-sql.ts';
 import type { ResultSet, Row } from '../../../src/sql/sql-driver.ts';
 import { fakeExecutor, sentQueries } from '../../support/fake-executor.ts';
 
-const bindParams = vi.hoisted(() => ({ replacement: '' }));
+/** `{n}` in the replacement becomes the number of the replacement call, so each sampling gives different text. */
+const bindParams = vi.hoisted(() => ({ replacement: '', calls: 0 }));
 
 vi.mock('../../../src/sql/bind-params.ts', () => ({
   SqlBindParams: class {
-    readonly replacement = bindParams.replacement;
     replaceParameters(): Promise<string> {
-      return Promise.resolve(this.replacement);
+      bindParams.calls += 1;
+      return Promise.resolve(bindParams.replacement.replace('{n}', String(bindParams.calls)));
     }
   },
 }));
@@ -61,6 +62,7 @@ const analyzedPlan = {
 
 beforeEach(() => {
   resetPostgresVersionCache();
+  bindParams.calls = 0;
 });
 
 describe(ExplainPlanTool, () => {
@@ -205,7 +207,7 @@ describe(ExplainPlanTool, () => {
     const result = await new ExplainPlanTool(driver).explain('SELECT * FROM users');
 
     expect(result).toBeInstanceOf(ErrorResult);
-    expect(result).toHaveProperty('value', expect.stringContaining('Expected list'));
+    expect(result).toHaveProperty('value', expect.stringContaining('Expected a JSON array'));
   });
 
   it('reports no results when EXPLAIN returns no rows', async () => {
@@ -230,14 +232,36 @@ describe(ExplainPlanTool, () => {
 
   it('reports a missing plan when EXPLAIN with hypothetical indexes returns none', async () => {
     const { driver, executeResultSet } = createDriver();
-    executeResultSet.mockResolvedValue(cell({ 'QUERY PLAN': [] }));
+    executeResultSet.mockImplementation((query) =>
+      Promise.resolve(cell({ 'QUERY PLAN': query.includes('hypopg_create_index') ? [] : [seqScanPlan] }))
+    );
 
     const result = await new ExplainPlanTool(driver).explainWithHypotheticalIndexes('SELECT * FROM users', [
       IndexDefinition.fromElements('users', ['name']),
     ]);
 
     expect(result).toBeInstanceOf(ErrorResult);
-    expect(result).toHaveProperty('value', 'Failed to generate a valid explain plan with the hypothetical indexes');
+    expect(result).toHaveProperty('value', 'Plan with hypothetical indexes: No results returned from EXPLAIN');
+  });
+
+  it('samples bind variables once, so the current and the hypothetical plan explain the same query', async () => {
+    bindParams.replacement = "SELECT * FROM users WHERE name LIKE 'sample{n}'";
+    const { driver, executeResultSet } = createDriver();
+    executeResultSet.mockImplementation((query) =>
+      Promise.resolve(
+        query.includes('EXPLAIN') ? cell({ 'QUERY PLAN': [seqScanPlan] }) : cell({ server_version_num: '160000' })
+      )
+    );
+
+    const result = await new ExplainPlanTool(driver).explainWithHypotheticalIndexes(
+      'SELECT * FROM users WHERE name LIKE $1',
+      [IndexDefinition.fromElements('users', ['name'])]
+    );
+
+    expect(result).toBeInstanceOf(HypotheticalPlanComparison);
+    const explains = sentQueries(executeResultSet).filter((q) => q.includes('EXPLAIN'));
+    expect(explains).toHaveLength(2);
+    expect(explains.every((q) => q.endsWith("LIKE 'sample1'"))).toBe(true);
   });
 
   it('replaces bind variables for LIKE queries even on PostgreSQL 16', async () => {
@@ -256,9 +280,7 @@ describe(ExplainPlanTool, () => {
     const result = await new ExplainPlanTool(driver).explain('SELECT * FROM users WHERE name LIKE $1');
 
     expect(result).toBeInstanceOf(ExplainPlanArtifact);
-    const sent = sentQueries(executeResultSet);
-    expect(sent.some((q) => q.includes('server_version_num'))).toBe(true);
-    const explainCall = sent.find((q) => q.includes('EXPLAIN'));
+    const explainCall = sentQueries(executeResultSet).find((q) => q.includes('EXPLAIN'));
     expect(explainCall).toBeDefined();
     expect(explainCall).not.toContain('GENERIC_PLAN');
     expect(explainCall).toContain("LIKE '%John%'");
@@ -296,13 +318,54 @@ describe(ExplainPlanTool, () => {
       IndexDefinition.fromElements('title_basics', ['start_year DESC']),
     ]);
 
-    expect(result).toBeInstanceOf(ExplainPlanArtifact);
-    const explainCalls = sentQueries(executeResultSet).filter((q) => q.includes('EXPLAIN'));
-    expect(explainCalls).toHaveLength(1);
-    const [explainCall] = explainCalls;
-    expect(explainCall).toContain('hypopg_create_index');
-    expect(explainCall).toContain('LOWER(primary_title)');
-    expect(explainCall).toContain('LOWER(original_title)');
-    expect(explainCall).toContain('start_year DESC');
+    expect(result).toBeInstanceOf(HypotheticalPlanComparison);
+    const hypotheticalCalls = sentQueries(executeResultSet).filter((q) => q.includes('hypopg_create_index'));
+    expect(hypotheticalCalls).toHaveLength(1);
+    const [hypotheticalCall] = hypotheticalCalls;
+    expect(hypotheticalCall).toContain('LOWER(primary_title)');
+    expect(hypotheticalCall).toContain('LOWER(original_title)');
+    expect(hypotheticalCall).toContain('start_year DESC');
+  });
+
+  it('compares a plain EXPLAIN with the hypothetical one, both on the same query text', async () => {
+    const indexPlan = {
+      Plan: {
+        'Node Type': 'Index Scan',
+        'Index Name': 'hypothetical_idx',
+        'Relation Name': 'users',
+        'Startup Cost': 0,
+        'Total Cost': 2,
+        'Plan Rows': 1,
+        'Plan Width': 20,
+      },
+    };
+    const { driver, executeResultSet } = createDriver();
+    executeResultSet.mockImplementation((query) =>
+      Promise.resolve(
+        query.includes('EXPLAIN')
+          ? cell({ 'QUERY PLAN': [query.includes('hypopg_create_index') ? indexPlan : seqScanPlan] })
+          : noResultSet
+      )
+    );
+
+    const result = await new ExplainPlanTool(driver).explainWithHypotheticalIndexes('SELECT * FROM users', [
+      IndexDefinition.fromElements('users', ['name']),
+    ]);
+
+    const explains = sentQueries(executeResultSet).filter((q) => q.includes('EXPLAIN'));
+    expect(explains).toHaveLength(2);
+    expect(explains[0]).not.toContain('hypopg_create_index');
+    expect(explains[0]).toContain('SELECT * FROM users');
+    expect(explains[1]).toContain('hypopg_create_index');
+    expect(explains[1]).toContain('SELECT * FROM users');
+    if (!(result instanceof HypotheticalPlanComparison)) {
+      throw new TypeError('expected a HypotheticalPlanComparison');
+    }
+    const text = result.toText();
+    expect(text).toContain('Current plan:\n→ Seq Scan (Cost: 0.00..10.00) on users');
+    expect(text).toContain(
+      'Plan with hypothetical indexes:\n→ Index Scan (Cost: 0.00..2.00) on users using hypothetical_idx'
+    );
+    expect(text).toContain('PLAN CHANGES:');
   });
 });

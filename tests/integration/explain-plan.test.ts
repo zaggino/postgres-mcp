@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, expect, test } from 'vitest';
 
-import { ErrorResult, ExplainPlanArtifact } from '../../src/artifacts.ts';
+import { ErrorResult, ExplainPlanArtifact, HypotheticalPlanComparison } from '../../src/artifacts.ts';
 import { ExplainPlanTool } from '../../src/explain/explain-plan.ts';
 import * as cell from '../../src/sql/cells.ts';
 import { IndexDefinition } from '../../src/sql/index-definition.ts';
@@ -94,6 +94,7 @@ async function cleanupTestTables(sqlDriver: SqlDriver): Promise<void> {
 }
 
 const RELATION_NOT_EXIST = /relation.*not exist/u;
+const HYPOPG_INDEX = /using <\d+>btree_/u;
 
 function parsePlan(result: ExplainPlanArtifact): Record<string, unknown> {
   const parsed: unknown = JSON.parse(result.value);
@@ -241,7 +242,11 @@ describeWithPostgres('explain plan with a real database', (postgres) => {
       [new IndexDefinition('test_orders', ['status'])]
     );
 
-    expect(result).toBeInstanceOf(ExplainPlanArtifact);
+    if (!(result instanceof HypotheticalPlanComparison)) {
+      throw new TypeError('expected a HypotheticalPlanComparison');
+    }
+    expect(result.current.toText()).not.toMatch(HYPOPG_INDEX);
+    expect(result.hypothetical.toText()).toMatch(HYPOPG_INDEX);
     const left = cell.single(await queryRows(sqlDriver, 'SELECT count(*)::int AS n FROM hypopg_list_indexes'));
     // Calls run one at a time, so the pool keeps reusing the one connection it opened: the explain ran on this backend.
     await expect(backendPid()).resolves.toBe(pidBefore);

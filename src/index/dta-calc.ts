@@ -7,8 +7,8 @@ import { AstNode, loadParser, parseSqlSync } from '../sql/pg-ast.ts';
 import type { SqlExecutor } from '../sql/safe-sql.ts';
 import { SafeSqlDriver } from '../sql/safe-sql.ts';
 import type { Row } from '../sql/sql-driver.ts';
-import type { IndexConfiguration, QueryWeight } from './index-opt-base.ts';
-import { IndexRecommendation, IndexTuningBase } from './index-opt-base.ts';
+import type { IndexConfiguration, IndexCandidate, QueryWeight } from './index-opt-base.ts';
+import { IndexTuningBase, indexCandidate } from './index-opt-base.ts';
 
 const MEGABYTE = 1024 * 1024;
 
@@ -31,22 +31,6 @@ export interface IndexInfo {
   columns: string[];
   type: string;
   unique: boolean;
-}
-
-/** Python's `math.log`, which rejects non-positive values. */
-function pyLog(value: number): number {
-  if (value <= 0) {
-    throw new RangeError('math domain error');
-  }
-  return Math.log(value);
-}
-
-/** Python's `/`, which rejects a zero divisor. */
-function pyDivide(dividend: number, divisor: number): number {
-  if (divisor === 0) {
-    throw new RangeError('float division by zero');
-  }
-  return dividend / divisor;
 }
 
 /** Python's `itertools.combinations`. */
@@ -144,13 +128,13 @@ function pairKey(table: string, column: string): string {
  * chosen is none, and the map is in key order, so the search does not depend on the order of the workload's queries.
  */
 function distinctCandidates(
-  chosen: Iterable<IndexRecommendation>,
-  candidates: Iterable<IndexRecommendation>
-): Map<string, IndexRecommendation> {
-  const chosenKeys = new Set([...chosen].map((idx) => idx.indexDefinition.key));
-  const byKey = new Map<string, IndexRecommendation>();
+  chosen: Iterable<IndexCandidate>,
+  candidates: Iterable<IndexCandidate>
+): Map<string, IndexCandidate> {
+  const chosenKeys = new Set([...chosen].map((idx) => idx.index.key));
+  const byKey = new Map<string, IndexCandidate>();
   const ordered = [...candidates]
-    .map((candidate) => [candidate.indexDefinition.key, candidate] as const)
+    .map((candidate) => [candidate.index.key, candidate] as const)
     .toSorted(([a], [b]) => (a < b ? -1 : Number(a > b)));
   for (const [key, candidate] of ordered) {
     if (!chosenKeys.has(key) && !byKey.has(key)) {
@@ -191,21 +175,20 @@ export class DatabaseTuningAdvisor extends IndexTuningBase {
     const allCandidates = await this.generateCandidates(queryWeights);
 
     if (this.checkTime()) {
-      return [new Set(), Number.POSITIVE_INFINITY];
+      return { indexes: new Set(), cost: Number.POSITIVE_INFINITY };
     }
 
     const currentCost = await this.evaluateConfigurationCost(queryWeights, []);
-    // The candidates themselves, so the search keeps everything the candidate step set on them
     return await this.enumerateGreedy(queryWeights, new Set(), currentCost, new Set(allCandidates));
   }
 
   /** Generates index candidates from queries, with batch creation. */
-  async generateCandidates(workload: readonly QueryWeight[]): Promise<IndexRecommendation[]> {
+  async generateCandidates(workload: readonly QueryWeight[]): Promise<IndexCandidate[]> {
     // The parser must be loaded before the synchronous index comparison.
     await loadParser();
 
     const usages: ColumnUsage[] = [];
-    for (const [, stmt] of workload) {
+    for (const { stmt } of workload) {
       usages.push(await collectColumns(stmt, this.catalogColumns));
     }
     const tableColumnsUsage = countColumnUsage(usages);
@@ -226,21 +209,21 @@ export class DatabaseTuningAdvisor extends IndexTuningBase {
       }
     }
 
-    const candidates: IndexRecommendation[] = [];
+    const candidates: IndexCandidate[] = [];
     for (const [table, colList] of tableColumns) {
       // Every combination of the columns is generated, up to maxIndexWidth wide
       const maxWidth = Math.min(this.maxIndexWidth, colList.length);
       for (let width = 1; width <= maxWidth; width += 1) {
         for (const combo of combinations(colList, width)) {
-          candidates.push(new IndexRecommendation(table, combo));
+          candidates.push(indexCandidate(table, combo));
         }
       }
     }
 
     // filter out duplicates with the existing indexes of the candidates' tables
-    const tables = await this.catalogColumns.tables(candidates.map((c) => c.table));
+    const tables = await this.catalogColumns.tables(candidates.map((c) => c.index.table));
     const existing = await this.getExistingIndexes([...tables.values()]);
-    const filteredCandidates = candidates.filter((c) => !this.indexExists(c, existing.get(c.table) ?? []));
+    const filteredCandidates = candidates.filter((c) => !this.indexExists(c, existing.get(c.index.table) ?? []));
 
     // filter out candidates with columns not used in query conditions
     const usedColumnCandidates = this.filterCandidatesByQueryConditions(usages, filteredCandidates);
@@ -259,9 +242,9 @@ export class DatabaseTuningAdvisor extends IndexTuningBase {
    */
   async enumerateGreedy(
     queries: readonly QueryWeight[],
-    currentIndexes: Set<IndexRecommendation>,
+    currentIndexes: Set<IndexCandidate>,
     currentCost: number,
-    candidateIndexes: Set<IndexRecommendation>
+    candidateIndexes: Set<IndexCandidate>
   ): Promise<IndexConfiguration> {
     const alpha = this.paretoAlpha;
     const { minTimeImprovement } = this;
@@ -271,7 +254,7 @@ export class DatabaseTuningAdvisor extends IndexTuningBase {
     // The tables involved in this analysis
     const tables = new Set<string>();
     for (const idx of candidatesByKey.values()) {
-      tables.add(idx.table);
+      tables.add(idx.index.table);
     }
 
     // Estimate base relation size for each table
@@ -287,16 +270,18 @@ export class DatabaseTuningAdvisor extends IndexTuningBase {
     let currentSpace = baseRelationSize + indexesSize;
     let currentTime = currentCost;
     let currentObjective =
-      currentCost > 0 && currentSpace > 0 ? pyLog(currentTime) + alpha * pyLog(currentSpace) : Number.POSITIVE_INFINITY;
+      currentCost > 0 && currentSpace > 0
+        ? Math.log(currentTime) + alpha * Math.log(currentSpace)
+        : Number.POSITIVE_INFINITY;
 
     // No index can lower a zero cost (and the relative improvement divides by it), so the search stops there;
     // otherwise it exits through the stopping criteria inside the loop.
     while (currentTime > 0) {
-      let best: { index: IndexRecommendation; time: number; space: number; objective: number } | undefined;
+      let best: { candidate: IndexCandidate; time: number; space: number; objective: number } | undefined;
 
       for (const candidate of candidatesByKey.values()) {
         // Additional size from this index
-        const indexSize = await this.estimateIndexSize(candidate.table, candidate.columns);
+        const indexSize = await this.estimateIndexSize(candidate.index.table, candidate.index.columns);
         // Total space with this index = current space + new index size
         const testSpace = currentSpace + indexSize;
 
@@ -308,11 +293,11 @@ export class DatabaseTuningAdvisor extends IndexTuningBase {
         // New time (cost) with this index
         const testTime = await this.evaluateConfigurationCost(
           queries,
-          [...currentIndexes, candidate].map((idx) => idx.indexDefinition)
+          [...currentIndexes, candidate].map((idx) => idx.index)
         );
 
         // Relative time improvement
-        const timeImprovement = pyDivide(currentTime - testTime, currentTime);
+        const timeImprovement = (currentTime - testTime) / currentTime;
 
         // Skip an index that does not lower the cost, or lowers it less than the threshold
         if (timeImprovement <= 0 || timeImprovement < minTimeImprovement) {
@@ -320,7 +305,8 @@ export class DatabaseTuningAdvisor extends IndexTuningBase {
         }
 
         // A configuration the planner costs at zero cannot be beaten.
-        const testObjective = testTime > 0 ? pyLog(testTime) + alpha * pyLog(testSpace) : Number.NEGATIVE_INFINITY;
+        const testObjective =
+          testTime > 0 ? Math.log(testTime) + alpha * Math.log(testSpace) : Number.NEGATIVE_INFINITY;
 
         // The objective must improve on the current configuration's, not on the round's best so far.
         if (testObjective >= currentObjective) {
@@ -330,7 +316,7 @@ export class DatabaseTuningAdvisor extends IndexTuningBase {
         // The lowest cost wins. Candidates often tie on planner cost (trailing columns that do not change the
         // plan); among those the smaller index wins, and among equal ones the first in key order.
         if (best === undefined || testTime < best.time || (testTime === best.time && testSpace < best.space)) {
-          best = { index: candidate, time: testTime, space: testSpace, objective: testObjective };
+          best = { candidate, time: testTime, space: testSpace, objective: testObjective };
         }
       }
 
@@ -340,8 +326,8 @@ export class DatabaseTuningAdvisor extends IndexTuningBase {
       }
 
       // Add the best index and update metrics
-      currentIndexes.add(best.index);
-      candidatesByKey.delete(best.index.indexDefinition.key);
+      currentIndexes.add(best.candidate);
+      candidatesByKey.delete(best.candidate.index.key);
 
       currentTime = best.time;
       currentSpace = best.space;
@@ -353,26 +339,23 @@ export class DatabaseTuningAdvisor extends IndexTuningBase {
       }
     }
 
-    return [currentIndexes, currentTime];
+    return { indexes: currentIndexes, cost: currentTime };
   }
 
   private exceedsBudget(indexBytes: number): boolean {
     return this.budgetMb > 0 && indexBytes > this.budgetMb * MEGABYTE;
   }
 
-  private async sumIndexSizes(indexes: Iterable<IndexRecommendation>): Promise<number> {
+  private async sumIndexSizes(indexes: Iterable<IndexCandidate>): Promise<number> {
     let total = 0;
     for (const idx of indexes) {
-      total += await this.estimateIndexSize(idx.table, idx.columns);
+      total += await this.estimateIndexSize(idx.index.table, idx.index.columns);
     }
     return total;
   }
 
   /** Filter out index candidates that contain columns not used in the conditions of the workload's queries. */
-  filterCandidatesByQueryConditions(
-    usages: readonly ColumnUsage[],
-    candidates: IndexRecommendation[]
-  ): IndexRecommendation[] {
+  filterCandidatesByQueryConditions(usages: readonly ColumnUsage[], candidates: IndexCandidate[]): IndexCandidate[] {
     if (usages.length === 0 || candidates.length === 0) {
       return candidates;
     }
@@ -382,8 +365,8 @@ export class DatabaseTuningAdvisor extends IndexTuningBase {
 
     // Keep only candidates where all columns are used in conditions
     return candidates.filter((candidate) => {
-      const used = conditionColumns.get(candidate.table);
-      return used !== undefined && candidate.columns.every((col) => used.has(col));
+      const used = conditionColumns.get(candidate.index.table);
+      return used !== undefined && candidate.index.columns.every((col) => used.has(col));
     });
   }
 
@@ -391,7 +374,7 @@ export class DatabaseTuningAdvisor extends IndexTuningBase {
    * Filter out indexes that contain long text columns based on catalog
    * information. `maxTextLength` is the maximum allowed text length.
    */
-  async filterLongTextColumns(candidates: IndexRecommendation[], maxTextLength = 100): Promise<IndexRecommendation[]> {
+  async filterLongTextColumns(candidates: IndexCandidate[], maxTextLength = 100): Promise<IndexCandidate[]> {
     if (candidates.length === 0) {
       return [];
     }
@@ -399,13 +382,13 @@ export class DatabaseTuningAdvisor extends IndexTuningBase {
     // The unique table.column combinations
     const tableColumns = new Map<string, [string, string]>();
     for (const candidate of candidates) {
-      for (const column of candidate.columns) {
-        tableColumns.set(pairKey(candidate.table, column), [candidate.table, column]);
+      for (const column of candidate.index.columns) {
+        tableColumns.set(pairKey(candidate.index.table, column), [candidate.index.table, column]);
       }
     }
 
     // Pairs of a table the catalog does not know are left out of the query
-    const tables = await this.catalogColumns.tables(candidates.map((c) => c.table));
+    const tables = await this.catalogColumns.tables(candidates.map((c) => c.index.table));
     const pairs = [...tableColumns.values()].flatMap(([key, column]) => {
       const table = tables.get(key);
       return table ? [{ table, column }] : [];
@@ -468,15 +451,14 @@ export class DatabaseTuningAdvisor extends IndexTuningBase {
     }
 
     // Filter candidates based on column information
-    return candidates.filter((candidate) => {
-      const keys = candidate.columns.map((column) => pairKey(candidate.table, column));
-      const firstProblem = keys.findIndex((key) => problematicColumns.has(key));
-      // Columns before a problematic one still mark the candidate as potentially problematic
-      const examined = firstProblem === -1 ? keys : keys.slice(0, firstProblem);
-      if (examined.some((key) => potentialProblematicColumns.has(key))) {
-        candidate.potentialProblematicReason = 'long_text_column';
+    return candidates.flatMap((candidate) => {
+      const keys = candidate.index.columns.map((column) => pairKey(candidate.index.table, column));
+      if (keys.some((key) => problematicColumns.has(key))) {
+        return [];
       }
-      return firstProblem === -1;
+      return keys.some((key) => potentialProblematicColumns.has(key))
+        ? [{ ...candidate, potentialProblematicReason: 'long_text_column' }]
+        : [candidate];
     });
   }
 
@@ -508,8 +490,8 @@ export class DatabaseTuningAdvisor extends IndexTuningBase {
    * candidate's table's indexes), by parsing them and comparing their structure. The parser must be loaded
    * (`loadParser()`) beforehand.
    */
-  indexExists(index: IndexRecommendation, definitions: readonly string[]): boolean {
-    const candidateInfo = this.extractIndexInfo(DatabaseTuningAdvisor.parseFirstStatement(index.definition));
+  indexExists(index: IndexCandidate, definitions: readonly string[]): boolean {
+    const candidateInfo = this.extractIndexInfo(DatabaseTuningAdvisor.parseFirstStatement(index.index.definition));
 
     for (const existingDef of definitions) {
       const existingInfo = this.extractIndexInfo(DatabaseTuningAdvisor.parseFirstStatement(existingDef));

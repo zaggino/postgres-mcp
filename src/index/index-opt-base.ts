@@ -46,18 +46,21 @@ function toWorkloadQuery(row: Row): WorkloadQuery | null {
 }
 
 /** A validated workload query: its text, parsed statement and weight. */
-export type QueryWeight = readonly [query: string, stmt: AstNode, weight: number];
+export interface QueryWeight {
+  readonly query: string;
+  readonly stmt: AstNode;
+  readonly weight: number;
+}
 
 /** The chosen indexes and the cost of the workload with them. */
-export type IndexConfiguration = [indexes: Set<IndexRecommendation>, cost: number];
+export interface IndexConfiguration {
+  readonly indexes: Set<IndexCandidate>;
+  readonly cost: number;
+}
 
 /** Stable identity of a set of indexes, independent of order and duplicates. */
 export function configurationKey(indexes: readonly IndexDefinition[]): string {
   return JSON.stringify([...new Set(indexes.map((idx) => idx.key))].sort());
-}
-
-function uniqueIndexes(indexes: readonly IndexDefinition[]): IndexDefinition[] {
-  return [...new Map(indexes.map((idx) => [idx.key, idx])).values()];
 }
 
 function isEmptyPlan(plan: unknown): boolean {
@@ -67,106 +70,24 @@ function isEmptyPlan(plan: unknown): boolean {
   return !plan;
 }
 
-/** Represents a database index with size estimation and definition. */
-export class IndexRecommendation {
-  private readonly definitionValue: IndexDefinition;
+/** A candidate index; `potentialProblematicReason` flags one the advisor would rather not recommend. */
+export interface IndexCandidate {
+  readonly index: IndexDefinition;
+  readonly potentialProblematicReason: 'long_text_column' | null;
+}
+
+export function indexCandidate(table: string, columns: readonly string[], using = 'btree'): IndexCandidate {
+  return { index: new IndexDefinition(table, columns, using), potentialProblematicReason: null };
+}
+
+/** A recommended index with its size and benefit estimation. */
+export interface IndexRecommendationAnalysis extends IndexCandidate {
   readonly estimatedSizeBytes: number;
-  potentialProblematicReason: string | null;
-
-  constructor(
-    table: string,
-    columns: readonly string[],
-    using = 'btree',
-    estimatedSizeBytes = 0,
-    potentialProblematicReason: string | null = null
-  ) {
-    this.definitionValue = new IndexDefinition(table, columns, using);
-    this.estimatedSizeBytes = estimatedSizeBytes;
-    this.potentialProblematicReason = potentialProblematicReason;
-  }
-
-  get indexDefinition(): IndexDefinition {
-    return this.definitionValue;
-  }
-
-  get definition(): string {
-    return this.definitionValue.definition;
-  }
-
-  get name(): string {
-    return this.definitionValue.name;
-  }
-
-  get columns(): readonly string[] {
-    return this.definitionValue.columns;
-  }
-
-  get table(): string {
-    return this.definitionValue.table;
-  }
-
-  get using(): string {
-    return this.definitionValue.using;
-  }
-
-  toString(): string {
-    return `${this.definitionValue.toString()} (estimated_size_bytes: ${this.estimatedSizeBytes})`;
-  }
-}
-
-export interface IndexRecommendationAnalysisInit {
-  definition: string;
-  indexRecommendation: IndexRecommendation;
-  individualBaseCost: number;
-  individualRecommendationCost: number;
-  progressiveBaseCost: number;
-  progressiveRecommendationCost: number;
-  queries: string[];
-}
-
-/** Represents a recommended index with benefit estimation. */
-export class IndexRecommendationAnalysis {
-  readonly indexRecommendation: IndexRecommendation;
-  readonly progressiveBaseCost: number;
-  readonly progressiveRecommendationCost: number;
   readonly individualBaseCost: number;
   readonly individualRecommendationCost: number;
-  readonly queries: string[];
-  readonly definition: string;
-
-  constructor(init: IndexRecommendationAnalysisInit) {
-    this.indexRecommendation = init.indexRecommendation;
-    this.progressiveBaseCost = init.progressiveBaseCost;
-    this.progressiveRecommendationCost = init.progressiveRecommendationCost;
-    this.individualBaseCost = init.individualBaseCost;
-    this.individualRecommendationCost = init.individualRecommendationCost;
-    this.queries = init.queries;
-    this.definition = init.definition;
-  }
-
-  get table(): string {
-    return this.indexRecommendation.table;
-  }
-
-  get columns(): readonly string[] {
-    return this.indexRecommendation.columns;
-  }
-
-  get using(): string {
-    return this.indexRecommendation.using;
-  }
-
-  get potentialProblematicReason(): string | null {
-    return this.indexRecommendation.potentialProblematicReason;
-  }
-
-  get estimatedSizeBytes(): number {
-    return this.indexRecommendation.estimatedSizeBytes;
-  }
-
-  toIndex(): IndexRecommendation {
-    return this.indexRecommendation;
-  }
+  readonly progressiveBaseCost: number;
+  readonly progressiveRecommendationCost: number;
+  readonly queries: readonly string[];
 }
 
 /** Results of index tuning analysis. */
@@ -327,7 +248,11 @@ export abstract class IndexTuningBase {
   }
 
   convertWorkloadToQueryWeights(workload: readonly ParsedWorkloadQuery[]): QueryWeight[] {
-    return workload.map((entry) => [entry.query, entry.stmt, this.convertQueryInfoToWeight(entry)]);
+    return workload.map((entry) => ({
+      query: entry.query,
+      stmt: entry.stmt,
+      weight: this.convertQueryInfoToWeight(entry),
+    }));
   }
 
   /** Convert query info to weight based on query frequency. */
@@ -352,7 +277,7 @@ export abstract class IndexTuningBase {
     }
 
     const explainPlanTool = new ExplainPlanTool(this.sqlDriver);
-    const plan = await explainPlanTool.generateExplainPlanWithHypotheticalIndexes(queryText, uniqueIndexes(indexes));
+    const plan = await explainPlanTool.generateExplainPlanWithHypotheticalIndexes(queryText, indexes);
 
     const result = isJsonObject(plan) ? { ...plan } : {};
     this.explainPlansCache.set(cacheKey, result);
@@ -411,8 +336,7 @@ export abstract class IndexTuningBase {
     weightedWorkload: readonly QueryWeight[],
     indexes: readonly IndexDefinition[]
   ): Promise<number> {
-    const unique = uniqueIndexes(indexes);
-    const cacheKey = configurationKey(unique);
+    const cacheKey = configurationKey(indexes);
     const cached = this.costCache.get(cacheKey);
     if (cached !== undefined) {
       return cached;
@@ -423,8 +347,8 @@ export abstract class IndexTuningBase {
     }
 
     let totalCost = 0;
-    for (const [queryText, , weight] of weightedWorkload) {
-      const planData = await this.getExplainPlanWithIndexes(queryText, unique);
+    for (const { query: queryText, weight } of weightedWorkload) {
+      const planData = await this.getExplainPlanWithIndexes(queryText, indexes);
       totalCost += IndexTuningBase.extractCostFromJsonPlan(planData) * weight;
     }
 
@@ -483,34 +407,26 @@ export abstract class IndexTuningBase {
     const budgetBytes = this.budgetMb * MEGABYTE;
     const individualBaseCost = await this.evaluateConfigurationCost(queryWeights, []);
     let progressiveBaseCost = individualBaseCost;
-    const indexesSoFar: IndexRecommendation[] = [];
-    for (const indexConfig of bestConfig[0]) {
-      indexesSoFar.push(indexConfig);
+    const indexesSoFar: IndexCandidate[] = [];
+    for (const recommendation of bestConfig.indexes) {
+      indexesSoFar.push(recommendation);
       const progressiveCost = await this.evaluateConfigurationCost(
         queryWeights,
-        indexesSoFar.map((idx) => idx.indexDefinition)
+        indexesSoFar.map((idx) => idx.index)
       );
-      const individualCost = await this.evaluateConfigurationCost(queryWeights, [indexConfig.indexDefinition]);
+      const individualCost = await this.evaluateConfigurationCost(queryWeights, [recommendation.index]);
 
-      const size = await this.estimateIndexSize(indexConfig.table, indexConfig.columns);
+      const size = await this.estimateIndexSize(recommendation.index.table, recommendation.index.columns);
       if (budgetBytes < 0 || totalSize + size <= budgetBytes) {
-        recommendations.push(
-          new IndexRecommendationAnalysis({
-            indexRecommendation: new IndexRecommendation(
-              indexConfig.table,
-              indexConfig.columns,
-              indexConfig.using,
-              size,
-              indexConfig.potentialProblematicReason
-            ),
-            progressiveBaseCost,
-            progressiveRecommendationCost: progressiveCost,
-            individualBaseCost,
-            individualRecommendationCost: individualCost,
-            queries: queryWeights.map(([query]) => query),
-            definition: indexConfig.definition,
-          })
-        );
+        recommendations.push({
+          ...recommendation,
+          estimatedSizeBytes: size,
+          progressiveBaseCost,
+          progressiveRecommendationCost: progressiveCost,
+          individualBaseCost,
+          individualRecommendationCost: individualCost,
+          queries: queryWeights.map(({ query }) => query),
+        });
         progressiveBaseCost = progressiveCost;
         totalSize += size;
       }

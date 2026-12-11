@@ -2,8 +2,8 @@ import { beforeAll, expect, test, vi } from 'vitest';
 
 import { ExplainPlanArtifact } from '../../../src/artifacts.ts';
 import { DatabaseTuningAdvisor } from '../../../src/index/dta-calc.ts';
-import type { IndexConfiguration, QueryWeight } from '../../../src/index/index-opt-base.ts';
-import { IndexRecommendation, IndexTuningBase } from '../../../src/index/index-opt-base.ts';
+import type { IndexConfiguration, IndexRecommendation, QueryWeight } from '../../../src/index/index-opt-base.ts';
+import { IndexTuningBase, indexRecommendation } from '../../../src/index/index-opt-base.ts';
 import { operatorContext } from '../../../src/sql/bind-params.ts';
 import { CatalogColumns } from '../../../src/sql/catalog-columns.ts';
 import { CellError } from '../../../src/sql/cells.ts';
@@ -75,7 +75,7 @@ async function parseStatement(query: string): Promise<AstNode> {
 }
 
 async function queryWeight(query: string): Promise<QueryWeight> {
-  return [query, await parseStatement(query), 1];
+  return { query, stmt: await parseStatement(query), weight: 1 };
 }
 
 function toRecord(columns: ReadonlyMap<string, ReadonlySet<string>>): Record<string, string[]> {
@@ -83,7 +83,7 @@ function toRecord(columns: ReadonlyMap<string, ReadonlySet<string>>): Record<str
 }
 
 function tableColumns(indexes: readonly IndexRecommendation[]) {
-  return indexes.map((idx) => [idx.table, [...idx.columns]]);
+  return indexes.map((idx) => [idx.index.table, [...idx.index.columns]]);
 }
 
 test('extract columns of a query without table columns is empty', async () => {
@@ -109,14 +109,16 @@ test('extract columns of a subquery collects the outer and inner tables', async 
 });
 
 test('an index recommendation exposes its table, columns and definition', () => {
-  const idx = new IndexRecommendation('users', ['name', 'email']);
-  expect(idx.table).toBe('users');
-  expect([...idx.columns]).toEqual(['name', 'email']);
-  expect(idx.definition).toBe('CREATE INDEX postgres_mcp_idx_users_name_email_2 ON users USING btree (name, email)');
+  const idx = indexRecommendation('users', ['name', 'email']);
+  expect(idx.index.table).toBe('users');
+  expect([...idx.index.columns]).toEqual(['name', 'email']);
+  expect(idx.index.definition).toBe(
+    'CREATE INDEX postgres_mcp_idx_users_name_email_2 ON users USING btree (name, email)'
+  );
 });
 
 test('an index recommendation quotes the column names that need it, as quote_ident does', () => {
-  const idx = new IndexRecommendation('users', [
+  const idx = indexRecommendation('users', [
     'user_id',
     'type',
     'OrderDate',
@@ -127,19 +129,19 @@ test('an index recommendation quotes the column names that need it, as quote_ide
     'a)b',
     'say"hi',
   ]);
-  expect(idx.definition).toBe(
+  expect(idx.index.definition).toBe(
     'CREATE INDEX postgres_mcp_idx_users_user_id_type_OrderDate_order_int_left_1a_a_b_say_hi_9 ON users USING btree ' +
       '(user_id, type, "OrderDate", "order", "int", "left", "1a", "a)b", "say""hi")'
   );
 });
 
 test('index recommendations with the same table and columns have equal definitions', () => {
-  const idx1 = new IndexRecommendation('users', ['name']);
-  const idx2 = new IndexRecommendation('users', ['name']);
-  const idx3 = new IndexRecommendation('users', ['email']);
+  const idx1 = indexRecommendation('users', ['name']);
+  const idx2 = indexRecommendation('users', ['name']);
+  const idx3 = indexRecommendation('users', ['email']);
 
-  expect(idx1.indexDefinition).toEqual(idx2.indexDefinition);
-  expect(idx1.indexDefinition).not.toEqual(idx3.indexDefinition);
+  expect(idx1.index).toEqual(idx2.index);
+  expect(idx1.index).not.toEqual(idx3.index);
 });
 
 test('extract columns from a simple query', async () => {
@@ -289,7 +291,9 @@ test('analyze workload recommends indexes for the workload tables', async () => 
     minAvgTimeMs: 5,
   });
 
-  expect(session.recommendations.some((r) => ['users', 'orders'].includes(r.table))).toBe(true);
+  expect(session.recommendations.some((r) => ['users', 'orders'].includes(r.indexRecommendation.index.table))).toBe(
+    true
+  );
 });
 
 test('a recommended index on a long text column keeps its long text reason through the search', async () => {
@@ -324,9 +328,12 @@ test('a recommended index on a long text column keeps its long text reason throu
 
   const session = await createAdvisor(driver).analyzeWorkload({ queryList: ["SELECT * FROM users WHERE name = 'x'"] });
 
-  expect(session.recommendations.map((r) => [r.table, r.potentialProblematicReason])).toEqual([
-    ['users', 'long_text_column'],
-  ]);
+  expect(
+    session.recommendations.map((r) => [
+      r.indexRecommendation.index.table,
+      r.indexRecommendation.potentialProblematicReason,
+    ])
+  ).toEqual([['users', 'long_text_column']]);
 });
 
 test('analyze workload rejects on a failing database and tolerates invalid SQL', async () => {
@@ -347,61 +354,61 @@ test('index exists compares table, type and columns of existing definitions', ()
   const testCases: [string, IndexRecommendation, string, boolean][] = [
     [
       'Exact match',
-      new IndexRecommendation('users', ['name']),
+      indexRecommendation('users', ['name']),
       'CREATE INDEX postgres_mcp_idx_users_name_1 ON users USING btree (name)',
       true,
     ],
     [
       'Primary key detection',
-      new IndexRecommendation('users', ['id']),
+      indexRecommendation('users', ['id']),
       'CREATE UNIQUE INDEX users_pkey ON public.users USING btree (id)',
       true,
     ],
     [
       'Schema-qualified match',
-      new IndexRecommendation('users', ['email']),
+      indexRecommendation('users', ['email']),
       'CREATE UNIQUE INDEX users_email_key ON public.users USING btree (email)',
       true,
     ],
     [
       'Hash index with different column order',
-      new IndexRecommendation('orders', ['customer_id', 'product_id'], 'hash'),
+      indexRecommendation('orders', ['customer_id', 'product_id'], 'hash'),
       'CREATE INDEX orders_idx ON orders USING hash (product_id, customer_id)',
       true,
     ],
     [
       'Partial coverage - not enough',
-      new IndexRecommendation('products', ['category', 'name', 'price']),
+      indexRecommendation('products', ['category', 'name', 'price']),
       'CREATE INDEX products_category_idx ON products USING btree (category)',
       false,
     ],
     [
       'Different index type',
-      new IndexRecommendation('payments', ['method', 'status'], 'hash'),
+      indexRecommendation('payments', ['method', 'status'], 'hash'),
       'CREATE INDEX payments_method_status_idx ON payments USING btree (method, status)',
       false,
     ],
     [
       'Expression index vs regular column',
-      new IndexRecommendation('users', ['name']),
+      indexRecommendation('users', ['name']),
       'CREATE INDEX users_name_idx ON users USING btree (lower(name))',
       false,
     ],
     [
       'Mixed-case column against its quoted definition',
-      new IndexRecommendation('users', ['OrderDate']),
+      indexRecommendation('users', ['OrderDate']),
       'CREATE INDEX users_orderdate_idx ON public.users USING btree ("OrderDate")',
       true,
     ],
     [
       'Mixed-case column against a lowercase one',
-      new IndexRecommendation('users', ['OrderDate']),
+      indexRecommendation('users', ['OrderDate']),
       'CREATE INDEX users_orderdate_idx ON public.users USING btree (orderdate)',
       false,
     ],
     [
       'Column named with SQL punctuation',
-      new IndexRecommendation('users', ['name', '(']),
+      indexRecommendation('users', ['name', '(']),
       'CREATE INDEX users_name_paren_idx ON users USING btree (name, "(")',
       true,
     ],
@@ -415,9 +422,7 @@ test('index exists compares table, type and columns of existing definitions', ()
 
   // An existing definition the parser rejects raises instead of counting as no match
   expect(() =>
-    dta.indexExists(new IndexRecommendation('users', ['name']), [
-      'CREATE INDEX users_name_idx ON users USING btree (name',
-    ])
+    dta.indexExists(indexRecommendation('users', ['name']), ['CREATE INDEX users_name_idx ON users USING btree (name'])
   ).toThrow(/syntax error/u);
 });
 
@@ -495,13 +500,13 @@ test('filter long text columns drops candidates containing long text columns', a
   const dta = createAdvisor(driver);
 
   const candidates = [
-    new IndexRecommendation('users', ['name']), // keep (short varchar)
-    new IndexRecommendation('users', ['bio']), // filter out (long text)
-    new IndexRecommendation('users', ['description']), // filter out (long varchar)
-    new IndexRecommendation('users', ['status']), // keep (unlimited varchar, short actual length)
-    new IndexRecommendation('users', ['name', 'status']), // keep
-    new IndexRecommendation('users', ['name', 'bio']), // filter out (long text)
-    new IndexRecommendation('users', ['description', 'status']), // filter out
+    indexRecommendation('users', ['name']), // keep (short varchar)
+    indexRecommendation('users', ['bio']), // filter out (long text)
+    indexRecommendation('users', ['description']), // filter out (long varchar)
+    indexRecommendation('users', ['status']), // keep (unlimited varchar, short actual length)
+    indexRecommendation('users', ['name', 'status']), // keep
+    indexRecommendation('users', ['name', 'bio']), // filter out (long text)
+    indexRecommendation('users', ['description', 'status']), // filter out
   ];
 
   const filtered = await dta.filterLongTextColumns(candidates, 100);
@@ -515,7 +520,7 @@ test('filter long text columns drops candidates containing long text columns', a
 
 test('filterLongTextColumns keeps every candidate when the catalog resolves none of their tables', async () => {
   const dta = createAdvisor(catalogExecutor({}));
-  const candidates = [new IndexRecommendation('gone', ['bio'])];
+  const candidates = [indexRecommendation('gone', ['bio'])];
 
   await expect(dta.filterLongTextColumns(candidates, 100)).resolves.toEqual(candidates);
 });
@@ -524,7 +529,7 @@ test('filterLongTextColumns quotes table and column names in the catalog lookup'
   const driver = catalogExecutor({ "o'brien": ["it's"] }, () => [], { schemas: { "o'brien": "sch'ema" } });
   const dta = createAdvisor(driver);
 
-  await dta.filterLongTextColumns([new IndexRecommendation("o'brien", ["it's"])], 100);
+  await dta.filterLongTextColumns([indexRecommendation("o'brien", ["it's"])], 100);
 
   const query = sentQueries(driver.executeResultSet).find((text) => text.includes('p.table_key')) ?? '';
   for (const escaped of ["o''brien", "sch''ema", "it''s"]) {
@@ -614,8 +619,16 @@ test('basic workload analysis recommends indexes for the queried columns', async
   });
 
   expect(session.recommendations.length).toBeGreaterThan(0);
-  expect(session.recommendations.some((r) => r.table === 'users' && r.columns.includes('name'))).toBe(true);
-  expect(session.recommendations.some((r) => r.table === 'orders' && r.columns.includes('user_id'))).toBe(true);
+  expect(
+    session.recommendations.some(
+      (r) => r.indexRecommendation.index.table === 'users' && r.indexRecommendation.index.columns.includes('name')
+    )
+  ).toBe(true);
+  expect(
+    session.recommendations.some(
+      (r) => r.indexRecommendation.index.table === 'orders' && r.indexRecommendation.index.columns.includes('user_id')
+    )
+  ).toBe(true);
 });
 
 test('replace parameters binds a string column to its most common value', async () => {
@@ -864,11 +877,11 @@ test('filter candidates by query conditions drops candidates with unused columns
     ),
   ];
   const candidates = [
-    new IndexRecommendation('users', ['name']),
-    new IndexRecommendation('users', ['name', 'email']), // email not in conditions
-    new IndexRecommendation('users', ['age']),
-    new IndexRecommendation('orders', ['status', 'total']),
-    new IndexRecommendation('orders', ['order_date']), // order_date not in conditions
+    indexRecommendation('users', ['name']),
+    indexRecommendation('users', ['name', 'email']), // email not in conditions
+    indexRecommendation('users', ['age']),
+    indexRecommendation('orders', ['status', 'total']),
+    indexRecommendation('orders', ['order_date']), // order_date not in conditions
   ];
 
   const filtered = dta.filterCandidatesByQueryConditions(usages, candidates);
@@ -889,7 +902,7 @@ test('greedy enumeration stops at the minimum time improvement', async () => {
   const queries = [await queryWeight('SELECT * FROM test_table WHERE col1 = 1')];
   const candidateIndexes = new Set<IndexRecommendation>();
   for (let i = 0; i < 10; i += 1) {
-    candidateIndexes.add(new IndexRecommendation('test_table', [`col${i}`]));
+    candidateIndexes.add(indexRecommendation('test_table', [`col${i}`]));
   }
   const baseCost = 1000;
 
@@ -911,18 +924,33 @@ test('greedy enumeration stops at the minimum time improvement', async () => {
 
   // 5% threshold: stops after 3 indexes
   dta.minTimeImprovement = 0.05;
-  const [finalIndexes, finalCost] = await dta.enumerateGreedy(queries, new Set(), baseCost, new Set(candidateIndexes));
+  const { indexes: finalIndexes, cost: finalCost } = await dta.enumerateGreedy(
+    queries,
+    new Set(),
+    baseCost,
+    new Set(candidateIndexes)
+  );
   expect(finalIndexes.size).toBe(3);
   expect(finalCost).toBe(504);
 
   // A lower threshold includes more indexes
   dta.minTimeImprovement = 0.015;
-  const [lowerThresholdIndexes] = await dta.enumerateGreedy(queries, new Set(), baseCost, new Set(candidateIndexes));
+  const { indexes: lowerThresholdIndexes } = await dta.enumerateGreedy(
+    queries,
+    new Set(),
+    baseCost,
+    new Set(candidateIndexes)
+  );
   expect(lowerThresholdIndexes.size).toBeGreaterThanOrEqual(3);
 
   // A higher threshold includes only the first index
   dta.minTimeImprovement = 0.25;
-  const [higherThresholdIndexes] = await dta.enumerateGreedy(queries, new Set(), baseCost, new Set(candidateIndexes));
+  const { indexes: higherThresholdIndexes } = await dta.enumerateGreedy(
+    queries,
+    new Set(),
+    baseCost,
+    new Set(candidateIndexes)
+  );
   expect(higherThresholdIndexes.size).toBe(1);
 });
 
@@ -933,7 +961,7 @@ test('greedy enumeration called directly stops once maxRuntimeSeconds have elaps
   vi.spyOn(performance, 'now').mockImplementation(() => clock);
 
   const queries = [await queryWeight('SELECT * FROM test_table WHERE col1 = 1')];
-  const candidates = () => new Set([0, 1, 2, 3].map((i) => new IndexRecommendation('test_table', [`col${i}`])));
+  const candidates = () => new Set([0, 1, 2, 3].map((i) => indexRecommendation('test_table', [`col${i}`])));
 
   async function indexesChosen(maxRuntimeSeconds: number): Promise<number> {
     clock = START_MS;
@@ -945,7 +973,7 @@ test('greedy enumeration called directly stops once maxRuntimeSeconds have elaps
     });
     vi.spyOn(dta, 'estimateIndexSize').mockResolvedValue(1024);
     vi.spyOn(dta, 'getTableSize').mockResolvedValue(MB);
-    const [chosen] = await dta.enumerateGreedy(queries, new Set(), 1000, candidates());
+    const { indexes: chosen } = await dta.enumerateGreedy(queries, new Set(), 1000, candidates());
     return chosen.size;
   }
 
@@ -968,25 +996,25 @@ test('greedy enumeration treats equal candidates as one and never re-adds a chos
   vi.spyOn(dta, 'getTableSize').mockResolvedValue(MB);
 
   const queries = [await queryWeight('SELECT * FROM test_table WHERE col1 = 1')];
-  const twin = new IndexRecommendation('test_table', ['col1']);
-  const candidates = new Set([twin, new IndexRecommendation('test_table', ['col1'])]);
+  const twin = indexRecommendation('test_table', ['col1']);
+  const candidates = new Set([twin, indexRecommendation('test_table', ['col1'])]);
 
-  const [chosen, cost] = await dta.enumerateGreedy(queries, new Set(), 100, candidates);
-  expect([...chosen].map((idx) => idx.definition)).toEqual([twin.definition]);
+  const { indexes: chosen, cost } = await dta.enumerateGreedy(queries, new Set(), 100, candidates);
+  expect([...chosen].map((idx) => idx.index.definition)).toEqual([twin.index.definition]);
   expect(cost).toBe(10);
 
-  const [again] = await dta.enumerateGreedy(
+  const { indexes: again } = await dta.enumerateGreedy(
     queries,
     new Set([twin]),
     10,
-    new Set([new IndexRecommendation('test_table', ['col1'])])
+    new Set([indexRecommendation('test_table', ['col1'])])
   );
   expect(again.size).toBe(1);
 });
 
 test('greedy enumeration picks the larger improvement whatever the candidate order', async () => {
-  const small = new IndexRecommendation('test_table', ['col1']);
-  const large = new IndexRecommendation('test_table', ['col2']);
+  const small = indexRecommendation('test_table', ['col1']);
+  const large = indexRecommendation('test_table', ['col2']);
   const queries = [await queryWeight('SELECT * FROM test_table WHERE col1 = 1 AND col2 = 2')];
 
   function chosen(candidates: IndexRecommendation[]) {
@@ -994,10 +1022,10 @@ test('greedy enumeration picks the larger improvement whatever the candidate ord
     const dta = new DatabaseTuningAdvisor(createDriver(), { maxRuntimeSeconds: 60 });
     // The large index lowers the cost more and still lowers the objective, but less than the small one does.
     vi.spyOn(dta, 'evaluateConfigurationCost').mockImplementation((_queries, config) => {
-      if (config.includes(large.indexDefinition)) {
+      if (config.includes(large.index)) {
         return Promise.resolve(500);
       }
-      return Promise.resolve(config.includes(small.indexDefinition) ? 700 : 1000);
+      return Promise.resolve(config.includes(small.index) ? 700 : 1000);
     });
     vi.spyOn(dta, 'estimateIndexSize').mockImplementation((_table, columns) =>
       Promise.resolve(columns[0] === 'col2' ? 20 * MB : MB)
@@ -1006,8 +1034,8 @@ test('greedy enumeration picks the larger improvement whatever the candidate ord
     return dta.enumerateGreedy(queries, new Set(), 1000, new Set(candidates));
   }
 
-  await expect(chosen([small, large])).resolves.toEqual([new Set([large]), 500]);
-  await expect(chosen([large, small])).resolves.toEqual([new Set([large]), 500]);
+  await expect(chosen([small, large])).resolves.toEqual({ indexes: new Set([large]), cost: 500 });
+  await expect(chosen([large, small])).resolves.toEqual({ indexes: new Set([large]), cost: 500 });
 });
 
 test('greedy enumeration picks the smallest of the candidates that tie on cost', async () => {
@@ -1019,20 +1047,20 @@ test('greedy enumeration picks the smallest of the candidates that tie on cost',
   vi.spyOn(dta, 'getTableSize').mockResolvedValue(50 * MB);
 
   const queries = [await queryWeight('SELECT * FROM test_table WHERE a = 1')];
-  const narrow = new IndexRecommendation('test_table', ['a']);
+  const narrow = indexRecommendation('test_table', ['a']);
   // The search visits candidates in key order, where every wide key sorts before the narrow one, so first-visited
   // would pick a wide index.
-  const wide = Array.from({ length: 8 }, (_, i) => new IndexRecommendation('test_table', ['a', `pad${i}`]));
+  const wide = Array.from({ length: 8 }, (_, i) => indexRecommendation('test_table', ['a', `pad${i}`]));
 
-  await expect(dta.enumerateGreedy(queries, new Set(), 1000, new Set([...wide, narrow]))).resolves.toEqual([
-    new Set([narrow]),
-    700,
-  ]);
+  await expect(dta.enumerateGreedy(queries, new Set(), 1000, new Set([...wide, narrow]))).resolves.toEqual({
+    indexes: new Set([narrow]),
+    cost: 700,
+  });
 });
 
 test('greedy enumeration picks the same of two equal candidates whatever their order', async () => {
-  const first = new IndexRecommendation('test_table', ['col_a']);
-  const second = new IndexRecommendation('test_table', ['col_b']);
+  const first = indexRecommendation('test_table', ['col_a']);
+  const second = indexRecommendation('test_table', ['col_b']);
   const queries = [await queryWeight('SELECT * FROM test_table WHERE col_a = 1 AND col_b = 2')];
 
   function chosen(candidates: IndexRecommendation[]) {
@@ -1046,8 +1074,8 @@ test('greedy enumeration picks the same of two equal candidates whatever their o
     return dta.enumerateGreedy(queries, new Set(), 1000, new Set(candidates));
   }
 
-  await expect(chosen([first, second])).resolves.toEqual([new Set([first]), 700]);
-  await expect(chosen([second, first])).resolves.toEqual([new Set([first]), 700]);
+  await expect(chosen([first, second])).resolves.toEqual({ indexes: new Set([first]), cost: 700 });
+  await expect(chosen([second, first])).resolves.toEqual({ indexes: new Set([first]), cost: 700 });
 });
 
 test('greedy enumeration of a workload the planner costs at zero recommends no index', async () => {
@@ -1056,30 +1084,33 @@ test('greedy enumeration of a workload the planner costs at zero recommends no i
   vi.spyOn(dta, 'getTableSize').mockResolvedValue(MB);
 
   const queries = [await queryWeight('SELECT * FROM test_table WHERE col1 = 1')];
-  const candidates = new Set([new IndexRecommendation('test_table', ['col1'])]);
+  const candidates = new Set([indexRecommendation('test_table', ['col1'])]);
 
-  await expect(dta.enumerateGreedy(queries, new Set(), 0, candidates)).resolves.toEqual([new Set(), 0]);
+  await expect(dta.enumerateGreedy(queries, new Set(), 0, candidates)).resolves.toEqual({
+    indexes: new Set(),
+    cost: 0,
+  });
 });
 
 test('greedy enumeration recommends an index that brings the workload cost to zero and stops there', async () => {
   const dta = createAdvisor();
-  const toZero = new IndexRecommendation('test_table', ['col1']);
-  const toHalf = new IndexRecommendation('test_table', ['col2']);
+  const toZero = indexRecommendation('test_table', ['col1']);
+  const toHalf = indexRecommendation('test_table', ['col2']);
   vi.spyOn(dta, 'evaluateConfigurationCost').mockImplementation((_queries, config) => {
-    if (config.includes(toZero.indexDefinition)) {
+    if (config.includes(toZero.index)) {
       return Promise.resolve(0);
     }
-    return Promise.resolve(config.includes(toHalf.indexDefinition) ? 50 : 100);
+    return Promise.resolve(config.includes(toHalf.index) ? 50 : 100);
   });
   vi.spyOn(dta, 'estimateIndexSize').mockResolvedValue(1024);
   vi.spyOn(dta, 'getTableSize').mockResolvedValue(MB);
 
   const queries = [await queryWeight('SELECT * FROM test_table WHERE col1 = 1')];
 
-  await expect(dta.enumerateGreedy(queries, new Set(), 100, new Set([toZero, toHalf]))).resolves.toEqual([
-    new Set([toZero]),
-    0,
-  ]);
+  await expect(dta.enumerateGreedy(queries, new Set(), 100, new Set([toZero, toHalf]))).resolves.toEqual({
+    indexes: new Set([toZero]),
+    cost: 0,
+  });
 });
 
 test('a workload the planner costs at zero is reported with a zero base cost', async () => {
@@ -1088,7 +1119,7 @@ test('a workload the planner costs at zero is reported with a zero base cost', a
   vi.spyOn(dta, 'estimateIndexSize').mockResolvedValue(1024);
 
   const queries = [await queryWeight('SELECT * FROM test_table WHERE col1 = 1')];
-  const config: IndexConfiguration = [new Set([new IndexRecommendation('test_table', ['col1'])]), 0];
+  const config: IndexConfiguration = { indexes: new Set([indexRecommendation('test_table', ['col1'])]), cost: 0 };
   const [recommendation] = await dta.formatRecommendations(queries, config);
 
   expect(recommendation?.individualBaseCost).toBe(0);
@@ -1155,6 +1186,37 @@ test('explain plan diff reports the change from a sequential to an index scan', 
 
   expect(ExplainPlanArtifact.createPlanDiff({}, {})).toBeNull();
   expect(ExplainPlanArtifact.createPlanDiff({ NotAPlan: {} }, { NotAPlan: {} })).toBeNull();
+});
+
+test('plan text and plan diff name the index of an index scan', () => {
+  const seqPlan = {
+    Plan: {
+      'Node Type': 'Seq Scan',
+      'Relation Name': 'users',
+      'Startup Cost': 0,
+      'Total Cost': 10,
+      'Plan Rows': 1,
+      'Plan Width': 4,
+    },
+  };
+  const indexPlan = {
+    Plan: {
+      'Node Type': 'Index Scan',
+      'Relation Name': 'users',
+      'Index Name': 'users_email_idx',
+      'Startup Cost': 0,
+      'Total Cost': 2,
+      'Plan Rows': 1,
+      'Plan Width': 4,
+    },
+  };
+
+  expect(ExplainPlanArtifact.fromJsonData(indexPlan).toText()).toContain(
+    'Index Scan (Cost: 0.00..2.00) on users using users_email_idx'
+  );
+  expect(ExplainPlanArtifact.createPlanDiff(seqPlan, indexPlan)).toContain(
+    '+→ Index Scan on users using users_email_idx'
+  );
 });
 
 test('validate workload keeps the case of literals and quoted identifiers', async () => {

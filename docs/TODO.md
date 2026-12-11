@@ -56,23 +56,9 @@ Untested: `cancel_query` in one session cannot list or cancel another session's 
 
 About 16 `logLine` calls in `src/` (the SQL driver, index advisor, explain, the registry's idle-pool close and the fatal error in `src/index.ts`) write unprefixed lines, while the rest use `log(level, ...)` with an `INFO:`/`WARNING:`/`ERROR:` prefix. Stderr mixes both styles and the severity of the unprefixed lines is lost. Move them to `log(level, ...)` with the right level. The CLI usage error in `src/cli.ts` stays unprefixed; if it is the only caller left, keep `logLine` for it alone.
 
-## 2026-11-27 · Minor · Refactor · Replace the Python-imitating helpers
-
-Several helpers exist only to reproduce Python's output or semantics: `pyTypeName` in `src/py-format.ts` (`<class 'dict'>` in the EXPLAIN result checks in `src/explain/explain-plan.ts`), `pyLog` and `pyDivide` in `src/index/dta-calc.ts`. Replace `pyTypeName` with plain messages such as "expected a JSON array from EXPLAIN", and replace the arithmetic helpers with plain JavaScript where the Python error cases cannot occur.
-
 ## 2026-11-27 · Minor · Docs · Code comments cite upstream as the reason for behaviour
 
 About 12 lines in `src/` and 5 in `tests/` that mention upstream or Python, and two reasons in `oxlint.config.ts`, give upstream as the reason for a behaviour: inline lint-disable reasons ("as upstream does"), doc comments such as the one on `logLine` in `src/log.ts`, and test names such as "lists the eleven tools in upstream order". Since upstream is no longer a specification (`AGENTS.md`, "Upstream is a reference"), they read as constraints that no longer exist. Sweep them in one change: reword each one to give the real reason, or turn it into a TODO entry where the behaviour itself should change.
-
-## 2026-11-28 · Minor · Refactor · Tuples and forwarding classes in the advisor and explain code
-
-Shapes carried over from Python that TypeScript would write as named objects and interfaces:
-
-- `QueryWeight` and `IndexConfiguration` (`src/index/index-opt-base.ts`) are tuples, labelled but read by position.
-- Two functions return a tuple: `checkPostgresVersionRequirement` (`src/sql/extension-utils.ts`) returns `[boolean, string]`, and `replaceQueryParametersIfNeeded` (`src/explain/explain-plan.ts`) returns `[query, useGenericPlan]`. The only caller of `checkPostgresVersionRequirement` discards the message.
-- `IndexRecommendation` is five getters forwarding to its `IndexDefinition` plus two mutable fields. `IndexRecommendationAnalysis` copies an `Init` interface field by field into a class and adds forwarding getters and `toIndex()`.
-
-Replace the tuples with `{ query, stmt, weight }`, `{ indexes, cost }` and `{ query, useGenericPlan }`, and return a boolean for the version requirement. Turn the two recommendation classes into readonly interfaces. No output changes.
 
 ## 2026-11-28 · Minor · Refactor · `SqlExecutor` carries parameters only `SafeSqlDriver` uses
 
@@ -164,3 +150,7 @@ Four paths in the server resolution and pool retirement have no unit test:
 - The `${VAR}` success path: that an expanded URI gets the port and database defaults and its label. The resolution table in `tests/unit/config.test.ts` feeds only literal URIs.
 
 Add the retirement and listing cases to `tests/unit/database-registry.test.ts` and the resolution cases to `tests/unit/config.test.ts`.
+
+## 2026-12-11 · Minor · Bug · The plan diff miscounts index scans
+
+`diffPlanTrees` in `src/artifacts.ts` counts index scans by looking for the substring `Index Scan` in each formatted plan line. An `Index Only Scan` does not match, and a `Bitmap Index Scan` does. So the "new index scans used" line in the `explain_query` comparison and the advisor's `explain_plan_diff` misses index-only scans and can report a bitmap scan as an index scan. Count by `PlanNode.nodeType` instead.

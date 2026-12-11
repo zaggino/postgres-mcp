@@ -2,11 +2,7 @@ import { beforeAll, expect, test, vi } from 'vitest';
 
 import { advisorResultSchema } from '../../../src/index/advisor-result.ts';
 import { DatabaseTuningAdvisor } from '../../../src/index/dta-calc.ts';
-import {
-  IndexRecommendation,
-  IndexRecommendationAnalysis,
-  IndexTuningResult,
-} from '../../../src/index/index-opt-base.ts';
+import { indexRecommendation, IndexTuningResult } from '../../../src/index/index-opt-base.ts';
 import { TextPresentation } from '../../../src/index/presentation.ts';
 import { loadParser } from '../../../src/sql/pg-ast.ts';
 import { fakeExecutor } from '../../support/fake-executor.ts';
@@ -19,19 +15,19 @@ beforeAll(async () => {
 function presentationWithRecommendation(baseCost: number, newCost: number, reason: string | null): TextPresentation {
   const driver = fakeExecutor(() => []);
   const tuning = new DatabaseTuningAdvisor(driver);
-  const recommendation = new IndexRecommendation('public.t', ['a'], 'btree', 8192, reason);
+  const recommendation = indexRecommendation('public.t', ['a'], 'btree', 8192, reason);
   vi.spyOn(tuning, 'analyzeWorkload').mockImplementation(() => {
     const session = new IndexTuningResult(10);
     session.recommendations = [
-      new IndexRecommendationAnalysis({
-        definition: recommendation.definition,
+      {
+        definition: recommendation.index.definition,
         indexRecommendation: recommendation,
         individualBaseCost: baseCost,
         individualRecommendationCost: newCost,
         progressiveBaseCost: baseCost,
         progressiveRecommendationCost: newCost,
         queries: ['SELECT * FROM t WHERE a = 1'],
-      }),
+      },
     ];
     return Promise.resolve(session);
   });

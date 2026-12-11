@@ -254,19 +254,19 @@ The server provides its functionality through [MCP tools](https://modelcontextpr
 
 Every tool except `list_databases` and `cancel_query` takes a required `database` argument, the name of the database to run against.
 
-| Tool name                  | Description                                                                                                                               |
-| -------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------- |
-| `list_databases`           | Lists the databases the server can reach with their connection state, and the servers it discovers databases on.                          |
-| `list_schemas`             | Lists all schemas in the database.                                                                                                        |
-| `list_objects`             | Lists objects (tables, views, sequences, extensions) in a schema.                                                                         |
-| `get_object_details`       | Shows details of one object, for example a table's columns, constraints and indexes.                                                      |
-| `execute_sql`              | Executes SQL. In restricted mode only read-only statements are accepted.                                                                  |
-| `explain_query`            | Gets the execution plan for a query and its cost estimates. Accepts hypothetical indexes to simulate the plan after adding them.          |
-| `get_top_queries`          | Reports the slowest or most resource-intensive queries using `pg_stat_statements`. `sort_by` is `total_time`, `mean_time` or `resources`. |
-| `analyze_workload_indexes` | Analyzes the workload for resource-intensive queries and recommends indexes.                                                              |
-| `analyze_query_indexes`    | Analyzes a list of up to 10 SQL queries and recommends indexes.                                                                           |
-| `analyze_db_health`        | Runs health checks: index, connection, constraint, buffer cache, sequence, vacuum, and replication health.                                |
-| `cancel_query`             | Unrestricted mode only. Lists this session's running tool calls, or cancels one by `call_id`.                                             |
+| Tool name                  | Description                                                                                                                                       |
+| -------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `list_databases`           | Lists the databases the server can reach with their connection state, and the servers it discovers databases on.                                  |
+| `list_schemas`             | Lists all schemas in the database.                                                                                                                |
+| `list_objects`             | Lists objects (tables, views, sequences, extensions) in a schema.                                                                                 |
+| `get_object_details`       | Shows details of one object, for example a table's columns, constraints and indexes.                                                              |
+| `execute_sql`              | Executes SQL. In restricted mode only read-only statements are accepted.                                                                          |
+| `explain_query`            | Gets the execution plan for a query and its cost estimates. With hypothetical indexes, compares the current plan with the plan after adding them. |
+| `get_top_queries`          | Reports the slowest or most resource-intensive queries using `pg_stat_statements`. `sort_by` is `total_time`, `mean_time` or `resources`.         |
+| `analyze_workload_indexes` | Analyzes the workload for resource-intensive queries and recommends indexes.                                                                      |
+| `analyze_query_indexes`    | Analyzes a list of up to 10 SQL queries and recommends indexes.                                                                                   |
+| `analyze_db_health`        | Runs health checks: index, connection, constraint, buffer cache, sequence, vacuum, and replication health.                                        |
+| `cancel_query`             | Unrestricted mode only. Lists this session's running tool calls, or cancels one by `call_id`.                                                     |
 
 ## Related projects
 

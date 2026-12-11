@@ -74,7 +74,7 @@ export class TextPresentation {
       summary: {
         total_recommendations: analyses.length,
         ...(first && last ? costBenefit(first.progressiveBaseCost, last.progressiveRecommendationCost) : NO_COSTS),
-        total_size_bytes: analyses.reduce((total, rec) => total + rec.estimatedSizeBytes, 0),
+        total_size_bytes: analyses.reduce((total, rec) => total + rec.indexRecommendation.estimatedSizeBytes, 0),
       },
       recommendations: this.buildRecommendationsList(session),
       query_impact: await this.generateQueryImpact(session),
@@ -85,14 +85,14 @@ export class TextPresentation {
 
   buildRecommendationsList(session: IndexTuningResult): AdvisorRecommendation[] {
     return session.recommendations.map((rec, i) => {
-      const warning = warningFor(rec.potentialProblematicReason);
+      const warning = warningFor(rec.indexRecommendation.potentialProblematicReason);
       return {
         index_apply_order: i + 1,
-        index_target_table: rec.table,
-        index_target_columns: [...rec.columns],
+        index_target_table: rec.indexRecommendation.index.table,
+        index_target_columns: [...rec.indexRecommendation.index.columns],
         benefit_of_this_index_only: costBenefit(rec.individualBaseCost, rec.individualRecommendationCost),
         benefit_after_previous_indexes: costBenefit(rec.progressiveBaseCost, rec.progressiveRecommendationCost),
-        index_size_bytes: rec.estimatedSizeBytes,
+        index_size_bytes: rec.indexRecommendation.estimatedSizeBytes,
         index_definition: rec.definition,
         ...(warning && { warning }),
       };
@@ -110,7 +110,14 @@ export class TextPresentation {
     // Remove duplicates while preserving order
     const uniqueQueries = [...new Set(firstRecommendation.queries)];
 
-    const indexConfigs = session.recommendations.map((rec) => new IndexDefinition(rec.table, rec.columns, rec.using));
+    const indexConfigs = session.recommendations.map(
+      (rec) =>
+        new IndexDefinition(
+          rec.indexRecommendation.index.table,
+          rec.indexRecommendation.index.columns,
+          rec.indexRecommendation.index.using
+        )
+    );
 
     const queryImpact: QueryImpact[] = [];
     // One query at a time: each explain replaces the hypothetical indexes on its connection

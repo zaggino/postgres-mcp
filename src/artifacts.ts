@@ -66,6 +66,7 @@ export class PlanNode {
 
   // Other common fields
   relationName: string | null = null;
+  indexName: string | null = null;
   filter: string | null = null;
   children: PlanNode[] = [];
 
@@ -113,6 +114,9 @@ export class PlanNode {
     if ('Relation Name' in jsonNode) {
       node.relationName = optionalString(jsonNode['Relation Name']);
     }
+    if ('Index Name' in jsonNode) {
+      node.indexName = optionalString(jsonNode['Index Name']);
+    }
     if ('Filter' in jsonNode) {
       node.filter = optionalString(jsonNode.Filter);
     }
@@ -137,6 +141,9 @@ function formatPlanNode(node: PlanNode, level = 0): string {
   // Add table name if present
   if (node.relationName) {
     output += ` on ${node.relationName}`;
+  }
+  if (node.indexName) {
+    output += ` using ${node.indexName}`;
   }
 
   // Add rows information
@@ -176,6 +183,9 @@ function extractNodeTypes(node: PlanNode, level = 0, result: string[] = []): str
   if (node.relationName) {
     nodeInfo += ` on ${node.relationName}`;
   }
+  if (node.indexName) {
+    nodeInfo += ` using ${node.indexName}`;
+  }
   result.push(nodeInfo);
   for (const child of node.children) {
     extractNodeTypes(child, level + 1, result);
@@ -214,6 +224,50 @@ function unifiedDiff(before: readonly string[], after: readonly string[]): strin
     );
   }
   return lines;
+}
+
+function diffPlanTrees(beforeTree: PlanNode, afterTree: PlanNode): string {
+  const beforeLines = formatPlanNode(beforeTree).split('\n');
+  const afterLines = formatPlanNode(afterTree).split('\n');
+
+  const diffLines: string[] = [
+    'PLAN CHANGES:',
+    '------------',
+    `Cost: ${beforeTree.totalCost.toFixed(2)} → ${afterTree.totalCost.toFixed(2)}`,
+    '',
+    'Operation Changes:',
+  ];
+
+  const structureDiff = unifiedDiff(extractNodeTypes(beforeTree), extractNodeTypes(afterTree));
+  if (structureDiff.length > 0) {
+    diffLines.push(...structureDiff);
+  } else {
+    diffLines.push('No structural changes detected');
+  }
+
+  diffLines.push('', 'Major Changes:');
+
+  if (beforeTree.nodeType !== afterTree.nodeType) {
+    diffLines.push(`- Root operation changed: ${beforeTree.nodeType} → ${afterTree.nodeType}`);
+  }
+
+  // Compare scan methods used
+  const countMatching = (lines: string[], needle: string): number =>
+    lines.filter((line) => line.includes(needle)).length;
+  const beforeScans = countMatching(beforeLines, 'Seq Scan');
+  const afterScans = countMatching(afterLines, 'Seq Scan');
+  if (beforeScans > afterScans) {
+    diffLines.push(`- ${beforeScans - afterScans} sequential scans replaced with more efficient access methods`);
+  }
+
+  // Look for new index scans
+  const beforeIdxScans = countMatching(beforeLines, 'Index Scan');
+  const afterIdxScans = countMatching(afterLines, 'Index Scan');
+  if (afterIdxScans > beforeIdxScans) {
+    diffLines.push(`- ${afterIdxScans - beforeIdxScans} new index scans used`);
+  }
+
+  return diffLines.join('\n');
 }
 
 export class ExplainPlanArtifact {
@@ -290,49 +344,32 @@ export class ExplainPlanArtifact {
       const beforeTree = PlanNode.fromJsonData(beforePlan.Plan);
       const afterTree = PlanNode.fromJsonData(afterPlan.Plan);
 
-      const beforeLines = formatPlanNode(beforeTree).split('\n');
-      const afterLines = formatPlanNode(afterTree).split('\n');
-
-      const diffLines: string[] = [
-        'PLAN CHANGES:',
-        '------------',
-        `Cost: ${beforeTree.totalCost.toFixed(2)} → ${afterTree.totalCost.toFixed(2)}`,
-        '',
-        'Operation Changes:',
-      ];
-
-      const structureDiff = unifiedDiff(extractNodeTypes(beforeTree), extractNodeTypes(afterTree));
-      if (structureDiff.length > 0) {
-        diffLines.push(...structureDiff);
-      } else {
-        diffLines.push('No structural changes detected');
-      }
-
-      diffLines.push('', 'Major Changes:');
-
-      if (beforeTree.nodeType !== afterTree.nodeType) {
-        diffLines.push(`- Root operation changed: ${beforeTree.nodeType} → ${afterTree.nodeType}`);
-      }
-
-      // Compare scan methods used
-      const countMatching = (lines: string[], needle: string): number =>
-        lines.filter((line) => line.includes(needle)).length;
-      const beforeScans = countMatching(beforeLines, 'Seq Scan');
-      const afterScans = countMatching(afterLines, 'Seq Scan');
-      if (beforeScans > afterScans) {
-        diffLines.push(`- ${beforeScans - afterScans} sequential scans replaced with more efficient access methods`);
-      }
-
-      // Look for new index scans
-      const beforeIdxScans = countMatching(beforeLines, 'Index Scan');
-      const afterIdxScans = countMatching(afterLines, 'Index Scan');
-      if (afterIdxScans > beforeIdxScans) {
-        diffLines.push(`- ${afterIdxScans - beforeIdxScans} new index scans used`);
-      }
-
-      return diffLines.join('\n');
+      return diffPlanTrees(beforeTree, afterTree);
     } catch {
       return null;
     }
+  }
+}
+
+/** The plan of a query without and with hypothetical indexes. */
+export class HypotheticalPlanComparison {
+  readonly current: ExplainPlanArtifact;
+  readonly hypothetical: ExplainPlanArtifact;
+
+  constructor(current: ExplainPlanArtifact, hypothetical: ExplainPlanArtifact) {
+    this.current = current;
+    this.hypothetical = hypothetical;
+  }
+
+  toText(): string {
+    return [
+      'Current plan:',
+      this.current.toText(),
+      '',
+      'Plan with hypothetical indexes:',
+      this.hypothetical.toText(),
+      '',
+      diffPlanTrees(this.current.planTree, this.hypothetical.planTree),
+    ].join('\n');
   }
 }

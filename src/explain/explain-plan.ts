@@ -1,12 +1,11 @@
-import { ErrorResult, ExplainPlanArtifact } from '../artifacts.ts';
+import { ErrorResult, ExplainPlanArtifact, HypotheticalPlanComparison } from '../artifacts.ts';
 import { errorMessage } from '../errors.ts';
 import { isJsonObject } from '../json.ts';
 import { logLine } from '../log.ts';
-import { pyTypeName } from '../py-format.ts';
 import { SqlBindParams } from '../sql/bind-params.ts';
 import { CatalogColumns } from '../sql/catalog-columns.ts';
 import * as cell from '../sql/cells.ts';
-import { checkPostgresVersionRequirement } from '../sql/extension-utils.ts';
+import { getPostgresVersion } from '../sql/extension-utils.ts';
 import type { IndexDefinition } from '../sql/index-definition.ts';
 import type { SqlExecutor } from '../sql/safe-sql.ts';
 import { SafeSqlDriver, queryRows } from '../sql/safe-sql.ts';
@@ -47,7 +46,7 @@ export class ExplainPlanTool {
   }
 
   /** Replace bind variables with sample values in a query when needed. */
-  async replaceQueryParametersIfNeeded(sqlQuery: string): Promise<[string, boolean]> {
+  async replaceQueryParametersIfNeeded(sqlQuery: string): Promise<{ query: string; useGenericPlan: boolean }> {
     let useGenericPlan = false;
     let query = sqlQuery;
 
@@ -55,11 +54,7 @@ export class ExplainPlanTool {
     if (ExplainPlanTool.hasBindVariables(query)) {
       const hasLike = ExplainPlanTool.hasLikeExpressions(query);
 
-      const [meetsPgVersionRequirement] = await checkPostgresVersionRequirement(
-        this.sqlDriver,
-        16,
-        'Generic plan with bind variables ($1, $2, etc.)'
-      );
+      const meetsPgVersionRequirement = (await getPostgresVersion(this.sqlDriver)) >= 16;
 
       // PostgreSQL < 16, or LIKE expressions (which don't work with GENERIC_PLAN)
       if (!meetsPgVersionRequirement || hasLike) {
@@ -70,12 +65,12 @@ export class ExplainPlanTool {
       }
     }
 
-    return [query, useGenericPlan];
+    return { query, useGenericPlan };
   }
 
   /** Generate an EXPLAIN plan for a SQL query. */
   async explain(sqlQuery: string, doAnalyze = false): Promise<ExplainPlanArtifact | ErrorResult> {
-    const [modifiedSqlQuery, useGenericPlan] = await this.replaceQueryParametersIfNeeded(sqlQuery);
+    const { query: modifiedSqlQuery, useGenericPlan } = await this.replaceQueryParametersIfNeeded(sqlQuery);
     return await this.runExplainQuery(modifiedSqlQuery, doAnalyze, useGenericPlan);
   }
 
@@ -88,12 +83,17 @@ export class ExplainPlanTool {
   async explainWithHypotheticalIndexes(
     sqlQuery: string,
     hypotheticalIndexes: readonly IndexDefinition[]
-  ): Promise<ExplainPlanArtifact | ErrorResult> {
+  ): Promise<HypotheticalPlanComparison | ErrorResult> {
     try {
       const indexes = new Map(hypotheticalIndexes.map((definition) => [definition.key, definition]));
 
-      // Check if the query contains bind variables
-      const [modifiedSqlQuery, useGenericPlan] = await this.replaceQueryParametersIfNeeded(sqlQuery);
+      // Replaced once: both plans must see the same query text.
+      const { query: modifiedSqlQuery, useGenericPlan } = await this.replaceQueryParametersIfNeeded(sqlQuery);
+
+      const current = await this.runExplainQuery(modifiedSqlQuery, false, useGenericPlan);
+      if (current instanceof ErrorResult) {
+        return current;
+      }
 
       const planData = await this.generateExplainPlanWithHypotheticalIndexes(
         modifiedSqlQuery,
@@ -107,7 +107,7 @@ export class ExplainPlanTool {
       }
 
       try {
-        return ExplainPlanArtifact.fromJsonData(planData);
+        return new HypotheticalPlanComparison(current, ExplainPlanArtifact.fromJsonData(planData));
       } catch (error) {
         return new ErrorResult(`Error converting explain plan: ${errorMessage(error)}`);
       }
@@ -150,7 +150,7 @@ export class ExplainPlanTool {
         return new ErrorResult('No results returned from EXPLAIN');
       }
       if (!Array.isArray(queryPlanData)) {
-        return new ErrorResult(`Expected list from EXPLAIN, got ${pyTypeName(queryPlanData)}`);
+        return new ErrorResult('Expected a JSON array from EXPLAIN');
       }
       if (queryPlanData.length === 0) {
         return new ErrorResult('No results returned from EXPLAIN');
@@ -158,9 +158,7 @@ export class ExplainPlanTool {
 
       const planDict: unknown = queryPlanData[0];
       if (!isJsonObject(planDict)) {
-        return new ErrorResult(
-          `Expected dict in EXPLAIN result list, got ${pyTypeName(planDict)} with value ${String(planDict)}`
-        );
+        return new ErrorResult('Expected a JSON object in the EXPLAIN result');
       }
 
       try {

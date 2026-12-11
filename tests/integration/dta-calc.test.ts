@@ -372,7 +372,12 @@ describeWithPostgres('database tuning advisor', (postgres) => {
         // Check that our recommendations cover at least one expected pattern
         let foundPatterns = 0;
         for (const [table, column] of expectedPatterns) {
-          if (session.recommendations.some((rec) => rec.table === table && rec.columns.includes(column))) {
+          if (
+            session.recommendations.some(
+              (rec) =>
+                rec.indexRecommendation.index.table === table && rec.indexRecommendation.index.columns.includes(column)
+            )
+          ) {
             foundPatterns += 1;
           }
         }
@@ -612,7 +617,7 @@ describeWithPostgres('database tuning advisor', (postgres) => {
     expect(session.recommendations.length).toBeGreaterThan(0);
 
     // Lower threshold requirement - if test environment consistently finds at least 1, that's enough for validation
-    const multiColumnRecs = session.recommendations.filter((rec) => rec.columns.length >= 2);
+    const multiColumnRecs = session.recommendations.filter((rec) => rec.indexRecommendation.index.columns.length >= 2);
     expect(multiColumnRecs.length).toBeGreaterThanOrEqual(1);
 
     // Use the multi-column recommendations we found
@@ -819,12 +824,12 @@ describeWithPostgres('database tuning advisor', (postgres) => {
 
       // Check that high improvement columns are recommended
       const highImprovementRecommendations = sessionWithThreshold.recommendations.filter((rec) =>
-        highImprovementColumns.some((col) => rec.columns.includes(col))
+        highImprovementColumns.some((col) => rec.indexRecommendation.index.columns.includes(col))
       ).length;
 
       // Check that low improvement columns are not recommended
       const lowImprovementRecommendations = sessionWithThreshold.recommendations.filter((rec) =>
-        lowImprovementColumns.some((col) => rec.columns.includes(col))
+        lowImprovementColumns.some((col) => rec.indexRecommendation.index.columns.includes(col))
       ).length;
 
       // We should have found at least one recommendation for the high-improvement columns
@@ -932,7 +937,7 @@ describeWithPostgres('database tuning advisor', (postgres) => {
       const expectedColumns = ['col1', 'col2', 'col3', 'col4'];
       for (const rec of session.recommendations) {
         // At least one recommendation should be for a column we expect
-        const hasExpectedColumn = expectedColumns.some((col) => rec.columns.includes(col));
+        const hasExpectedColumn = expectedColumns.some((col) => rec.indexRecommendation.index.columns.includes(col));
         expect(hasExpectedColumn, `Recommendation ${rec.definition} doesn't include any expected columns`).toBe(true);
       }
     } finally {
@@ -1052,10 +1057,10 @@ describeWithPostgres('database tuning advisor', (postgres) => {
 
     // Should prefer smaller indexes with good benefit/cost ratio
     const smallColumnsRecommended = sessionStorageSensitive.recommendations.some((rec) =>
-      rec.columns.includes('small_col')
+      rec.indexRecommendation.index.columns.includes('small_col')
     );
     const hugeColumnsRecommended = sessionStorageSensitive.recommendations.some((rec) =>
-      rec.columns.includes('huge_col')
+      rec.indexRecommendation.index.columns.includes('huge_col')
     );
 
     expect(smallColumnsRecommended, 'Small column index not recommended despite good benefit/cost ratio').toBe(true);
@@ -1077,9 +1082,12 @@ describeWithPostgres('database tuning advisor', (postgres) => {
     );
 
     // Calculate the total size of recommendations in each approach
-    const sizeSensitive = sessionStorageSensitive.recommendations.reduce((sum, rec) => sum + rec.estimatedSizeBytes, 0);
+    const sizeSensitive = sessionStorageSensitive.recommendations.reduce(
+      (sum, rec) => sum + rec.indexRecommendation.estimatedSizeBytes,
+      0
+    );
     const sizePerformance = sessionPerformanceFocused.recommendations.reduce(
-      (sum, rec) => sum + rec.estimatedSizeBytes,
+      (sum, rec) => sum + rec.indexRecommendation.estimatedSizeBytes,
       0
     );
 
@@ -1168,14 +1176,18 @@ describeWithPostgres('database tuning advisor', (postgres) => {
     // Verify the recommendations follow Pareto principles
     // 1. col1 (high benefit, small size) should be recommended
     expect(
-      session.recommendations.some((rec) => rec.columns.includes('col1')),
+      session.recommendations.some((rec) => rec.indexRecommendation.index.columns.includes('col1')),
       'col1 should be recommended (high benefit/size ratio)'
     ).toBe(true);
 
     // 2. The large, low-benefit index should not be recommended or be low priority
-    const col3Position = session.recommendations.findIndex((rec) => rec.columns.includes('col3'));
+    const col3Position = session.recommendations.findIndex((rec) =>
+      rec.indexRecommendation.index.columns.includes('col3')
+    );
     // If present, it should be lower priority (later in the list)
-    const col1Position = session.recommendations.findIndex((rec) => rec.columns.includes('col1'));
+    const col1Position = session.recommendations.findIndex((rec) =>
+      rec.indexRecommendation.index.columns.includes('col1')
+    );
     expect(
       col3Position === -1 || col3Position > col1Position,
       'col3 (low benefit/size ratio) should be lower priority than col1'
@@ -1199,9 +1211,12 @@ describeWithPostgres('database tuning advisor', (postgres) => {
     });
 
     // Calculate total size of recommendations for each approach
-    const storageSize = sessionStorageSensitive.recommendations.reduce((sum, rec) => sum + rec.estimatedSizeBytes, 0);
+    const storageSize = sessionStorageSensitive.recommendations.reduce(
+      (sum, rec) => sum + rec.indexRecommendation.estimatedSizeBytes,
+      0
+    );
     const performanceSize = sessionPerformanceSensitive.recommendations.reduce(
-      (sum, rec) => sum + rec.estimatedSizeBytes,
+      (sum, rec) => sum + rec.indexRecommendation.estimatedSizeBytes,
       0
     );
 
@@ -1302,10 +1317,12 @@ describeWithPostgres('database tuning advisor', (postgres) => {
         const dta = new DatabaseTuningAdvisor(driver, { budgetMb: 100, maxRuntimeSeconds: 120, maxIndexWidth: 3 });
         const session = await dta.analyzeWorkload({ queryList: queries, minCalls: 1, minAvgTimeMs: 0 });
 
-        const onS2 = session.recommendations.filter((rec) => rec.table === 'dta_s2."Items"');
-        expect(onS2.map((rec) => rec.columns)).toEqual([['y']]);
+        const onS2 = session.recommendations.filter((rec) => rec.indexRecommendation.index.table === 'dta_s2."Items"');
+        expect(onS2.map((rec) => rec.indexRecommendation.index.columns)).toEqual([['y']]);
         expect(onS2[0]?.definition).toContain('ON dta_s2."Items"');
-        expect(session.recommendations.some((rec) => rec.table.startsWith('dta_s1'))).toBe(false);
+        expect(session.recommendations.some((rec) => rec.indexRecommendation.index.table.startsWith('dta_s1'))).toBe(
+          false
+        );
       }
     } finally {
       await queryRows(sqlDriver, 'DROP SCHEMA IF EXISTS dta_s1 CASCADE; DROP SCHEMA IF EXISTS dta_s2 CASCADE');
@@ -1328,7 +1345,7 @@ describeWithPostgres('database tuning advisor', (postgres) => {
         const dta = new DatabaseTuningAdvisor(driver, { budgetMb: 100, maxRuntimeSeconds: 120, maxIndexWidth: 3 });
         const session = await dta.analyzeWorkload({ queryList: queries, minCalls: 1, minAvgTimeMs: 0 });
 
-        expect(session.recommendations.map((rec) => rec.columns)).toEqual([['OrderDate']]);
+        expect(session.recommendations.map((rec) => rec.indexRecommendation.index.columns)).toEqual([['OrderDate']]);
         expect(session.recommendations[0]?.definition).toContain('("OrderDate")');
       }
     } finally {
@@ -1367,7 +1384,12 @@ describeWithPostgres('database tuning advisor', (postgres) => {
           minAvgTimeMs: 0,
         });
 
-        expect(session.recommendations.map((rec) => [rec.table, rec.columns])).toEqual([['dta_pub.items', ['y']]]);
+        expect(
+          session.recommendations.map((rec) => [
+            rec.indexRecommendation.index.table,
+            rec.indexRecommendation.index.columns,
+          ])
+        ).toEqual([['dta_pub.items', ['y']]]);
       }
     } finally {
       await limited.conn?.close();

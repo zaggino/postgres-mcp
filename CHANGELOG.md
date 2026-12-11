@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.2.0](https://github.com/zaggino/postgres-mcp/compare/v1.1.1...v1.2.0) (2026-12-11)
+
+
+### Features
+
+* **explain:** compare the current plan with the hypothetical one ([#72](https://github.com/zaggino/postgres-mcp/issues/72)) ([8b35d7c](https://github.com/zaggino/postgres-mcp/commit/8b35d7cc0c08dc2b1769e7fdd0da1e04fc776de9))
+
 ## [1.1.1](https://github.com/zaggino/postgres-mcp/compare/v1.1.0...v1.1.1) (2026-12-10)
 
 

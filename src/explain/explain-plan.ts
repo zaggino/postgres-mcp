@@ -37,6 +37,38 @@ function queryPlan(rows: readonly Row[]): unknown {
   return row ? parsePlanColumn(cell.value(row, 'QUERY PLAN')) : undefined;
 }
 
+/** EXPLAIN (GENERIC_PLAN) needs PostgreSQL 16. */
+const GENERIC_PLAN_MIN_VERSION = 16;
+
+interface ExplainOptions {
+  readonly analyze?: boolean;
+  readonly genericPlan: boolean;
+  readonly hypotheticalIndexes?: readonly IndexDefinition[];
+}
+
+/** The EXPLAIN statement, preceded by one `hypopg_create_index` call per hypothetical index. */
+function explainStatement(
+  query: string,
+  { analyze = false, genericPlan, hypotheticalIndexes = [] }: ExplainOptions
+): string {
+  const options = ['FORMAT JSON'];
+  if (analyze) {
+    options.push('ANALYZE');
+  }
+  if (genericPlan) {
+    options.push('GENERIC_PLAN');
+  }
+  if (hypotheticalIndexes.length > 0) {
+    options.push('COSTS TRUE');
+  }
+  // The driver resets the session after the call, which drops these hypothetical indexes.
+  const createIndexes = SafeSqlDriver.paramSqlToQuery(
+    'SELECT hypopg_create_index({});'.repeat(hypotheticalIndexes.length),
+    hypotheticalIndexes.map((idx) => idx.definition)
+  );
+  return `${createIndexes}EXPLAIN (${options.join(', ')}) ${query}`;
+}
+
 /** Tool for generating and analyzing PostgreSQL explain plans. */
 export class ExplainPlanTool {
   readonly sqlDriver: SqlExecutor;
@@ -54,10 +86,8 @@ export class ExplainPlanTool {
     if (ExplainPlanTool.hasBindVariables(query)) {
       const hasLike = ExplainPlanTool.hasLikeExpressions(query);
 
-      const meetsPgVersionRequirement = (await getPostgresVersion(this.sqlDriver)) >= 16;
-
-      // PostgreSQL < 16, or LIKE expressions (which don't work with GENERIC_PLAN)
-      if (!meetsPgVersionRequirement || hasLike) {
+      // LIKE expressions don't work with GENERIC_PLAN
+      if (hasLike || (await getPostgresVersion(this.sqlDriver)) < GENERIC_PLAN_MIN_VERSION) {
         const bindParams = new SqlBindParams(this.sqlDriver, new CatalogColumns(this.sqlDriver));
         query = await bindParams.replaceParameters(query);
       } else {
@@ -70,8 +100,8 @@ export class ExplainPlanTool {
 
   /** Generate an EXPLAIN plan for a SQL query. */
   async explain(sqlQuery: string, doAnalyze = false): Promise<ExplainPlanArtifact | ErrorResult> {
-    const { query: modifiedSqlQuery, useGenericPlan } = await this.replaceQueryParametersIfNeeded(sqlQuery);
-    return await this.runExplainQuery(modifiedSqlQuery, doAnalyze, useGenericPlan);
+    const { query, useGenericPlan } = await this.replaceQueryParametersIfNeeded(sqlQuery);
+    return await this.runExplainQuery(query, { analyze: doAnalyze, genericPlan: useGenericPlan });
   }
 
   /** Generate an EXPLAIN ANALYZE plan for a SQL query. */
@@ -84,39 +114,19 @@ export class ExplainPlanTool {
     sqlQuery: string,
     hypotheticalIndexes: readonly IndexDefinition[]
   ): Promise<HypotheticalPlanComparison | ErrorResult> {
-    try {
-      const indexes = new Map(hypotheticalIndexes.map((definition) => [definition.key, definition]));
+    const indexes = [...new Map(hypotheticalIndexes.map((definition) => [definition.key, definition])).values()];
+    // Replaced once: sampled parameter values can differ between runs, and both plans must see the same query.
+    const { query, useGenericPlan } = await this.replaceQueryParametersIfNeeded(sqlQuery);
 
-      // Replaced once: both plans must see the same query text.
-      const { query: modifiedSqlQuery, useGenericPlan } = await this.replaceQueryParametersIfNeeded(sqlQuery);
-
-      const current = await this.runExplainQuery(modifiedSqlQuery, false, useGenericPlan);
-      if (current instanceof ErrorResult) {
-        return current;
-      }
-
-      const planData = await this.generateExplainPlanWithHypotheticalIndexes(
-        modifiedSqlQuery,
-        [...indexes.values()],
-        useGenericPlan
-      );
-
-      // Check if we got a valid plan
-      if (!(isJsonObject(planData) && 'Plan' in planData)) {
-        return new ErrorResult('Failed to generate a valid explain plan with the hypothetical indexes');
-      }
-
-      try {
-        return new HypotheticalPlanComparison(current, ExplainPlanArtifact.fromJsonData(planData));
-      } catch (error) {
-        return new ErrorResult(`Error converting explain plan: ${errorMessage(error)}`);
-      }
-    } catch (error) {
-      logLine(`Error in explain_with_hypothetical_indexes: ${errorMessage(error)}`);
-      return new ErrorResult(`Error generating explain plan with hypothetical indexes: ${errorMessage(error)}`, {
-        cause: error,
-      });
+    const current = await this.runExplainQuery(query, { genericPlan: useGenericPlan });
+    if (current instanceof ErrorResult) {
+      return current;
     }
+    const hypothetical = await this.runExplainQuery(query, {
+      genericPlan: useGenericPlan,
+      hypotheticalIndexes: indexes,
+    });
+    return hypothetical instanceof ErrorResult ? hypothetical : new HypotheticalPlanComparison(current, hypothetical);
   }
 
   /** Check if a query contains bind variables ($1, $2, etc). */
@@ -129,22 +139,9 @@ export class ExplainPlanTool {
     return LIKE_PATTERN.test(query);
   }
 
-  private async runExplainQuery(
-    query: string,
-    analyze: boolean,
-    genericPlan: boolean
-  ): Promise<ExplainPlanArtifact | ErrorResult> {
+  private async runExplainQuery(query: string, options: ExplainOptions): Promise<ExplainPlanArtifact | ErrorResult> {
     try {
-      const explainOptions = ['FORMAT JSON'];
-      if (analyze) {
-        explainOptions.push('ANALYZE');
-      }
-      if (genericPlan) {
-        explainOptions.push('GENERIC_PLAN');
-      }
-
-      const explainQ = `EXPLAIN (${explainOptions.join(', ')}) ${query}`;
-      const rows = await queryRows(this.sqlDriver, explainQ);
+      const rows = await queryRows(this.sqlDriver, explainStatement(query, options));
       const queryPlanData = queryPlan(rows);
       if (queryPlanData === undefined) {
         return new ErrorResult('No results returned from EXPLAIN');
@@ -178,24 +175,10 @@ export class ExplainPlanTool {
     useGenericPlan = false
   ): Promise<unknown> {
     try {
-      const hypothetical = indexes.length > 0;
-      const createIndexesQuery = SafeSqlDriver.paramSqlToQuery(
-        'SELECT hypopg_create_index({});'.repeat(indexes.length),
-        indexes.map((idx) => idx.definition)
+      const planResult = await queryRows(
+        this.sqlDriver,
+        explainStatement(queryText, { genericPlan: useGenericPlan, hypotheticalIndexes: indexes })
       );
-
-      // Execute explain with the indexes
-      const explainOptions = ['FORMAT JSON'];
-      if (useGenericPlan) {
-        explainOptions.push('GENERIC_PLAN');
-      }
-      if (hypothetical) {
-        explainOptions.push('COSTS TRUE');
-      }
-
-      const explainPlanQuery = `${createIndexesQuery}EXPLAIN (${explainOptions.join(', ')}) ${queryText}`;
-      // The driver resets the session after the call, which drops these hypothetical indexes.
-      const planResult = await queryRows(this.sqlDriver, explainPlanQuery);
 
       const planData = queryPlan(planResult);
       return Array.isArray(planData) ? (planData[0] as unknown) : undefined;

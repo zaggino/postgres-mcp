@@ -239,7 +239,7 @@ describe(ExplainPlanTool, () => {
     ]);
 
     expect(result).toBeInstanceOf(ErrorResult);
-    expect(result).toHaveProperty('value', 'Failed to generate a valid explain plan with the hypothetical indexes');
+    expect(result).toHaveProperty('value', 'No results returned from EXPLAIN');
   });
 
   it('replaces bind variables for LIKE queries even on PostgreSQL 16', async () => {
@@ -258,9 +258,7 @@ describe(ExplainPlanTool, () => {
     const result = await new ExplainPlanTool(driver).explain('SELECT * FROM users WHERE name LIKE $1');
 
     expect(result).toBeInstanceOf(ExplainPlanArtifact);
-    const sent = sentQueries(executeResultSet);
-    expect(sent.some((q) => q.includes('server_version_num'))).toBe(true);
-    const explainCall = sent.find((q) => q.includes('EXPLAIN'));
+    const explainCall = sentQueries(executeResultSet).find((q) => q.includes('EXPLAIN'));
     expect(explainCall).toBeDefined();
     expect(explainCall).not.toContain('GENERIC_PLAN');
     expect(explainCall).toContain("LIKE '%John%'");
@@ -299,14 +297,12 @@ describe(ExplainPlanTool, () => {
     ]);
 
     expect(result).toBeInstanceOf(HypotheticalPlanComparison);
-    const explainCalls = sentQueries(executeResultSet).filter((q) => q.includes('hypopg_create_index'));
-    expect(explainCalls).toHaveLength(1);
-    expect(sentQueries(executeResultSet).filter((q) => q.includes('EXPLAIN'))).toHaveLength(2);
-    const [explainCall] = explainCalls;
-    expect(explainCall).toContain('hypopg_create_index');
-    expect(explainCall).toContain('LOWER(primary_title)');
-    expect(explainCall).toContain('LOWER(original_title)');
-    expect(explainCall).toContain('start_year DESC');
+    const hypotheticalCalls = sentQueries(executeResultSet).filter((q) => q.includes('hypopg_create_index'));
+    expect(hypotheticalCalls).toHaveLength(1);
+    const [hypotheticalCall] = hypotheticalCalls;
+    expect(hypotheticalCall).toContain('LOWER(primary_title)');
+    expect(hypotheticalCall).toContain('LOWER(original_title)');
+    expect(hypotheticalCall).toContain('start_year DESC');
   });
 
   it('compares a plain EXPLAIN with the hypothetical one, both on the same query text', async () => {

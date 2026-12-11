@@ -134,17 +134,14 @@ export class PlanNode {
   }
 }
 
+/** The ` on <table> using <index>` part of a node's line, for the parts the node has. */
+function nodeTarget(node: PlanNode): string {
+  return (node.relationName ? ` on ${node.relationName}` : '') + (node.indexName ? ` using ${node.indexName}` : '');
+}
+
 function formatPlanNode(node: PlanNode, level = 0): string {
   const indent = '  '.repeat(level);
-  let output = `${indent}→ ${node.nodeType} (Cost: ${node.startupCost.toFixed(2)}..${node.totalCost.toFixed(2)})`;
-
-  // Add table name if present
-  if (node.relationName) {
-    output += ` on ${node.relationName}`;
-  }
-  if (node.indexName) {
-    output += ` using ${node.indexName}`;
-  }
+  let output = `${indent}→ ${node.nodeType} (Cost: ${node.startupCost.toFixed(2)}..${node.totalCost.toFixed(2)})${nodeTarget(node)}`;
 
   // Add rows information
   output += ` [Rows: ${node.planRows}]`;
@@ -178,15 +175,7 @@ function formatPlanNode(node: PlanNode, level = 0): string {
 }
 
 function extractNodeTypes(node: PlanNode, level = 0, result: string[] = []): string[] {
-  const indent = '  '.repeat(level);
-  let nodeInfo = `${indent}→ ${node.nodeType}`;
-  if (node.relationName) {
-    nodeInfo += ` on ${node.relationName}`;
-  }
-  if (node.indexName) {
-    nodeInfo += ` using ${node.indexName}`;
-  }
-  result.push(nodeInfo);
+  result.push(`${'  '.repeat(level)}→ ${node.nodeType}${nodeTarget(node)}`);
   for (const child of node.children) {
     extractNodeTypes(child, level + 1, result);
   }

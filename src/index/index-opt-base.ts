@@ -54,7 +54,7 @@ export interface QueryWeight {
 
 /** The chosen indexes and the cost of the workload with them. */
 export interface IndexConfiguration {
-  readonly indexes: Set<IndexRecommendation>;
+  readonly indexes: Set<IndexCandidate>;
   readonly cost: number;
 }
 
@@ -74,27 +74,19 @@ function isEmptyPlan(plan: unknown): boolean {
   return !plan;
 }
 
-/** A candidate or recommended index with its size estimate. */
-export interface IndexRecommendation {
+/** A candidate index; `potentialProblematicReason` flags one the advisor would rather not recommend. */
+export interface IndexCandidate {
   readonly index: IndexDefinition;
-  readonly estimatedSizeBytes: number;
   readonly potentialProblematicReason: string | null;
 }
 
-export function indexRecommendation(
-  table: string,
-  columns: readonly string[],
-  using = 'btree',
-  estimatedSizeBytes = 0,
-  potentialProblematicReason: string | null = null
-): IndexRecommendation {
-  return { index: new IndexDefinition(table, columns, using), estimatedSizeBytes, potentialProblematicReason };
+export function indexCandidate(table: string, columns: readonly string[], using = 'btree'): IndexCandidate {
+  return { index: new IndexDefinition(table, columns, using), potentialProblematicReason: null };
 }
 
-/** A recommended index with benefit estimation. */
-export interface IndexRecommendationAnalysis {
-  readonly definition: string;
-  readonly indexRecommendation: IndexRecommendation;
+/** A recommended index with its size and benefit estimation. */
+export interface IndexRecommendationAnalysis extends IndexCandidate {
+  readonly estimatedSizeBytes: number;
   readonly individualBaseCost: number;
   readonly individualRecommendationCost: number;
   readonly progressiveBaseCost: number;
@@ -420,7 +412,7 @@ export abstract class IndexTuningBase {
     const budgetBytes = this.budgetMb * MEGABYTE;
     const individualBaseCost = await this.evaluateConfigurationCost(queryWeights, []);
     let progressiveBaseCost = individualBaseCost;
-    const indexesSoFar: IndexRecommendation[] = [];
+    const indexesSoFar: IndexCandidate[] = [];
     for (const recommendation of bestConfig.indexes) {
       indexesSoFar.push(recommendation);
       const progressiveCost = await this.evaluateConfigurationCost(
@@ -432,13 +424,13 @@ export abstract class IndexTuningBase {
       const size = await this.estimateIndexSize(recommendation.index.table, recommendation.index.columns);
       if (budgetBytes < 0 || totalSize + size <= budgetBytes) {
         recommendations.push({
-          indexRecommendation: { ...recommendation, estimatedSizeBytes: size },
+          ...recommendation,
+          estimatedSizeBytes: size,
           progressiveBaseCost,
           progressiveRecommendationCost: progressiveCost,
           individualBaseCost,
           individualRecommendationCost: individualCost,
           queries: queryWeights.map(({ query }) => query),
-          definition: recommendation.index.definition,
         });
         progressiveBaseCost = progressiveCost;
         totalSize += size;

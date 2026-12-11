@@ -2,7 +2,7 @@ import { ExplainPlanArtifact } from '../artifacts.ts';
 import { UsageError } from '../errors.ts';
 import type { AdvisorRecommendation, AdvisorResult, QueryImpact } from './advisor-result.ts';
 import { costBenefit, NO_COSTS } from './advisor-result.ts';
-import type { IndexTuningResult } from './index-opt-base.ts';
+import type { IndexCandidate, IndexTuningResult } from './index-opt-base.ts';
 import { IndexTuningBase } from './index-opt-base.ts';
 
 const LONG_TEXT_WARNING =
@@ -18,11 +18,8 @@ interface ExecuteAnalysisOptions {
   queryList?: string[];
 }
 
-function warningFor(reason: string | null): string | undefined {
-  if (reason === 'long_text_column') {
-    return LONG_TEXT_WARNING;
-  }
-  return reason ? `This index is potentially problematic because it includes a ${reason} column.` : undefined;
+function warningFor(reason: IndexCandidate['potentialProblematicReason']): string | undefined {
+  return reason === 'long_text_column' ? LONG_TEXT_WARNING : undefined;
 }
 
 /** Presentation of index tuning recommendations as the advisor tools' structured result. */

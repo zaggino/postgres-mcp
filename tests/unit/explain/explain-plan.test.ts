@@ -9,13 +9,14 @@ import type { SqlExecutor } from '../../../src/sql/safe-sql.ts';
 import type { ResultSet, Row } from '../../../src/sql/sql-driver.ts';
 import { fakeExecutor, sentQueries } from '../../support/fake-executor.ts';
 
-const bindParams = vi.hoisted(() => ({ replacement: '' }));
+/** `{n}` in the replacement becomes the number of the replacement call, so each sampling gives different text. */
+const bindParams = vi.hoisted(() => ({ replacement: '', calls: 0 }));
 
 vi.mock('../../../src/sql/bind-params.ts', () => ({
   SqlBindParams: class {
-    readonly replacement = bindParams.replacement;
     replaceParameters(): Promise<string> {
-      return Promise.resolve(this.replacement);
+      bindParams.calls += 1;
+      return Promise.resolve(bindParams.replacement.replace('{n}', String(bindParams.calls)));
     }
   },
 }));
@@ -61,6 +62,7 @@ const analyzedPlan = {
 
 beforeEach(() => {
   resetPostgresVersionCache();
+  bindParams.calls = 0;
 });
 
 describe(ExplainPlanTool, () => {
@@ -239,7 +241,27 @@ describe(ExplainPlanTool, () => {
     ]);
 
     expect(result).toBeInstanceOf(ErrorResult);
-    expect(result).toHaveProperty('value', 'No results returned from EXPLAIN');
+    expect(result).toHaveProperty('value', 'Plan with hypothetical indexes: No results returned from EXPLAIN');
+  });
+
+  it('samples bind variables once, so the current and the hypothetical plan explain the same query', async () => {
+    bindParams.replacement = "SELECT * FROM users WHERE name LIKE 'sample{n}'";
+    const { driver, executeResultSet } = createDriver();
+    executeResultSet.mockImplementation((query) =>
+      Promise.resolve(
+        query.includes('EXPLAIN') ? cell({ 'QUERY PLAN': [seqScanPlan] }) : cell({ server_version_num: '160000' })
+      )
+    );
+
+    const result = await new ExplainPlanTool(driver).explainWithHypotheticalIndexes(
+      'SELECT * FROM users WHERE name LIKE $1',
+      [IndexDefinition.fromElements('users', ['name'])]
+    );
+
+    expect(result).toBeInstanceOf(HypotheticalPlanComparison);
+    const explains = sentQueries(executeResultSet).filter((q) => q.includes('EXPLAIN'));
+    expect(explains).toHaveLength(2);
+    expect(explains.every((q) => q.endsWith("LIKE 'sample1'"))).toBe(true);
   });
 
   it('replaces bind variables for LIKE queries even on PostgreSQL 16', async () => {

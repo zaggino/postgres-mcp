@@ -171,3 +171,8 @@ export class IndexDefinition {
     return this.definition;
   }
 }
+
+/** The indexes without duplicates by `key`, first occurrence kept. */
+export function uniqueIndexes(indexes: readonly IndexDefinition[]): IndexDefinition[] {
+  return [...new Map(indexes.map((idx) => [idx.key, idx])).values()];
+}

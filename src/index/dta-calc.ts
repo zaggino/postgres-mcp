@@ -179,7 +179,6 @@ export class DatabaseTuningAdvisor extends IndexTuningBase {
     }
 
     const currentCost = await this.evaluateConfigurationCost(queryWeights, []);
-    // The candidates themselves, so the search keeps everything the candidate step set on them
     return await this.enumerateGreedy(queryWeights, new Set(), currentCost, new Set(allCandidates));
   }
 
@@ -307,7 +306,7 @@ export class DatabaseTuningAdvisor extends IndexTuningBase {
 
         // A configuration the planner costs at zero cannot be beaten.
         const testObjective =
-          testTime > 0 && testSpace > 0 ? Math.log(testTime) + alpha * Math.log(testSpace) : Number.NEGATIVE_INFINITY;
+          testTime > 0 ? Math.log(testTime) + alpha * Math.log(testSpace) : Number.NEGATIVE_INFINITY;
 
         // The objective must improve on the current configuration's, not on the round's best so far.
         if (testObjective >= currentObjective) {
@@ -454,13 +453,10 @@ export class DatabaseTuningAdvisor extends IndexTuningBase {
     // Filter candidates based on column information
     return candidates.flatMap((candidate) => {
       const keys = candidate.index.columns.map((column) => pairKey(candidate.index.table, column));
-      const firstProblem = keys.findIndex((key) => problematicColumns.has(key));
-      // Columns before a problematic one still mark the candidate as potentially problematic
-      const examined = firstProblem === -1 ? keys : keys.slice(0, firstProblem);
-      if (firstProblem !== -1) {
+      if (keys.some((key) => problematicColumns.has(key))) {
         return [];
       }
-      return examined.some((key) => potentialProblematicColumns.has(key))
+      return keys.some((key) => potentialProblematicColumns.has(key))
         ? [{ ...candidate, potentialProblematicReason: 'long_text_column' }]
         : [candidate];
     });

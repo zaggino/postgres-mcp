@@ -901,35 +901,22 @@ test('greedy enumeration stops at the minimum time improvement', async () => {
 
   dta.paretoAlpha = 2;
 
+  const runGreedy = () => dta.enumerateGreedy(queries, new Set(), baseCost, new Set(candidateIndexes));
+
   // 5% threshold: stops after 3 indexes
   dta.minTimeImprovement = 0.05;
-  const { indexes: finalIndexes, cost: finalCost } = await dta.enumerateGreedy(
-    queries,
-    new Set(),
-    baseCost,
-    new Set(candidateIndexes)
-  );
+  const { indexes: finalIndexes, cost: finalCost } = await runGreedy();
   expect(finalIndexes.size).toBe(3);
   expect(finalCost).toBe(504);
 
   // A lower threshold includes more indexes
   dta.minTimeImprovement = 0.015;
-  const { indexes: lowerThresholdIndexes } = await dta.enumerateGreedy(
-    queries,
-    new Set(),
-    baseCost,
-    new Set(candidateIndexes)
-  );
+  const { indexes: lowerThresholdIndexes } = await runGreedy();
   expect(lowerThresholdIndexes.size).toBeGreaterThanOrEqual(3);
 
   // A higher threshold includes only the first index
   dta.minTimeImprovement = 0.25;
-  const { indexes: higherThresholdIndexes } = await dta.enumerateGreedy(
-    queries,
-    new Set(),
-    baseCost,
-    new Set(candidateIndexes)
-  );
+  const { indexes: higherThresholdIndexes } = await runGreedy();
   expect(higherThresholdIndexes.size).toBe(1);
 });
 

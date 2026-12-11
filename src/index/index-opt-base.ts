@@ -9,7 +9,7 @@ import { CatalogColumns } from '../sql/catalog-columns.ts';
 import * as cell from '../sql/cells.ts';
 import { TableAliasVisitor } from '../sql/column-collector.ts';
 import { readPgStatStatements, requireHypopg } from '../sql/extension-utils.ts';
-import { IndexDefinition } from '../sql/index-definition.ts';
+import { IndexDefinition, uniqueIndexes } from '../sql/index-definition.ts';
 import { AstNode, parseSql } from '../sql/pg-ast.ts';
 import type { SqlExecutor } from '../sql/safe-sql.ts';
 import { SafeSqlDriver, queryRows } from '../sql/safe-sql.ts';
@@ -63,10 +63,6 @@ export function configurationKey(indexes: readonly IndexDefinition[]): string {
   return JSON.stringify([...new Set(indexes.map((idx) => idx.key))].sort());
 }
 
-function uniqueIndexes(indexes: readonly IndexDefinition[]): IndexDefinition[] {
-  return [...new Map(indexes.map((idx) => [idx.key, idx])).values()];
-}
-
 function isEmptyPlan(plan: unknown): boolean {
   if (isJsonObject(plan)) {
     return Object.keys(plan).length === 0;
@@ -77,7 +73,7 @@ function isEmptyPlan(plan: unknown): boolean {
 /** A candidate index; `potentialProblematicReason` flags one the advisor would rather not recommend. */
 export interface IndexCandidate {
   readonly index: IndexDefinition;
-  readonly potentialProblematicReason: string | null;
+  readonly potentialProblematicReason: 'long_text_column' | null;
 }
 
 export function indexCandidate(table: string, columns: readonly string[], using = 'btree'): IndexCandidate {
@@ -91,7 +87,7 @@ export interface IndexRecommendationAnalysis extends IndexCandidate {
   readonly individualRecommendationCost: number;
   readonly progressiveBaseCost: number;
   readonly progressiveRecommendationCost: number;
-  readonly queries: string[];
+  readonly queries: readonly string[];
 }
 
 /** Results of index tuning analysis. */
@@ -281,7 +277,7 @@ export abstract class IndexTuningBase {
     }
 
     const explainPlanTool = new ExplainPlanTool(this.sqlDriver);
-    const plan = await explainPlanTool.generateExplainPlanWithHypotheticalIndexes(queryText, uniqueIndexes(indexes));
+    const plan = await explainPlanTool.generateExplainPlanWithHypotheticalIndexes(queryText, indexes);
 
     const result = isJsonObject(plan) ? { ...plan } : {};
     this.explainPlansCache.set(cacheKey, result);

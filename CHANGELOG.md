@@ -1,5 +1,18 @@
 # Changelog
 
+## [1.2.0](https://github.com/zaggino/postgres-mcp/compare/v1.1.1...v1.2.0) (2026-12-15)
+
+
+### Features
+
+* **explain:** compare the current plan with the hypothetical one ([#72](https://github.com/zaggino/postgres-mcp/issues/72)) ([8b35d7c](https://github.com/zaggino/postgres-mcp/commit/8b35d7cc0c08dc2b1769e7fdd0da1e04fc776de9))
+
+
+### Bug Fixes
+
+* **explain:** count index scans by plan node type ([#75](https://github.com/zaggino/postgres-mcp/issues/75)) ([96ccf1a](https://github.com/zaggino/postgres-mcp/commit/96ccf1acdb17cd7c46e105e82e95fd7f4c4df13e))
+* **sql:** make SafeSqlDriver force read-only transactions itself ([#74](https://github.com/zaggino/postgres-mcp/issues/74)) ([d0ffae0](https://github.com/zaggino/postgres-mcp/commit/d0ffae04473cd3cdeb06f6d537e5305a829b0827))
+
 ## [1.1.1](https://github.com/zaggino/postgres-mcp/compare/v1.1.0...v1.1.1) (2026-12-10)
 
 

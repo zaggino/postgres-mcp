@@ -2,7 +2,8 @@ import { expect, test } from 'vitest';
 
 import { createServer } from '../../../src/server.ts';
 import { AccessMode, getSqlDriver } from '../../../src/sql/driver-factory.ts';
-import { DbConnPool } from '../../../src/sql/sql-driver.ts';
+import { SafeSqlDriver } from '../../../src/sql/safe-sql.ts';
+import { DbConnPool, SqlDriver } from '../../../src/sql/sql-driver.ts';
 import { createFakePool, noRowsResult, rowsResult } from '../../support/fake-pool.ts';
 import { connectClient } from '../../support/mcp-client.ts';
 import { createTestRegistry } from '../../support/registry.ts';
@@ -33,6 +34,24 @@ test('restricted mode is read-only by default', async () => {
 
 test('restricted mode stays read-only when readOnly=false is passed', async () => {
   await expect(beginStatementFor(AccessMode.RESTRICTED, false)).resolves.toBe('BEGIN TRANSACTION READ ONLY');
+});
+
+test.each([
+  { name: 'a one-shot query', run: (driver: SafeSqlDriver) => driver.executeResultSet('SELECT 1') },
+  {
+    name: 'a transaction',
+    run: (driver: SafeSqlDriver) => driver.transaction((tx) => tx.executeResultSet('SELECT 1')),
+  },
+])('a SafeSqlDriver over a writable driver still runs $name in a READ ONLY transaction', async ({ run }) => {
+  const fake = createFakePool(({ text }) => [
+    text.includes('pg_catalog.pg_proc') ? noRowsResult : rowsResult([{ test: 'value' }]),
+  ]);
+  const conn = new DbConnPool('postgresql://user:pass@localhost/db', () => fake.pool);
+  const driver = new SafeSqlDriver(new SqlDriver({ conn, readOnly: false }), []);
+
+  await run(driver);
+
+  expect(fake.queries.find((q) => q.text.startsWith('BEGIN'))?.text).toBe('BEGIN TRANSACTION READ ONLY');
 });
 
 async function statementsSentBy(name: string, args: Record<string, unknown>): Promise<string[]> {

@@ -211,7 +211,7 @@ async function runsReadOnly(...queries: string[]): Promise<true | string> {
       return `rejected ${query}: ${String(error)}`;
     }
   }
-  const expected = queries.map((query) => [PREFIX + query, null, { restrictedSession: true }]);
+  const expected = queries.map((query) => [PREFIX + query, null, { restrictedSession: true, readOnly: true }]);
   return (
     isDeepStrictEqual(withoutPrecheck(executeResultSet.mock.calls), expected) ||
     `unexpected calls: ${JSON.stringify(executeResultSet.mock.calls)}`
@@ -880,7 +880,7 @@ describe('SafeSqlDriver.executeTable', () => {
     await new SafeSqlDriver(inner, []).executeTable('SELECT 1');
 
     expect(inner.executeTable.mock.calls).toEqual([
-      [`${PREFIX}SELECT 1`, { restrictedSession: true, precheck: expect.any(Object) as unknown }],
+      [`${PREFIX}SELECT 1`, { restrictedSession: true, readOnly: true, precheck: expect.any(Object) as unknown }],
     ]);
   });
 });

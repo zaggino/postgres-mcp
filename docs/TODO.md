@@ -62,7 +62,7 @@ About 12 lines in `src/` and 5 in `tests/` that mention upstream or Python, and 
 
 ## 2026-11-28 · Minor · Refactor · `SqlExecutor` carries parameters only `SafeSqlDriver` uses
 
-`executeResultSet(query, params?, options?)` is part of the public seam, but only `SafeSqlDriver` passes `params` to its inner driver. `options` (`QueryOptions`, also on `executeTable`) has no public user left: only `SafeSqlDriver` passes `restrictedSession` and `precheck`, and `SafeSqlDriver` ignores any it is given. Type `SafeSqlDriver`'s inner driver as the concrete driver contract and shrink the public seam to `executeResultSet(query)` and `executeTable(query)`. Also move the static `SafeSqlDriver.executeParamQuery`, which works on any executor, to a free function next to `queryRows`.
+`executeResultSet(query, params?, options?)` is part of the public seam, but only `SafeSqlDriver` passes `params` to its inner driver. `options` (`QueryOptions`, also on `executeTable`) has no public user left: only `SafeSqlDriver` passes `restrictedSession`, `readOnly` and `precheck`, and `SafeSqlDriver` ignores any it is given. Type `SafeSqlDriver`'s inner driver as the concrete driver contract and shrink the public seam to `executeResultSet(query)` and `executeTable(query)`. Also move the static `SafeSqlDriver.executeParamQuery`, which works on any executor, to a free function next to `queryRows`. The shrunk seam must still let `SafeSqlDriver` force a READ ONLY transaction.
 
 ## 2026-11-28 · Minor · Refactor · The driver has two row paths
 
@@ -131,10 +131,6 @@ Since domain CHECKs moved to a name-independent arm, `typeArm` in `src/sql/shado
 ## 2026-12-03 · Minor · Refactor · `TableAliasVisitor` and `Visitor` serve only whole-statement table lists
 
 The column collector builds each level's scope from its FROM items (`scopeOf` in `src/sql/column-collector.ts`), so `TableAliasVisitor` there and the pglast-style `Visitor` it extends (`src/sql/pg-ast.ts`) remain only for `isAnalyzableStmt` (`src/index/index-opt-base.ts`), which lists every table of a statement, and `SqlBindParams.parseScope` (`src/sql/bind-params.ts`) and its test helper, which read every alias. Replace both with a plain recursive walk over the tree and delete `Visitor`. The visitor also keeps one set of CTE names for the whole statement, so a CTE defined in one branch hides a real table of the same name in another, and `isAnalyzableStmt` can then skip a query that reads only that table; the new walk should scope CTE names to the statement that defines them.
-
-## 2026-12-10 · Minor · Security · Restricted mode is read-only only because `getSqlDriver` builds it so
-
-`SafeSqlDriver` (`src/sql/safe-sql.ts`) no longer asks its inner driver for a read-only transaction. Restricted SQL runs in `BEGIN TRANSACTION READ ONLY` because `getSqlDriver` (`src/sql/driver-factory.ts`) builds the inner `SqlDriver` with `readOnly: true` in restricted mode. Today that is the only place either class is constructed in `src`, so no path runs restricted SQL read-write. A `SafeSqlDriver` built some other way, for example by a `getSqlDriver` replacement passed to `DatabaseRegistry`, would run validated SQL in a writable transaction that commits. The READ ONLY transaction is the second line of defence behind the allowlist. Options: let `TransactionOptions` carry `readOnly` and have `SafeSqlDriver` always pass it, or type `SafeSqlDriver`'s inner driver as one that is known to be read-only.
 
 ## 2026-12-10 · Minor · Tests · Transaction-body failure paths without a unit test
 

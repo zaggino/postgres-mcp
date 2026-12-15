@@ -462,6 +462,8 @@ export interface QueryOptions {
    * validator assumes; restricted mode sets it. A timeout of such a call is reported as a RestrictedQueryTimeoutError.
    */
   restrictedSession?: boolean;
+  /** Opens the call's transaction READ ONLY even when the driver is not read-only. */
+  readOnly?: boolean;
   /**
    * A query run on the call's connection inside its transaction before the call's query. `check` gets its rows and
    * throws to refuse the call; a refusal should be a `CallRefusedError`, which leaves the connection usable.
@@ -470,7 +472,7 @@ export interface QueryOptions {
 }
 
 /** Per-call options of `transaction`. */
-export type TransactionOptions = Pick<QueryOptions, 'restrictedSession'>;
+export type TransactionOptions = Pick<QueryOptions, 'restrictedSession' | 'readOnly'>;
 
 /** Runs queries; what a transaction body gets. */
 export interface QueryExecutor {
@@ -955,7 +957,7 @@ export class SqlDriver implements SqlExecutor {
     const client = await this.#checkout(conn);
     return await executeWithClient(client, conn, (c) => fn(new ClientExecutor(c, conn, this.signal)), {
       restrictedSession: options.restrictedSession ?? false,
-      readOnly: this.readOnly,
+      readOnly: this.readOnly || options.readOnly === true,
       statementTimeoutSeconds: this.statementTimeoutSeconds,
       signal: this.signal,
     });

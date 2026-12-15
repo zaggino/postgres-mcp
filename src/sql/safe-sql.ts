@@ -9,8 +9,11 @@ const SQL_COMMENT_PREFIX = '/* postgres-mcp */';
 export type { QueryExecutor, SqlExecutor } from './sql-driver.ts';
 export { poolCacheKey } from './sql-driver.ts';
 
-/** The session options of every restricted call, a one-shot query and a transaction alike. */
-const RESTRICTED_SESSION = { restrictedSession: true } as const;
+/**
+ * The options of every restricted call, a one-shot query and a transaction alike: it runs in a restricted session in a
+ * READ ONLY transaction, whatever the inner driver was built with.
+ */
+const RESTRICTED_SESSION = { restrictedSession: true, readOnly: true } as const;
 
 /** The rows of the last statement's result; empty when it returned no rows or no result set. */
 export async function queryRows(executor: QueryExecutor, query: string): Promise<Row[]> {

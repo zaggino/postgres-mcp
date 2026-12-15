@@ -848,7 +848,7 @@ export interface SqlDriverOptions {
 /**
  * An executor bound to one checked-out client, so its queries run inside the call's transaction, and the one place a
  * query's last result is shaped. The transaction already decides read-only and the call already set the session, so
- * `restrictedSession` is ignored and `precheck` runs before the query.
+ * `restrictedSession` and `readOnly` are ignored and `precheck` runs before the query.
  */
 class ClientExecutor implements QueryExecutor {
   readonly pool: DbConnPool;

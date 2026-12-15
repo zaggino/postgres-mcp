@@ -132,10 +132,6 @@ Since domain CHECKs moved to a name-independent arm, `typeArm` in `src/sql/shado
 
 The column collector builds each level's scope from its FROM items (`scopeOf` in `src/sql/column-collector.ts`), so `TableAliasVisitor` there and the pglast-style `Visitor` it extends (`src/sql/pg-ast.ts`) remain only for `isAnalyzableStmt` (`src/index/index-opt-base.ts`), which lists every table of a statement, and `SqlBindParams.parseScope` (`src/sql/bind-params.ts`) and its test helper, which read every alias. Replace both with a plain recursive walk over the tree and delete `Visitor`. The visitor also keeps one set of CTE names for the whole statement, so a CTE defined in one branch hides a real table of the same name in another, and `isAnalyzableStmt` can then skip a query that reads only that table; the new walk should scope CTE names to the statement that defines them.
 
-## 2026-12-10 · Minor · Tests · Transaction-body failure paths without a unit test
-
-`executeWithClient` in `src/sql/sql-driver.ts` judges a failure by the first error in its cause chain that the client threw. Two paths a `transaction` body can take have no unit test. First, a 57014 that one body statement raises after running past `statement_timeout` should become a `QueryTimeoutError`, or a `RestrictedQueryTimeoutError` in restricted mode. Second, a Postgres statement error that the body wraps in a new error with `{ cause }` should keep the connection and leave the pool valid. Add one case each to `tests/unit/sql/sql-driver.test.ts`.
-
 ## 2026-12-10 · Minor · Tests · Discovery server and pool retirement paths without a test
 
 Four paths in the server resolution and pool retirement have no unit test:

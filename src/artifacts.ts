@@ -185,6 +185,18 @@ function extractNodeTypes(node: PlanNode, level = 0, result: string[] = []): str
   return result;
 }
 
+const SEQ_SCAN_TYPES: ReadonlySet<string> = new Set(['Seq Scan']);
+// A Bitmap Index Scan is not counted: it feeds a Bitmap Heap Scan and is not an index scan of the table.
+const INDEX_SCAN_TYPES: ReadonlySet<string> = new Set(['Index Scan', 'Index Only Scan']);
+
+function countNodes(node: PlanNode, nodeTypes: ReadonlySet<string>): number {
+  let count = nodeTypes.has(node.nodeType) ? 1 : 0;
+  for (const child of node.children) {
+    count += countNodes(child, nodeTypes);
+  }
+  return count;
+}
+
 /** Format a range the way Python's difflib does for unified diffs. */
 function formatRange(start: number, length: number): string {
   if (length === 1) {
@@ -219,9 +231,6 @@ function unifiedDiff(before: readonly string[], after: readonly string[]): strin
 }
 
 function diffPlanTrees(beforeTree: PlanNode, afterTree: PlanNode): string {
-  const beforeLines = formatPlanNode(beforeTree).split('\n');
-  const afterLines = formatPlanNode(afterTree).split('\n');
-
   const diffLines: string[] = [
     'PLAN CHANGES:',
     '------------',
@@ -244,17 +253,15 @@ function diffPlanTrees(beforeTree: PlanNode, afterTree: PlanNode): string {
   }
 
   // Compare scan methods used
-  const countMatching = (lines: string[], needle: string): number =>
-    lines.filter((line) => line.includes(needle)).length;
-  const beforeScans = countMatching(beforeLines, 'Seq Scan');
-  const afterScans = countMatching(afterLines, 'Seq Scan');
+  const beforeScans = countNodes(beforeTree, SEQ_SCAN_TYPES);
+  const afterScans = countNodes(afterTree, SEQ_SCAN_TYPES);
   if (beforeScans > afterScans) {
     diffLines.push(`- ${beforeScans - afterScans} sequential scans replaced with more efficient access methods`);
   }
 
   // Look for new index scans
-  const beforeIdxScans = countMatching(beforeLines, 'Index Scan');
-  const afterIdxScans = countMatching(afterLines, 'Index Scan');
+  const beforeIdxScans = countNodes(beforeTree, INDEX_SCAN_TYPES);
+  const afterIdxScans = countNodes(afterTree, INDEX_SCAN_TYPES);
   if (afterIdxScans > beforeIdxScans) {
     diffLines.push(`- ${afterIdxScans - beforeIdxScans} new index scans used`);
   }

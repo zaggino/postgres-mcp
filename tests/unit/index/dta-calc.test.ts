@@ -1185,6 +1185,70 @@ test('plan text and plan diff name the index of an index scan', () => {
   );
 });
 
+test('the plan diff counts an index-only scan as a new index scan', () => {
+  const seqPlan = {
+    Plan: {
+      'Node Type': 'Seq Scan',
+      'Relation Name': 'users',
+      'Startup Cost': 0,
+      'Total Cost': 10,
+      'Plan Rows': 1,
+      'Plan Width': 4,
+    },
+  };
+  const indexOnlyPlan = {
+    Plan: {
+      'Node Type': 'Index Only Scan',
+      'Relation Name': 'users',
+      'Index Name': 'users_email_idx',
+      'Startup Cost': 0,
+      'Total Cost': 2,
+      'Plan Rows': 1,
+      'Plan Width': 4,
+    },
+  };
+
+  expect(ExplainPlanArtifact.createPlanDiff(seqPlan, indexOnlyPlan)).toContain('- 1 new index scans used');
+});
+
+test('the plan diff does not count a bitmap index scan as a new index scan', () => {
+  const seqPlan = {
+    Plan: {
+      'Node Type': 'Seq Scan',
+      'Relation Name': 'users',
+      'Startup Cost': 0,
+      'Total Cost': 10,
+      'Plan Rows': 1,
+      'Plan Width': 4,
+    },
+  };
+  const bitmapPlan = {
+    Plan: {
+      'Node Type': 'Bitmap Heap Scan',
+      'Relation Name': 'users',
+      'Startup Cost': 0,
+      'Total Cost': 4,
+      'Plan Rows': 1,
+      'Plan Width': 4,
+      Plans: [
+        {
+          'Node Type': 'Bitmap Index Scan',
+          'Index Name': 'users_email_idx',
+          'Startup Cost': 0,
+          'Total Cost': 2,
+          'Plan Rows': 1,
+          'Plan Width': 0,
+        },
+      ],
+    },
+  };
+
+  const diff = ExplainPlanArtifact.createPlanDiff(seqPlan, bitmapPlan);
+
+  expect(diff).toContain('- 1 sequential scans replaced');
+  expect(diff).not.toContain('new index scans used');
+});
+
 test('validate workload keeps the case of literals and quoted identifiers', async () => {
   const dta = createAdvisor();
 

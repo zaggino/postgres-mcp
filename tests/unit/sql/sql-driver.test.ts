@@ -13,6 +13,8 @@ import {
   CallRefusedError,
   poolConfig,
   QueryCancelledError,
+  QueryTimeoutError,
+  RestrictedQueryTimeoutError,
   SqlDriver,
 } from '../../../src/sql/sql-driver.ts';
 import type { QueryHandler } from '../../support/fake-pool.ts';
@@ -244,6 +246,28 @@ test('a transaction body that wraps a lost-connection error destroys the client 
 
   expect(conn.isValid).toBe(false);
   expect(fake.releases.at(-1)).toBe(true);
+});
+
+test('a transaction body that wraps a statement error keeps the client and the pool valid', async () => {
+  const { fake, conn, driver } = driverFor(({ text }) => {
+    if (text === 'SELECT 2') {
+      throw databaseError('relation "missing" does not exist', '42P01');
+    }
+    return [noRowsResult];
+  });
+
+  await expect(
+    driver.transaction(async (tx) => {
+      try {
+        await tx.executeResultSet('SELECT 2');
+      } catch (error) {
+        throw new Error('wrapped', { cause: error });
+      }
+    })
+  ).rejects.toThrow('wrapped');
+
+  expect(conn.isValid).toBe(true);
+  expect(fake.releases.at(-1)).toBe(false);
 });
 
 test('a statement error whose rollback fails destroys the connection', async () => {
@@ -522,6 +546,39 @@ test('a 57014 on a later statement is judged by that statement alone, not by the
 
   expect(failure).toBeInstanceOf(pg.DatabaseError);
 });
+
+test.each([
+  { restrictedSession: false, expected: QueryTimeoutError },
+  { restrictedSession: true, expected: RestrictedQueryTimeoutError },
+])(
+  'a transaction body statement that runs past statement_timeout fails with $expected.name',
+  async ({ restrictedSession, expected }) => {
+    let now = 0;
+    const { driver } = driverFor(({ text }) => {
+      if (text === 'SELECT slow') {
+        now += 60_000;
+        throw databaseError('canceling statement due to statement timeout', '57014');
+      }
+      return [noRowsResult];
+    });
+    const timed = new SqlDriver({ conn: driver.connect(), statementTimeoutSeconds: 30 });
+    const clock = vi.spyOn(performance, 'now').mockImplementation(() => now);
+
+    const failure: unknown = await timed
+      .transaction(
+        async (tx) => {
+          await tx.executeResultSet('SELECT 1');
+          return await tx.executeResultSet('SELECT slow');
+        },
+        { restrictedSession }
+      )
+      .catch((error: unknown) => error);
+    clock.mockRestore();
+
+    expect(failure).toBeInstanceOf(expected);
+    expect(failure instanceof RestrictedQueryTimeoutError).toBe(restrictedSession);
+  }
+);
 
 test('a call cancelled between two queries of a transaction never sends the second', async () => {
   const controller = new AbortController();

@@ -136,10 +136,6 @@ The column collector builds each level's scope from its FROM items (`scopeOf` in
 
 `SafeSqlDriver` (`src/sql/safe-sql.ts`) no longer asks its inner driver for a read-only transaction. Restricted SQL runs in `BEGIN TRANSACTION READ ONLY` because `getSqlDriver` (`src/sql/driver-factory.ts`) builds the inner `SqlDriver` with `readOnly: true` in restricted mode. Today that is the only place either class is constructed in `src`, so no path runs restricted SQL read-write. A `SafeSqlDriver` built some other way, for example by a `getSqlDriver` replacement passed to `DatabaseRegistry`, would run validated SQL in a writable transaction that commits. The READ ONLY transaction is the second line of defence behind the allowlist. Options: let `TransactionOptions` carry `readOnly` and have `SafeSqlDriver` always pass it, or type `SafeSqlDriver`'s inner driver as one that is known to be read-only.
 
-## 2026-12-10 · Minor · Tests · Transaction-body failure paths without a unit test
-
-`executeWithClient` in `src/sql/sql-driver.ts` judges a failure by the first error in its cause chain that the client threw. Two paths a `transaction` body can take have no unit test. First, a 57014 that one body statement raises after running past `statement_timeout` should become a `QueryTimeoutError`, or a `RestrictedQueryTimeoutError` in restricted mode. Second, a Postgres statement error that the body wraps in a new error with `{ cause }` should keep the connection and leave the pool valid. Add one case each to `tests/unit/sql/sql-driver.test.ts`.
-
 ## 2026-12-10 · Minor · Tests · Discovery server and pool retirement paths without a test
 
 Four paths in the server resolution and pool retirement have no unit test:

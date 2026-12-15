@@ -368,4 +368,20 @@ describe(ExplainPlanTool, () => {
     );
     expect(text).toContain('PLAN CHANGES:');
   });
+
+  it('returns the current plan error without creating a hypothetical index', async () => {
+    const { driver, executeResultSet } = createDriver();
+    executeResultSet.mockResolvedValue(noResultSet);
+
+    const result = await new ExplainPlanTool(driver).explainWithHypotheticalIndexes('SELECT * FROM users', [
+      IndexDefinition.fromElements('users', ['name']),
+    ]);
+
+    expect(result).toBeInstanceOf(ErrorResult);
+    if (!(result instanceof ErrorResult)) {
+      throw new TypeError('expected an ErrorResult');
+    }
+    expect(result.value).toMatch(/^Current plan: /u);
+    expect(sentQueries(executeResultSet).some((q) => q.includes('hypopg_create_index'))).toBe(false);
+  });
 });

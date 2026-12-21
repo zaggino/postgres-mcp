@@ -275,6 +275,9 @@ test('a timestamp column is bound to a later date in a range than in an equality
   await expect(bind.replaceParameters('SELECT 1 FROM t WHERE created > $1')).resolves.toBe(
     "SELECT 1 FROM t WHERE created > '2023-01-15'"
   );
+  await expect(bind.replaceParameters('SELECT 1 FROM t WHERE created < $1')).resolves.toBe(
+    "SELECT 1 FROM t WHERE created < '2023-01-15'"
+  );
   await expect(bind.replaceParameters('SELECT 1 FROM t WHERE created = $1')).resolves.toBe(
     "SELECT 1 FROM t WHERE created = '2023-01-01'"
   );
@@ -309,7 +312,7 @@ test('each parameter of a join is bound from the statistics of its own column', 
       { users: ['id', 'name', 'status'], orders: ['id', 'user_id', 'amount', 'order_date'] },
       {
         'users.status': { ...NO_VALUES, ...TEXT, common_vals: '{active,inactive}', common_freqs: [0.6, 0.4] },
-        'orders.amount': { ...NO_VALUES, ...FLOAT8, histogram_bounds: '{10,50,100}' },
+        'orders.amount': { ...NO_VALUES, ...FLOAT8, common_vals: '{99.99}', histogram_bounds: '{10,50,100}' },
         'orders.order_date': { ...NO_VALUES, ...TIMESTAMP },
       }
     )
@@ -370,6 +373,14 @@ test('a parameter is not bound from a column whose name ends the compared column
 
   await expect(bind.replaceParameters('SELECT id FROM t WHERE user_id = $1')).resolves.toBe(
     `SELECT id FROM t WHERE user_id = '2'::"pg_catalog"."int8"`
+  );
+});
+
+test('a parameter compared with no plain column gets a generic value, not one from another column', async () => {
+  const bind = bindParams(statsDriver({ ...INT8, common_vals: '{1000}', common_freqs: [0.5], histogram_bounds: null }));
+
+  await expect(bind.replaceParameters('SELECT id FROM t WHERE lower(name) = $1')).resolves.toBe(
+    'SELECT id FROM t WHERE lower(name) = 44'
   );
 });
 

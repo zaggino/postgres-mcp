@@ -6,7 +6,7 @@ import { decodeArrayColumns } from '../../src/sql/array-types.ts';
 import { AccessMode } from '../../src/sql/driver-factory.ts';
 import { SafeSqlDriver } from '../../src/sql/safe-sql.ts';
 import { QueryCancelledError } from '../../src/sql/sql-driver.ts';
-import { executeSql } from '../../src/tools/sql.ts';
+import { executeSql, executeSqlTool } from '../../src/tools/sql.ts';
 import { fakeExecutor } from '../support/fake-executor.ts';
 import { arrayRowsResult, databaseError, noRowsResult, rowsResult } from '../support/fake-pool.ts';
 import type { QueryHandler } from '../support/fake-pool.ts';
@@ -143,4 +143,98 @@ test('execute_sql keeps every column of a result with duplicate column names, re
   const text = await callToolText(client, 'execute_sql', { database: 'a', sql: 'SELECT 1 AS a, 2 AS a, 3 AS a_2' });
 
   expect(text).toBe('[{"a":1,"a_3":2,"a_2":3}]');
+});
+
+/** What `execute_sql` answers for `sql` and what it sent after the new pool's probe, the session reset included. */
+async function callSql(sql: string, options: Parameters<typeof createTestRegistry>[1] = {}) {
+  const { registry, fakes } = createTestRegistry(['a'], options);
+  const client = await connectClient(createServer(registry));
+  const result = CallToolResultSchema.parse(
+    await client.callTool({ name: 'execute_sql', arguments: { database: 'a', sql } })
+  );
+  return { result, sent: fakes.get('a')?.log.slice(1) ?? [], released: fakes.get('a')?.releases.at(-1) };
+}
+
+test('execute_sql runs VACUUM outside a transaction, under the statement timeout, and resets the session after', async () => {
+  const { result, sent, released } = await callSql('VACUUM t', { statementTimeoutSeconds: 5 });
+
+  expect(result).toEqual({ content: [{ type: 'text', text: 'No results' }] });
+  expect(sent.slice(0, 3)).toEqual(['SET statement_timeout = 5000', 'VACUUM t', 'DISCARD ALL']);
+  expect(sent).not.toContain('COMMIT');
+  expect(released).toBe(false);
+});
+
+test('execute_sql keeps VACUUM sent with another statement in the transaction, for Postgres to refuse', async () => {
+  const { sent } = await callSql('INSERT INTO t VALUES (1); VACUUM t');
+
+  expect(sent.slice(0, 3)).toEqual(['BEGIN', 'INSERT INTO t VALUES (1); VACUUM t', 'COMMIT']);
+});
+
+test('restricted execute_sql refuses VACUUM without sending it', async () => {
+  const { result, sent } = await callSql('VACUUM t', { accessMode: AccessMode.RESTRICTED });
+
+  expect(result.isError).toBe(true);
+  expect(sent.filter((text) => text.includes('VACUUM'))).toEqual([]);
+});
+
+const CONCURRENT_BUILD = 'CREATE UNIQUE INDEX CONCURRENTLY i ON t (a)';
+const INVALID_INDEX_HINT =
+  'If the build had started, an invalid index may remain: look for it in pg_index (indisvalid = false) and drop it before retrying.';
+
+test('execute_sql says that a concurrent index build Postgres rejected may leave an invalid index', async () => {
+  const { result } = await callSql(CONCURRENT_BUILD, {
+    handler: ({ text }) => {
+      if (text === CONCURRENT_BUILD) {
+        throw databaseError('could not create unique index "i"', '23505');
+      }
+      return [noRowsResult];
+    },
+  });
+
+  // A statement Postgres rejected is reported without isError.
+  expect(result).toEqual({
+    content: [{ type: 'text', text: `Error: could not create unique index "i"\n${INVALID_INDEX_HINT}` }],
+  });
+});
+
+test('execute_sql flags a concurrent index build that timed out and says it may leave an invalid index', async () => {
+  // The fake fails at once; make the build appear to have run past the timeout.
+  let now = 0;
+  const clock = vi.spyOn(performance, 'now').mockImplementation(() => (now += 60_000));
+
+  const { result } = await callSql(CONCURRENT_BUILD, {
+    statementTimeoutSeconds: 5,
+    handler: ({ text }) => {
+      if (text === CONCURRENT_BUILD) {
+        throw databaseError('canceling statement due to statement timeout', '57014');
+      }
+      return [noRowsResult];
+    },
+  });
+  clock.mockRestore();
+
+  expect(result.isError).toBe(true);
+  expect(JSON.stringify(result.content)).toContain('timed out after 5 seconds');
+  expect(JSON.stringify(result.content)).toContain(INVALID_INDEX_HINT);
+});
+
+test('execute_sql returns the result of a VACUUM that finished before its cancel arrived, and closes the connection', async () => {
+  const controller = new AbortController();
+  const { registry, fakes } = createTestRegistry(['a'], {
+    handler: ({ text }) => {
+      if (text === 'VACUUM t') {
+        controller.abort();
+      }
+      return [noRowsResult];
+    },
+  });
+
+  const result = await registry.use(
+    'a',
+    (driver) => executeSqlTool(AccessMode.UNRESTRICTED).run(driver, { sql: 'VACUUM t' }),
+    { signal: controller.signal }
+  );
+
+  expect(result).toEqual({ content: [{ type: 'text', text: 'No results' }] });
+  expect(fakes.get('a')?.releases.at(-1)).toBe(true);
 });

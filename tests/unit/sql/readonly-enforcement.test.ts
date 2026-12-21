@@ -54,6 +54,16 @@ test.each([
   expect(fake.queries.find((q) => q.text.startsWith('BEGIN'))?.text).toBe('BEGIN TRANSACTION READ ONLY');
 });
 
+test('a read-only driver keeps its READ ONLY transaction for a query asked to run without one', async () => {
+  const fake = createFakePool();
+  const conn = new DbConnPool('postgresql://user:pass@localhost/db', () => fake.pool);
+
+  await new SqlDriver({ conn, readOnly: true }).executeTable('VACUUM', { autocommit: true });
+
+  // The first statement is the new pool's probe.
+  expect(fake.queries.slice(1).map(({ text }) => text)).toEqual(['BEGIN TRANSACTION READ ONLY', 'VACUUM', 'ROLLBACK']);
+});
+
 async function statementsSentBy(name: string, args: Record<string, unknown>): Promise<string[]> {
   const { registry, fakes } = createTestRegistry(['app'], {
     accessMode: AccessMode.UNRESTRICTED,

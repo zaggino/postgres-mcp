@@ -10,10 +10,6 @@ Its agent instructions require the file itself to be updated in the same change 
 
 `executeResultSet` and `executeTable` in `src/sql/sql-driver.ts` both report a result with no columns and a statement without a result set as `columns: []`, so `execute_sql` answers "No results" for `SELECT FROM t`. Telling them apart needs the statement's command tag, which `QueryResultLike` does not carry yet.
 
-## 2026-11-26 · Minor · Bug · Statements that cannot run in a transaction fail in unrestricted mode
-
-`executeWithClient` in `src/sql/sql-driver.ts` wraps every query in `BEGIN`/`COMMIT`, so `CREATE INDEX CONCURRENTLY`, `VACUUM` and similar fail.
-
 ## 2026-11-26 · Minor · Tooling · `promise-function-async` and `strict-boolean-expressions` are switched off
 
 `oxlint.config.ts` switches off `typescript/promise-function-async` (50 findings) and `typescript/strict-boolean-expressions` (40) because some of their fixes change behaviour.
@@ -62,7 +58,7 @@ About 12 lines in `src/` and 5 in `tests/` that mention upstream or Python, and 
 
 ## 2026-11-28 · Minor · Refactor · `SqlExecutor` carries parameters only `SafeSqlDriver` uses
 
-`executeResultSet(query, params?, options?)` is part of the public seam, but only `SafeSqlDriver` passes `params` to its inner driver. `options` (`QueryOptions`, also on `executeTable`) has no public user left: only `SafeSqlDriver` passes `restrictedSession`, `readOnly` and `precheck`, and `SafeSqlDriver` ignores any it is given. Type `SafeSqlDriver`'s inner driver as the concrete driver contract and shrink the public seam to `executeResultSet(query)` and `executeTable(query)`. Also move the static `SafeSqlDriver.executeParamQuery`, which works on any executor, to a free function next to `queryRows`. The shrunk seam must still let `SafeSqlDriver` force a READ ONLY transaction.
+`executeResultSet(query, params?, options?)` is part of the public seam, but only `SafeSqlDriver` passes `params` to its inner driver. `options` (`QueryOptions`, also on `executeTable`) has one public user, `execute_sql`, which passes `autocommit` to `executeTable`: only `SafeSqlDriver` passes `restrictedSession`, `readOnly` and `precheck`, and `SafeSqlDriver` ignores any it is given. Type `SafeSqlDriver`'s inner driver as the concrete driver contract and shrink the public seam to `executeResultSet(query)` and `executeTable(query, { autocommit })`. Also move the static `SafeSqlDriver.executeParamQuery`, which works on any executor, to a free function next to `queryRows`. The shrunk seam must still let `SafeSqlDriver` force a READ ONLY transaction.
 
 ## 2026-11-28 · Minor · Refactor · The driver has two row paths
 
@@ -138,3 +134,11 @@ Add the retirement and listing cases to `tests/unit/database-registry.test.ts` a
 ## 2026-12-11 · Minor · Refactor · The index advisor carries raw EXPLAIN JSON instead of plan trees
 
 `ExplainPlanTool.generateExplainPlanWithHypotheticalIndexes` (`src/explain/explain-plan.ts`) returns the first EXPLAIN element as `unknown`, without the object check `runExplainQuery` makes. The advisor then validates it again in several places: `isEmptyPlan`, the `isJsonObject` copy in `getExplainPlanWithIndexes`, and `extractCostFromJsonPlan` in `src/index/index-opt-base.ts`, plus `ExplainPlanArtifact.formatPlanSummary` and `createPlanDiff` in `src/artifacts.ts`, which re-parse it inside `try`/`catch` and return `null`. Return a parsed `PlanNode` (or `null`) from one checked helper shared with `runExplainQuery`, and cache trees. Cost then becomes `totalCost`, and the advisor's before, after and diff plan text can use `formatPlanNode` and `diffPlanTrees` directly, the same comparison `HypotheticalPlanComparison` gives `explain_query`. Decide whether a non-numeric `Total Cost` still throws or becomes an infinite cost.
+
+## 2026-12-21 · Minor · Feature · A procedure or DO block that commits fails in unrestricted mode
+
+`execute_sql` runs `CALL` and `DO` inside the call's `BEGIN`, so a body that commits or rolls back fails with "invalid transaction termination". `standaloneStatement` (`src/sql/standalone.ts`) could run them without one, but `CALL` can return rows, and a failed array-type lookup (`decodeArrayColumns`) would then follow a commit, so that failure needs its own error text.
+
+## 2026-12-21 · Minor · Feature · Statements newer than the parser always run in a transaction
+
+`standaloneStatement` (`src/sql/standalone.ts`) treats SQL that `libpg-query` 18 cannot parse as an ordinary statement, so one that PostgreSQL 19 added and refuses inside a transaction, such as `REPACK`, fails in unrestricted `execute_sql`. Add its node type once the parser knows it.

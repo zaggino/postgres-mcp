@@ -11,6 +11,7 @@ import { decodeArrayColumns } from '../sql/array-types.ts';
 import { AccessMode } from '../sql/driver-factory.ts';
 import { requireHypopg } from '../sql/extension-utils.ts';
 import type { SqlExecutor } from '../sql/safe-sql.ts';
+import { standaloneStatement } from '../sql/standalone.ts';
 import type { ToolArgs } from './define.ts';
 import { DatabaseTool } from './define.ts';
 import { formatError, formatTextResponse } from './result.ts';
@@ -141,21 +142,41 @@ export async function executeSql(
   return formatTextResponse(toJson(objects));
 }
 
+/** The body in unrestricted mode, which also runs the statements Postgres refuses inside a transaction. */
+async function executeAnySql(sqlDriver: SqlExecutor, args: ToolArgs<typeof executeSqlInput>): Promise<CallToolResult> {
+  const standalone = await standaloneStatement(args.sql);
+  if (!standalone) {
+    return await executeSql(sqlDriver, args);
+  }
+  try {
+    await sqlDriver.executeTable(args.sql, { autocommit: true });
+  } catch (error) {
+    if (standalone.failureHint !== null) {
+      return formatError(new ErrorResult(`${errorMessage(error)}\n${standalone.failureHint}`, { cause: error }));
+    }
+    throw error;
+  }
+  // None of these statements returns rows.
+  return formatTextResponse('No results');
+}
+
 /** Described and annotated by the access mode: only unrestricted mode can write. */
 export function executeSqlTool(accessMode: AccessMode): DatabaseTool {
   return DatabaseTool.text({
     name: 'execute_sql',
     ...(accessMode === AccessMode.UNRESTRICTED
       ? {
-          description: 'Execute any SQL query',
+          description:
+            'Execute any SQL query. Send a statement that cannot run in a transaction (VACUUM, CREATE INDEX CONCURRENTLY, CREATE DATABASE, ...) on its own, not with others.',
           annotations: { title: 'Execute SQL', destructiveHint: true },
+          body: executeAnySql,
         }
       : {
           description: 'Execute a read-only SQL query',
           annotations: { title: 'Execute SQL (Read-Only)', readOnlyHint: true },
+          body: executeSql,
         }),
     inputSchema: executeSqlInput,
     errorLog: 'Error executing query',
-    body: executeSql,
   });
 }

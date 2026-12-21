@@ -469,6 +469,11 @@ export interface QueryOptions {
    * throws to refuse the call; a refusal should be a `CallRefusedError`, which leaves the connection usable.
    */
   precheck?: Precheck;
+  /**
+   * Runs the query without opening a transaction, for a statement Postgres refuses inside one; `SqlDriver.executeTable`
+   * honours it. A read-only driver or call ignores it, because its READ ONLY transaction is what keeps it from writing.
+   */
+  autocommit?: boolean;
 }
 
 /** Per-call options of `transaction`. */
@@ -501,6 +506,8 @@ export function poolCacheKey(executor: QueryExecutor): DbConnPool | QueryExecuto
 /** What executeWithClient needs; the precheck goes to the call's ClientExecutor instead. */
 interface ExecutionOptions extends SessionOptions {
   readOnly: boolean;
+  /** Opens no transaction; never set together with `readOnly`. */
+  autocommit: boolean;
   signal: AbortSignal | undefined;
 }
 
@@ -605,7 +612,7 @@ class RecordingClient implements ClientLike {
 async function runUserQuery<R>(
   client: ClientLike,
   run: (client: ClientLike) => Promise<R>,
-  signal: AbortSignal | undefined,
+  { signal, autocommit }: Pick<ExecutionOptions, 'signal' | 'autocommit'>,
   onSend: () => void
 ): Promise<R> {
   throwIfCancelled(signal);
@@ -617,8 +624,12 @@ async function runUserQuery<R>(
     onSend();
     const result = await run(client);
     // A cancel request sent as the query finished can still land on the backend's next statement, so a
-    // cancelled call fails here and its connection is destroyed instead of returning to the pool.
-    throwIfCancelled(signal);
+    // cancelled call fails here and its connection is destroyed instead of returning to the pool. Without a
+    // transaction to roll back the statement has taken effect, so its result stands; executeWithClient destroys the
+    // connection.
+    if (!autocommit) {
+      throwIfCancelled(signal);
+    }
     return result;
   } finally {
     signal?.removeEventListener('abort', onAbort);
@@ -631,8 +642,8 @@ function transactionStatements(readOnly: boolean): { begin: string; end: string 
 }
 
 /**
- * Runs `run` (the body of a transaction) in its own transaction on a checked-out client, then
- * resets the session and releases the client: every connection going back to the pool is reset. The client is
+ * Runs `run` (the body of a transaction) in its own transaction, or in none for `autocommit`, on a checked-out client,
+ * then resets the session and releases the client: every connection going back to the pool is reset. The client is
  * destroyed instead if the connection may be unusable or still holds the call's session state: a connection-level
  * failure, a failed ROLLBACK, a failed session reset, or a cancel after the statement was sent (a late cancel request
  * could hit the backend's next statement). It marks the pool: reachable once the database answered, invalid after a
@@ -644,7 +655,7 @@ async function executeWithClient<R>(
   run: (client: ClientLike) => Promise<R>,
   options: ExecutionOptions
 ): Promise<R> {
-  const { readOnly, statementTimeoutSeconds, restrictedSession, signal } = options;
+  const { readOnly, autocommit, statementTimeoutSeconds, restrictedSession, signal } = options;
   const client = new RecordingClient(checkedOut);
   const settings = sessionSettings(options);
   const { begin, end } = transactionStatements(readOnly);
@@ -658,15 +669,21 @@ async function executeWithClient<R>(
       await client.query(settings.join('; '));
     }
 
-    await client.query(begin);
-    transactionStarted = true;
+    if (!autocommit) {
+      await client.query(begin);
+      transactionStarted = true;
+    }
 
-    const result = await runUserQuery(client, run, signal, () => {
+    const result = await runUserQuery(client, run, options, () => {
       bodyStarted = true;
     });
 
-    await client.query(end);
-    transactionStarted = false;
+    if (autocommit) {
+      reusable = signal?.aborted !== true;
+    } else {
+      await client.query(end);
+      transactionStarted = false;
+    }
 
     conn.markReachable();
     return result;
@@ -947,17 +964,30 @@ export class SqlDriver implements SqlExecutor {
 
   /** Like executeResultSet without parameters, with rows as arrays so duplicate column names keep every value. */
   async executeTable(query: string, options: QueryOptions = {}): Promise<Table> {
-    return await this.transaction((tx) => tx.executeTable(query, options), options);
+    return await this.#run((tx) => tx.executeTable(query, options), options);
   }
 
-  async transaction<R>(fn: (tx: QueryExecutor) => Promise<R>, options: TransactionOptions = {}): Promise<R> {
+  async transaction<R>(
+    fn: (tx: QueryExecutor) => Promise<R>,
+    { restrictedSession, readOnly }: TransactionOptions = {}
+  ): Promise<R> {
+    // Picked one by one: a caller's wider QueryOptions could carry `autocommit`, which would drop the transaction.
+    return await this.#run(fn, { restrictedSession, readOnly });
+  }
+
+  async #run<R>(
+    fn: (tx: QueryExecutor) => Promise<R>,
+    options: TransactionOptions & Pick<QueryOptions, 'autocommit'>
+  ): Promise<R> {
+    const readOnly = this.readOnly || options.readOnly === true;
     // Checking before connecting avoids opening a connection for a call that is already cancelled.
     throwIfCancelled(this.signal);
     const conn = this.conn ?? this.connect();
     const client = await this.#checkout(conn);
     return await executeWithClient(client, conn, (c) => fn(new ClientExecutor(c, conn, this.signal)), {
       restrictedSession: options.restrictedSession ?? false,
-      readOnly: this.readOnly || options.readOnly === true,
+      readOnly,
+      autocommit: options.autocommit === true && !readOnly,
       statementTimeoutSeconds: this.statementTimeoutSeconds,
       signal: this.signal,
     });

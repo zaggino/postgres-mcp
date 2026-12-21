@@ -260,7 +260,7 @@ Every tool except `list_databases` and `cancel_query` takes a required `database
 | `list_schemas`             | Lists all schemas in the database.                                                                                                                |
 | `list_objects`             | Lists objects (tables, views, sequences, extensions) in a schema.                                                                                 |
 | `get_object_details`       | Shows details of one object, for example a table's columns, constraints and indexes.                                                              |
-| `execute_sql`              | Executes SQL. In restricted mode only read-only statements are accepted.                                                                          |
+| `execute_sql`              | Executes SQL. In restricted mode only read-only statements are accepted. `VACUUM`, `CREATE INDEX CONCURRENTLY` and similar must be sent alone.    |
 | `explain_query`            | Gets the execution plan for a query and its cost estimates. With hypothetical indexes, compares the current plan with the plan after adding them. |
 | `get_top_queries`          | Reports the slowest or most resource-intensive queries using `pg_stat_statements`. `sort_by` is `total_time`, `mean_time` or `resources`.         |
 | `analyze_workload_indexes` | Analyzes the workload for resource-intensive queries and recommends indexes.                                                                      |

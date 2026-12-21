@@ -227,6 +227,14 @@ test('generate candidates leave out a column that no condition on its own table 
   ]);
 });
 
+test('generate candidates is fast for a query that selects many columns and filters on one', async () => {
+  // The 200 columns have 1.3 million combinations of up to three, too many to check within the test timeout.
+  const selected = Array.from({ length: 200 }, (_, index) => `c${index}`).join(', ');
+  const query = await queryWeight(`SELECT ${selected} FROM wide WHERE c0 = 1`);
+
+  expect(tableColumns(await createAdvisor().generateCandidates([query]))).toEqual([['wide', ['c0']]]);
+});
+
 test('analyze workload recommends indexes for the workload tables', async () => {
   const driver = createDriver((query) => {
     if (query.includes('pg_extension')) {

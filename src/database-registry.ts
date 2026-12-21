@@ -282,7 +282,7 @@ export class DatabaseRegistry {
   readonly #closing = new AbortController();
   #catalog: Map<string, CatalogEntry>;
   #discovery: DiscoveryRun | null = null;
-  /** Until when (epoch ms) an unknown name fails without a new discovery; 0 while one runs and after one that failed. */
+  /** Until when (`performance.now()` ms) an unknown name fails without a new discovery; 0 after one that failed. */
   #freshUntil = 0;
 
   constructor(options: RegistryOptions) {
@@ -321,7 +321,7 @@ export class DatabaseRegistry {
     { signal, readOnly }: CallDriverOptions = {}
   ): Promise<T> {
     let entry = this.#catalog.get(name);
-    if (!entry && this.#sources.length > 0 && Date.now() >= this.#freshUntil) {
+    if (!entry && this.#sources.length > 0 && performance.now() >= this.#freshUntil) {
       await this.#discover(signal);
       entry = this.#catalog.get(name);
     }
@@ -464,7 +464,6 @@ export class DatabaseRegistry {
   async #discover(signal?: AbortSignal): Promise<void> {
     let run = this.#discovery;
     if (!run || run.controller.signal.aborted) {
-      this.#freshUntil = 0;
       const controller = new AbortController();
       const promise = this.#discoverAll(AbortSignal.any([controller.signal, this.#closing.signal])).finally(() => {
         if (this.#discovery?.controller === controller) {
@@ -492,9 +491,11 @@ export class DatabaseRegistry {
     await Promise.all(this.#sources.map((state) => this.#discoverSource(state, signal)));
     this.#catalog = this.#buildCatalog();
     this.#retireStalePools();
-    // A source without a pool is never queried, so its error says nothing about this run.
-    if (!signal.aborted && this.#sources.every(({ pool, error }) => !pool || error === null)) {
-      this.#freshUntil = Date.now() + DISCOVERY_FRESH_MS;
+    // A cancelled run learned nothing, so an earlier success still counts.
+    if (!signal.aborted) {
+      // A source without a pool is never queried, so its error says nothing about this run.
+      const failed = this.#sources.some(({ pool, error }) => pool && error !== null);
+      this.#freshUntil = failed ? 0 : performance.now() + DISCOVERY_FRESH_MS;
     }
   }
 

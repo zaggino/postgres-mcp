@@ -357,7 +357,7 @@ export abstract class IndexTuningBase {
     return avgCost;
   }
 
-  async estimateIndexSize(table: string, columns: readonly string[]): Promise<number> {
+  async estimateIndexSize({ table, columns }: IndexDefinition): Promise<number> {
     const cacheKey = JSON.stringify([table, [...new Set(columns)].sort()]);
 
     const cached = this.sizeEstimateCache.get(cacheKey);
@@ -416,7 +416,7 @@ export abstract class IndexTuningBase {
       );
       const individualCost = await this.evaluateConfigurationCost(queryWeights, [recommendation.index]);
 
-      const size = await this.estimateIndexSize(recommendation.index.table, recommendation.index.columns);
+      const size = await this.estimateIndexSize(recommendation.index);
       if (budgetBytes < 0 || totalSize + size <= budgetBytes) {
         recommendations.push({
           ...recommendation,

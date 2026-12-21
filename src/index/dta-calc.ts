@@ -3,6 +3,7 @@ import { mergeColumns } from '../sql/catalog-columns.ts';
 import * as cell from '../sql/cells.ts';
 import type { ColumnUsage } from '../sql/column-collector.ts';
 import { collectColumns } from '../sql/column-collector.ts';
+import type { IndexDefinition } from '../sql/index-definition.ts';
 import { AstNode, loadParser, parseSqlSync } from '../sql/pg-ast.ts';
 import type { SqlExecutor } from '../sql/safe-sql.ts';
 import { SafeSqlDriver } from '../sql/safe-sql.ts';
@@ -74,8 +75,7 @@ function countColumnUsage(usages: readonly ColumnUsage[]): Map<string, Map<strin
 /**
  * The column order of a table's index candidates; each column set is generated in this one order. The columns a filter
  * compares for equality come first, because an index can lead with them, then the other filter columns (ranges, say),
- * then the rest, which an index serves only after the filter columns (ORDER BY columns; columns used nowhere in a
- * condition are dropped with their candidates later). Names order each group.
+ * then the rest, which an index serves only after the filter columns (ORDER BY columns). Names order each group.
  */
 function orderIndexColumns(
   columns: readonly string[],
@@ -192,15 +192,19 @@ export class DatabaseTuningAdvisor extends IndexTuningBase {
       usages.push(await collectColumns(stmt, this.catalogColumns));
     }
     const tableColumnsUsage = countColumnUsage(usages);
+    const conditionColumns = mergeColumns(usages.map((usage) => usage.conditions));
     const filterColumns = mergeColumns(usages.map((usage) => usage.filters));
     const equalityColumns = mergeColumns(usages.map((usage) => usage.equalities));
 
-    // Filter out columns that appear in fewer than minColumnUsage queries, and order the rest. A column is an equality
-    // or a filter when any query of the workload uses it as one.
+    // Filter out columns that appear in fewer than minColumnUsage queries or in no condition, and order the rest. A
+    // column is a condition column, an equality or a filter when any query of the workload uses it as one.
     const tableColumns = new Map<string, string[]>();
     for (const [tbl, usageMap] of tableColumnsUsage) {
+      const conditions = conditionColumns.get(tbl);
       const keptCols = orderIndexColumns(
-        [...usageMap].filter(([, usage]) => usage >= this.minColumnUsage).map(([column]) => column),
+        [...usageMap]
+          .filter(([column, usage]) => usage >= this.minColumnUsage && conditions?.has(column))
+          .map(([column]) => column),
         equalityColumns.get(tbl) ?? new Set(),
         filterColumns.get(tbl) ?? new Set()
       );
@@ -223,13 +227,10 @@ export class DatabaseTuningAdvisor extends IndexTuningBase {
     // filter out duplicates with the existing indexes of the candidates' tables
     const tables = await this.catalogColumns.tables(candidates.map((c) => c.index.table));
     const existing = await this.getExistingIndexes([...tables.values()]);
-    const filteredCandidates = candidates.filter((c) => !this.indexExists(c, existing.get(c.index.table) ?? []));
-
-    // filter out candidates with columns not used in query conditions
-    const usedColumnCandidates = this.filterCandidatesByQueryConditions(usages, filteredCandidates);
+    const filteredCandidates = candidates.filter((c) => !this.indexExists(c.index, existing.get(c.index.table) ?? []));
 
     // filter out long text columns
-    return await this.filterLongTextColumns(usedColumnCandidates);
+    return await this.filterLongTextColumns(filteredCandidates);
   }
 
   /**
@@ -281,7 +282,7 @@ export class DatabaseTuningAdvisor extends IndexTuningBase {
 
       for (const candidate of candidatesByKey.values()) {
         // Additional size from this index
-        const indexSize = await this.estimateIndexSize(candidate.index.table, candidate.index.columns);
+        const indexSize = await this.estimateIndexSize(candidate.index);
         // Total space with this index = current space + new index size
         const testSpace = currentSpace + indexSize;
 
@@ -349,25 +350,9 @@ export class DatabaseTuningAdvisor extends IndexTuningBase {
   private async sumIndexSizes(indexes: Iterable<IndexCandidate>): Promise<number> {
     let total = 0;
     for (const idx of indexes) {
-      total += await this.estimateIndexSize(idx.index.table, idx.index.columns);
+      total += await this.estimateIndexSize(idx.index);
     }
     return total;
-  }
-
-  /** Filter out index candidates that contain columns not used in the conditions of the workload's queries. */
-  filterCandidatesByQueryConditions(usages: readonly ColumnUsage[], candidates: IndexCandidate[]): IndexCandidate[] {
-    if (usages.length === 0 || candidates.length === 0) {
-      return candidates;
-    }
-
-    // Columns used in conditions across all queries, by table
-    const conditionColumns = mergeColumns(usages.map((usage) => usage.conditions));
-
-    // Keep only candidates where all columns are used in conditions
-    return candidates.filter((candidate) => {
-      const used = conditionColumns.get(candidate.index.table);
-      return used !== undefined && candidate.index.columns.every((col) => used.has(col));
-    });
   }
 
   /**
@@ -486,12 +471,12 @@ export class DatabaseTuningAdvisor extends IndexTuningBase {
   }
 
   /**
-   * Check if an index with the same columns and type is among the `definitions` (`pg_get_indexdef` of the
-   * candidate's table's indexes), by parsing them and comparing their structure. The parser must be loaded
+   * Check if an index with the same columns and type is among the `definitions` (`pg_get_indexdef` of each
+   * index on its table), by parsing them and comparing their structure. The parser must be loaded
    * (`loadParser()`) beforehand.
    */
-  indexExists(index: IndexCandidate, definitions: readonly string[]): boolean {
-    const candidateInfo = this.extractIndexInfo(DatabaseTuningAdvisor.parseFirstStatement(index.index.definition));
+  indexExists(index: IndexDefinition, definitions: readonly string[]): boolean {
+    const candidateInfo = this.extractIndexInfo(DatabaseTuningAdvisor.parseFirstStatement(index.definition));
 
     for (const existingDef of definitions) {
       const existingInfo = this.extractIndexInfo(DatabaseTuningAdvisor.parseFirstStatement(existingDef));

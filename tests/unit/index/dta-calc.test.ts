@@ -4,9 +4,7 @@ import { ExplainPlanArtifact } from '../../../src/artifacts.ts';
 import { DatabaseTuningAdvisor } from '../../../src/index/dta-calc.ts';
 import type { IndexConfiguration, IndexCandidate, QueryWeight } from '../../../src/index/index-opt-base.ts';
 import { IndexTuningBase, indexCandidate } from '../../../src/index/index-opt-base.ts';
-import { CatalogColumns } from '../../../src/sql/catalog-columns.ts';
 import { CellError } from '../../../src/sql/cells.ts';
-import { collectColumns } from '../../../src/sql/column-collector.ts';
 import { AstNode, loadParser, parseSql } from '../../../src/sql/pg-ast.ts';
 import type { SqlExecutor } from '../../../src/sql/safe-sql.ts';
 import type { Row } from '../../../src/sql/sql-driver.ts';
@@ -217,6 +215,18 @@ test('generate candidates treat a column as an equality when any query compares 
   ).resolves.toContainEqual(['users', ['age', 'status']]);
 });
 
+test('generate candidates leave out a column that no condition on its own table uses', async () => {
+  // users.status and users.email are only selected; a condition uses the status of orders.
+  await expect(
+    usersCandidates("SELECT u.status, u.email FROM users u JOIN orders o ON u.id = o.user_id WHERE o.status = 'x'")
+  ).resolves.toEqual([
+    ['users', ['id']],
+    ['orders', ['status']],
+    ['orders', ['user_id']],
+    ['orders', ['status', 'user_id']],
+  ]);
+});
+
 test('analyze workload recommends indexes for the workload tables', async () => {
   const driver = createDriver((query) => {
     if (query.includes('pg_extension')) {
@@ -396,13 +406,13 @@ test('index exists compares table, type and columns of existing definitions', ()
 
   const results = testCases.map(([description, candidate, existingDef]) => [
     description,
-    dta.indexExists(candidate, [existingDef]),
+    dta.indexExists(candidate.index, [existingDef]),
   ]);
   expect(results).toEqual(testCases.map(([description, , , expected]) => [description, expected]));
 
   // An existing definition the parser rejects raises instead of counting as no match
   expect(() =>
-    dta.indexExists(indexCandidate('users', ['name']), ['CREATE INDEX users_name_idx ON users USING btree (name'])
+    dta.indexExists(indexCandidate('users', ['name']).index, ['CREATE INDEX users_name_idx ON users USING btree (name'])
   ).toThrow(/syntax error/u);
 });
 
@@ -423,7 +433,7 @@ test('a string total cost in a plan is rejected instead of coerced to a number',
 test('index size estimation fails on NULL column statistics instead of assuming zero width', async () => {
   const dta = createAdvisor(createDriver(() => rows({ total_width: null, total_distinct: 5 })));
 
-  const error = await dta.estimateIndexSize('users', ['name']).catch((error_: unknown) => error_);
+  const error = await dta.estimateIndexSize(indexCandidate('users', ['name']).index).catch((error_: unknown) => error_);
 
   expect(error).toBeInstanceOf(CellError);
   expect(error).toHaveProperty('message', expect.stringContaining('total_width'));
@@ -613,33 +623,6 @@ test('extract columns returns the columns of the tables a query filters on', asy
   expect(toRecord(result)).toEqual({ users: ['name', 'status'] });
 });
 
-test('filter candidates by query conditions drops candidates with unused columns', async () => {
-  const dta = createAdvisor();
-  const catalog = new CatalogColumns(createDriver());
-  const usages = [
-    await collectColumns(await parseStatement("SELECT * FROM users WHERE name = 'Alice' AND age > 25"), catalog),
-    await collectColumns(
-      await parseStatement("SELECT * FROM orders WHERE status = 'pending' AND total > 100"),
-      catalog
-    ),
-  ];
-  const candidates = [
-    indexCandidate('users', ['name']),
-    indexCandidate('users', ['name', 'email']), // email not in conditions
-    indexCandidate('users', ['age']),
-    indexCandidate('orders', ['status', 'total']),
-    indexCandidate('orders', ['order_date']), // order_date not in conditions
-  ];
-
-  const filtered = dta.filterCandidatesByQueryConditions(usages, candidates);
-
-  expect(tableColumns(filtered)).toEqual([
-    ['users', ['name']],
-    ['users', ['age']],
-    ['orders', ['status', 'total']],
-  ]);
-});
-
 test('greedy enumeration stops at the minimum time improvement', async () => {
   const dta = new DatabaseTuningAdvisor(createDriver(), {
     budgetMb: 1000,
@@ -661,7 +644,7 @@ test('greedy enumeration stops at the minimum time improvement', async () => {
   vi.spyOn(dta, 'evaluateConfigurationCost').mockImplementation((_queries, config) =>
     Promise.resolve(configCosts[config.length] ?? 0)
   );
-  vi.spyOn(dta, 'estimateIndexSize').mockImplementation((_table, columns) => {
+  vi.spyOn(dta, 'estimateIndexSize').mockImplementation(({ columns }) => {
     const [column = ''] = columns;
     return Promise.resolve(indexSizes[Number(column.slice(3))] ?? MB);
   });
@@ -761,7 +744,7 @@ test('greedy enumeration picks the larger improvement whatever the candidate ord
       }
       return Promise.resolve(config.includes(small.index) ? 700 : 1000);
     });
-    vi.spyOn(dta, 'estimateIndexSize').mockImplementation((_table, columns) =>
+    vi.spyOn(dta, 'estimateIndexSize').mockImplementation(({ columns }) =>
       Promise.resolve(columns[0] === 'col2' ? 20 * MB : MB)
     );
     vi.spyOn(dta, 'getTableSize').mockResolvedValue(50 * MB);
@@ -777,7 +760,7 @@ test('greedy enumeration picks the smallest of the candidates that tie on cost',
   vi.spyOn(dta, 'evaluateConfigurationCost').mockImplementation((_queries, config) =>
     Promise.resolve(config.length > 0 ? 700 : 1000)
   );
-  vi.spyOn(dta, 'estimateIndexSize').mockImplementation((_table, columns) => Promise.resolve(MB * columns.length));
+  vi.spyOn(dta, 'estimateIndexSize').mockImplementation(({ columns }) => Promise.resolve(MB * columns.length));
   vi.spyOn(dta, 'getTableSize').mockResolvedValue(50 * MB);
 
   const queries = [await queryWeight('SELECT * FROM test_table WHERE a = 1')];

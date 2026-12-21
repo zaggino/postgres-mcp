@@ -1,5 +1,6 @@
 import type { Socket } from 'node:net';
 import { createServer as createNetServer } from 'node:net';
+import { setImmediate } from 'node:timers/promises';
 
 import pg from 'pg';
 import { expect, test, vi } from 'vitest';
@@ -75,7 +76,7 @@ test('a statement Postgres rejects is rolled back and keeps the pool and its con
   expect(issued(fake)).toEqual(['BEGIN', 'SELEC 1', 'ROLLBACK', 'BEGIN', 'SELECT 2', 'COMMIT']);
   expect(conn.isValid).toBe(true);
   expect(conn.lastError).toBeNull();
-  expect(fake.releases).toEqual([undefined, false, false]);
+  await expect.poll(() => fake.releases).toEqual([undefined, false, false]);
 });
 
 const HYPO_FUNCTIONS = [
@@ -93,8 +94,10 @@ test('the session is reset on the same connection after a committed call and aft
   });
 
   await driver.executeResultSet('SELECT 2');
+  await expect.poll(() => fake.releases).toHaveLength(2);
   await expect(new SqlDriver({ conn, readOnly: true }).executeResultSet('SELEC 1')).rejects.toThrow('syntax error');
 
+  await expect.poll(() => fake.releases).toEqual([undefined, false, false]);
   expect(fake.log.slice(1)).toEqual([
     'BEGIN',
     'SELECT 2',
@@ -107,7 +110,6 @@ test('the session is reset on the same connection after a committed call and aft
     DISCARD_ALL,
     HYPOPG_RESET_FUNCTIONS,
   ]);
-  expect(fake.releases).toEqual([undefined, false, false]);
 });
 
 test('the reset calls the hypopg functions it finds, schema-qualified and quoted, in one statement', async () => {
@@ -116,8 +118,8 @@ test('the reset calls the hypopg functions it finds, schema-qualified and quoted
 
   await driver.executeResultSet('SELECT 2');
 
+  await expect.poll(() => fake.releases).toEqual([undefined, false]);
   expect(fake.resets.map((q) => q.text)).toEqual([DISCARD_ALL, HYPOPG_RESET_FUNCTIONS, HYPO_CALL]);
-  expect(fake.releases).toEqual([undefined, false]);
 });
 
 test('a failed session reset destroys the connection and keeps the call result', async () => {
@@ -133,7 +135,45 @@ test('a failed session reset destroys the connection and keeps the call result',
   const result = await driver.executeResultSet('SELECT 2');
 
   expect(result.rows).toEqual(TWO_ROWS);
-  expect(fake.releases).toEqual([undefined, true]);
+  await expect.poll(() => fake.releases).toEqual([undefined, true]);
+});
+
+function heldResetDriver(signal?: AbortSignal) {
+  const { promise: resetGate, resolve } = Promise.withResolvers<undefined>();
+  const fake = createFakePool(({ text }) => [text === 'SELECT 2' ? rowsResult(TWO_ROWS) : noRowsResult], { resetGate });
+  const conn = new DbConnPool('postgresql://user:pass@localhost/db', () => fake.pool);
+  const finishReset = () => {
+    resolve(undefined);
+  };
+  return { fake, driver: new SqlDriver({ conn, signal }), finishReset };
+}
+
+test('a call returns before its session reset ends, and the next query of its driver waits for the reset', async () => {
+  const { fake, driver, finishReset } = heldResetDriver();
+
+  const first = await driver.executeResultSet('SELECT 2');
+  expect(first.rows).toEqual(TWO_ROWS);
+  expect(fake.releases).toEqual([undefined]);
+
+  const second = driver.executeResultSet('SELECT 3');
+  await setImmediate();
+  expect(fake.log.slice(1)).toEqual(['BEGIN', 'SELECT 2', 'COMMIT', DISCARD_ALL]);
+
+  finishReset();
+  await second;
+  expect(issued(fake)).toEqual(['BEGIN', 'SELECT 2', 'COMMIT', 'BEGIN', 'SELECT 3', 'COMMIT']);
+});
+
+test('cancelling a query that waits for the session reset before it rejects it at once', async () => {
+  const controller = new AbortController();
+  const { fake, driver } = heldResetDriver(controller.signal);
+  await driver.executeResultSet('SELECT 2');
+
+  const second = driver.executeResultSet('SELECT 3');
+  controller.abort();
+
+  await expect(second).rejects.toBeInstanceOf(QueryCancelledError);
+  expect(issued(fake)).toEqual(['BEGIN', 'SELECT 2', 'COMMIT']);
 });
 
 test('a refused precheck rolls the call back before its query is sent and keeps the connection', async () => {
@@ -161,7 +201,7 @@ test('a refused precheck rolls the call back before its query is sent and keeps 
     'ROLLBACK',
   ]);
   expect(conn.isValid).toBe(true);
-  expect(fake.releases).toEqual([undefined, false, false]);
+  await expect.poll(() => fake.releases).toEqual([undefined, false, false]);
 });
 
 test('a precheck that returns no result refuses the call, never sends the query and keeps the connection', async () => {
@@ -173,7 +213,7 @@ test('a precheck that returns no result refuses the call, never sends the query 
   );
 
   expect(issued(fake)).toEqual(['BEGIN TRANSACTION READ ONLY', 'SELECT shadows', 'ROLLBACK']);
-  expect(fake.releases).toEqual([undefined, false]);
+  await expect.poll(() => fake.releases).toEqual([undefined, false]);
 });
 
 test('a lost connection destroys the client and makes the next call reconnect', async () => {
@@ -222,7 +262,7 @@ test('a transaction body that throws its own error rolls back, rethrows it and k
   ).rejects.toBe(failure);
 
   expect(issued(fake)).toEqual(['BEGIN', 'SELECT 1', 'ROLLBACK']);
-  expect(fake.releases).toEqual([undefined, false]);
+  await expect.poll(() => fake.releases).toEqual([undefined, false]);
   expect(conn.isValid).toBe(true);
 });
 
@@ -267,7 +307,7 @@ test('a transaction body that wraps a statement error keeps the client and the p
   ).rejects.toThrow('wrapped');
 
   expect(conn.isValid).toBe(true);
-  expect(fake.releases.at(-1)).toBe(false);
+  await expect.poll(() => fake.releases.at(-1)).toBe(false);
 });
 
 test('a statement error whose rollback fails destroys the connection', async () => {
@@ -315,7 +355,7 @@ test('a call cancelled before its statement is sent returns its connection to th
   await expect(queryRows(driver, 'SELECT 2')).rejects.toBeInstanceOf(QueryCancelledError);
 
   expect(issued(fake)).toEqual(['BEGIN', 'ROLLBACK']);
-  expect(fake.releases.at(-1)).toBe(false);
+  await expect.poll(() => fake.releases.at(-1)).toBe(false);
 });
 
 test('a checkout failure is recorded without invalidating the pool, and a later cancel keeps it recorded', async () => {

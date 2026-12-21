@@ -641,19 +641,27 @@ function transactionStatements(readOnly: boolean): { begin: string; end: string 
   return readOnly ? { begin: 'BEGIN TRANSACTION READ ONLY', end: 'ROLLBACK' } : { begin: 'BEGIN', end: 'COMMIT' };
 }
 
+/** Resets the client's session, then releases the client, or destroys it when the reset failed. */
+async function resetAndRelease(client: ClientLike): Promise<void> {
+  const reset = await resetSession(client);
+  client.release(!reset);
+}
+
 /**
  * Runs `run` (the body of a transaction) in its own transaction, or in none for `autocommit`, on a checked-out client,
- * then resets the session and releases the client: every connection going back to the pool is reset. The client is
- * destroyed instead if the connection may be unusable or still holds the call's session state: a connection-level
- * failure, a failed ROLLBACK, a failed session reset, or a cancel after the statement was sent (a late cancel request
- * could hit the backend's next statement). It marks the pool: reachable once the database answered, invalid after a
- * connection-level failure, untouched after a cancel.
+ * then resets the session and releases the client: every connection going back to the pool is reset. The call does not
+ * wait for that: `onReset` gets its promise, which settles once the client is released. The client is destroyed instead
+ * if the connection may be unusable or still holds the call's session state: a connection-level failure, a failed
+ * ROLLBACK, a failed session reset, or a cancel after the statement was sent (a late cancel request could hit the
+ * backend's next statement). It marks the pool: reachable once the database answered, invalid after a connection-level
+ * failure, untouched after a cancel.
  */
 async function executeWithClient<R>(
   checkedOut: ClientLike,
   conn: DbConnPool,
   run: (client: ClientLike) => Promise<R>,
-  options: ExecutionOptions
+  options: ExecutionOptions,
+  onReset: (reset: Promise<void>) => void
 ): Promise<R> {
   const { readOnly, autocommit, statementTimeoutSeconds, restrictedSession, signal } = options;
   const client = new RecordingClient(checkedOut);
@@ -722,9 +730,10 @@ async function executeWithClient<R>(
   } finally {
     // A destroyed connection takes its session state with it, so only a connection going back to the pool is reset.
     if (reusable) {
-      reusable = await resetSession(client);
+      onReset(resetAndRelease(client));
+    } else {
+      client.release(true);
     }
-    client.release(!reusable);
   }
 }
 
@@ -925,6 +934,11 @@ export class SqlDriver implements SqlExecutor {
   readonly signal: AbortSignal | undefined;
   readonly statementTimeoutSeconds: number;
   readonly readOnly: boolean;
+  /**
+   * The session reset after this driver's last query. The next query waits for it, because it would otherwise find the
+   * connection still checked out and open another, which costs more than the reset.
+   */
+  #reset: Promise<void> | undefined;
 
   constructor({ conn, engineUrl, signal, statementTimeoutSeconds, readOnly }: SqlDriverOptions) {
     this.signal = signal;
@@ -982,15 +996,26 @@ export class SqlDriver implements SqlExecutor {
     const readOnly = this.readOnly || options.readOnly === true;
     // Checking before connecting avoids opening a connection for a call that is already cancelled.
     throwIfCancelled(this.signal);
+    if (this.#reset) {
+      await untilAborted(this.#reset, this.signal);
+    }
     const conn = this.conn ?? this.connect();
     const client = await this.#checkout(conn);
-    return await executeWithClient(client, conn, (c) => fn(new ClientExecutor(c, conn, this.signal)), {
-      restrictedSession: options.restrictedSession ?? false,
-      readOnly,
-      autocommit: options.autocommit === true && !readOnly,
-      statementTimeoutSeconds: this.statementTimeoutSeconds,
-      signal: this.signal,
-    });
+    return await executeWithClient(
+      client,
+      conn,
+      (c) => fn(new ClientExecutor(c, conn, this.signal)),
+      {
+        restrictedSession: options.restrictedSession ?? false,
+        readOnly,
+        autocommit: options.autocommit === true && !readOnly,
+        statementTimeoutSeconds: this.statementTimeoutSeconds,
+        signal: this.signal,
+      },
+      (reset) => {
+        this.#reset = reset;
+      }
+    );
   }
 
   /**

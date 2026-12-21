@@ -272,7 +272,7 @@ test('reports a database whose uri could not be resolved', async () => {
   });
 });
 
-test('an unknown name triggers discovery again and finds a database created since', async () => {
+test('unknown names within 30 seconds of a discovery fail without another one, and a later call finds a database created since', async () => {
   let names = ['one'];
   const discoveries = vi.fn();
   const { poolFactory } = setup((recorded) => {
@@ -281,17 +281,72 @@ test('an unknown name triggers discovery again and finds a database created sinc
     }
     return datnames(names)(recorded);
   });
-  const reg = registry({ poolFactory, servers: [source()] });
+  const unusable = source({ uri: { error: 'environment variable SERVER_URI is not set', label: '' }, prefix: 'p-' });
+  const reg = registry({ poolFactory, servers: [source(), unusable] });
 
   await expect(reg.use('two', query)).rejects.toThrow(
     'Unknown database "two". Call list_databases to see the available databases.'
   );
+  names = ['one', 'two'];
+  await vi.advanceTimersByTimeAsync(29_999);
+  await expect(reg.use('three', query)).rejects.toThrow('Unknown database "three"');
   expect(discoveries).toHaveBeenCalledOnce();
 
-  names = ['one', 'two'];
+  await vi.advanceTimersByTimeAsync(1);
   await reg.use('two', query);
 
   expect(discoveries).toHaveBeenCalledTimes(2);
+});
+
+test('listing finds a database created just after an unknown name failed', async () => {
+  let names = ['one'];
+  const { poolFactory } = setup((recorded) => datnames(names)(recorded));
+  const reg = registry({ poolFactory, servers: [source()] });
+  await expect(reg.use('two', query)).rejects.toThrow('Unknown database "two"');
+
+  names = ['one', 'two'];
+  const { servers } = await reg.list();
+
+  expect(servers?.[0]?.databases).toEqual(['one', 'two']);
+  await expect(reg.use('two', query)).resolves.toEqual([]);
+});
+
+test('a database is found on the first call after its server recovers from a failed discovery', async () => {
+  let down = true;
+  const { poolFactory } = setup((recorded) => {
+    if (down) {
+      throw new Error('connection refused');
+    }
+    return datnames(['app'])(recorded);
+  });
+  const reg = registry({ poolFactory, servers: [source()] });
+  await expect(reg.use('app', query)).rejects.toThrow('Discovery failed on h:5432');
+
+  down = false;
+
+  await expect(reg.use('app', query)).resolves.toEqual([]);
+});
+
+test('an unknown name is looked up again after a cancelled discovery', async () => {
+  let hanging = true;
+  const { fakes, poolFactory } = setup((recorded) => {
+    const [server] = fakes;
+    return hanging && server && recorded.text.includes('pg_database') ? server.hang() : datnames(['app'])(recorded);
+  });
+  const reg = registry({ poolFactory, servers: [source()] });
+  const controller = new AbortController();
+  const cancelled = reg.use('app', query, { signal: controller.signal }).then(
+    () => null,
+    (error: unknown) => error
+  );
+  await vi.advanceTimersByTimeAsync(0);
+  controller.abort();
+  await expect(cancelled).resolves.toBeInstanceOf(QueryCancelledError);
+  await vi.advanceTimersByTimeAsync(0);
+
+  hanging = false;
+
+  await expect(reg.use('app', query)).resolves.toEqual([]);
 });
 
 test('a name that vanishes from discovery has its pool closed and becomes unknown', async () => {

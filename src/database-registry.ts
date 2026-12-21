@@ -79,6 +79,8 @@ export interface RegistryListing {
 export class DatabaseAccessError extends UsageError {}
 
 const DISCOVERY_QUERY = 'SELECT datname FROM pg_database WHERE datallowconn AND NOT datistemplate ORDER BY datname';
+/** How long after a successful discovery an unknown name fails without another one. */
+const DISCOVERY_FRESH_MS = 30_000;
 const REGEX_METACHARACTERS = /[.+^${}()|[\]\\]/gu;
 
 /**
@@ -280,6 +282,8 @@ export class DatabaseRegistry {
   readonly #closing = new AbortController();
   #catalog: Map<string, CatalogEntry>;
   #discovery: DiscoveryRun | null = null;
+  /** Until when (epoch ms) an unknown name fails without a new discovery; 0 while one runs and after one that failed. */
+  #freshUntil = 0;
 
   constructor(options: RegistryOptions) {
     this.accessMode = options.accessMode;
@@ -317,7 +321,7 @@ export class DatabaseRegistry {
     { signal, readOnly }: CallDriverOptions = {}
   ): Promise<T> {
     let entry = this.#catalog.get(name);
-    if (!entry && this.#sources.length > 0) {
+    if (!entry && this.#sources.length > 0 && Date.now() >= this.#freshUntil) {
       await this.#discover(signal);
       entry = this.#catalog.get(name);
     }
@@ -460,6 +464,7 @@ export class DatabaseRegistry {
   async #discover(signal?: AbortSignal): Promise<void> {
     let run = this.#discovery;
     if (!run || run.controller.signal.aborted) {
+      this.#freshUntil = 0;
       const controller = new AbortController();
       const promise = this.#discoverAll(AbortSignal.any([controller.signal, this.#closing.signal])).finally(() => {
         if (this.#discovery?.controller === controller) {
@@ -487,6 +492,10 @@ export class DatabaseRegistry {
     await Promise.all(this.#sources.map((state) => this.#discoverSource(state, signal)));
     this.#catalog = this.#buildCatalog();
     this.#retireStalePools();
+    // A source without a pool is never queried, so its error says nothing about this run.
+    if (!signal.aborted && this.#sources.every(({ pool, error }) => !pool || error === null)) {
+      this.#freshUntil = Date.now() + DISCOVERY_FRESH_MS;
+    }
   }
 
   async #discoverSource(state: SourceState, signal: AbortSignal): Promise<void> {

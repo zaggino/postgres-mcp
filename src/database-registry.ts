@@ -79,6 +79,8 @@ export interface RegistryListing {
 export class DatabaseAccessError extends UsageError {}
 
 const DISCOVERY_QUERY = 'SELECT datname FROM pg_database WHERE datallowconn AND NOT datistemplate ORDER BY datname';
+/** How long after a successful discovery an unknown name fails without another one. */
+const DISCOVERY_FRESH_MS = 30_000;
 const REGEX_METACHARACTERS = /[.+^${}()|[\]\\]/gu;
 
 /**
@@ -280,6 +282,8 @@ export class DatabaseRegistry {
   readonly #closing = new AbortController();
   #catalog: Map<string, CatalogEntry>;
   #discovery: DiscoveryRun | null = null;
+  /** Until when (`performance.now()` ms) an unknown name fails without a new discovery; 0 after one that failed. */
+  #freshUntil = 0;
 
   constructor(options: RegistryOptions) {
     this.accessMode = options.accessMode;
@@ -317,7 +321,7 @@ export class DatabaseRegistry {
     { signal, readOnly }: CallDriverOptions = {}
   ): Promise<T> {
     let entry = this.#catalog.get(name);
-    if (!entry && this.#sources.length > 0) {
+    if (!entry && this.#sources.length > 0 && performance.now() >= this.#freshUntil) {
       await this.#discover(signal);
       entry = this.#catalog.get(name);
     }
@@ -487,6 +491,12 @@ export class DatabaseRegistry {
     await Promise.all(this.#sources.map((state) => this.#discoverSource(state, signal)));
     this.#catalog = this.#buildCatalog();
     this.#retireStalePools();
+    // A cancelled run learned nothing, so an earlier success still counts.
+    if (!signal.aborted) {
+      // A source without a pool is never queried, so its error says nothing about this run.
+      const failed = this.#sources.some(({ pool, error }) => pool && error !== null);
+      this.#freshUntil = failed ? 0 : performance.now() + DISCOVERY_FRESH_MS;
+    }
   }
 
   async #discoverSource(state: SourceState, signal: AbortSignal): Promise<void> {

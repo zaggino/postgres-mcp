@@ -272,7 +272,7 @@ test('reports a database whose uri could not be resolved', async () => {
   });
 });
 
-test('an unknown name triggers discovery again and finds a database created since', async () => {
+test('unknown names within 30 seconds of a discovery fail without another one, and a later call finds a database created since', async () => {
   let names = ['one'];
   const discoveries = vi.fn();
   const { poolFactory } = setup((recorded) => {
@@ -281,17 +281,100 @@ test('an unknown name triggers discovery again and finds a database created sinc
     }
     return datnames(names)(recorded);
   });
-  const reg = registry({ poolFactory, servers: [source()] });
+  const unusable = source({ uri: { error: 'environment variable SERVER_URI is not set', label: '' }, prefix: 'p-' });
+  const reg = registry({ poolFactory, servers: [source(), unusable] });
 
   await expect(reg.use('two', query)).rejects.toThrow(
     'Unknown database "two". Call list_databases to see the available databases.'
   );
+  names = ['one', 'two'];
+  await vi.advanceTimersByTimeAsync(29_999);
+  await expect(reg.use('three', query)).rejects.toThrow('Unknown database "three"');
   expect(discoveries).toHaveBeenCalledOnce();
 
-  names = ['one', 'two'];
+  await vi.advanceTimersByTimeAsync(1);
   await reg.use('two', query);
 
   expect(discoveries).toHaveBeenCalledTimes(2);
+});
+
+test('a database is found on the first call after its server recovers, though discovery succeeded before and on the other server', async () => {
+  const servers = { a: ['one'], b: [] as string[] };
+  let down = false;
+  const reg = registry({
+    servers: [serverAt('a'), serverAt('b')],
+    poolFactory: (url) => {
+      const host = new URL(url).hostname === 'a' ? 'a' : 'b';
+      return createFakePool((recorded) => {
+        if (down && host === 'b') {
+          throw new Error('connection refused');
+        }
+        return datnames(servers[host])(recorded);
+      }).pool;
+    },
+  });
+  await reg.list();
+  down = true;
+  await reg.list();
+
+  down = false;
+  servers.b = ['two'];
+
+  await expect(reg.use('two', query)).resolves.toEqual([]);
+});
+
+test('a cancelled listing leaves unknown names failing without another discovery', async () => {
+  let hanging = false;
+  const discoveries = vi.fn();
+  const { fakes, poolFactory } = setup((recorded) => {
+    if (recorded.text.includes('pg_database')) {
+      discoveries();
+      const [server] = fakes;
+      if (hanging && server) {
+        return server.hang();
+      }
+    }
+    return datnames(['one'])(recorded);
+  });
+  const reg = registry({ poolFactory, servers: [source()] });
+  await reg.list();
+  hanging = true;
+  const controller = new AbortController();
+  const cancelled = reg.list({ signal: controller.signal }).then(
+    () => null,
+    (error: unknown) => error
+  );
+  await vi.advanceTimersByTimeAsync(0);
+  controller.abort();
+  await expect(cancelled).resolves.toBeInstanceOf(QueryCancelledError);
+  await vi.advanceTimersByTimeAsync(0);
+  hanging = false;
+
+  await expect(reg.use('two', query)).rejects.toThrow('Unknown database "two"');
+
+  expect(discoveries).toHaveBeenCalledTimes(2);
+});
+
+test('an unknown name is looked up again after a cancelled discovery', async () => {
+  let hanging = true;
+  const { fakes, poolFactory } = setup((recorded) => {
+    const [server] = fakes;
+    return hanging && server && recorded.text.includes('pg_database') ? server.hang() : datnames(['app'])(recorded);
+  });
+  const reg = registry({ poolFactory, servers: [source()] });
+  const controller = new AbortController();
+  const cancelled = reg.use('app', query, { signal: controller.signal }).then(
+    () => null,
+    (error: unknown) => error
+  );
+  await vi.advanceTimersByTimeAsync(0);
+  controller.abort();
+  await expect(cancelled).resolves.toBeInstanceOf(QueryCancelledError);
+  await vi.advanceTimersByTimeAsync(0);
+
+  hanging = false;
+
+  await expect(reg.use('app', query)).resolves.toEqual([]);
 });
 
 test('a name that vanishes from discovery has its pool closed and becomes unknown', async () => {

@@ -92,10 +92,6 @@ In unrestricted mode, SQL that ends its own transaction (`COMMIT; SELECT ...`) h
 
 `SqlBindParams` (`src/sql/bind-params.ts`) parses the query but binds `$n` by regex over the text (identifier classes, escaping, clause scanning, case folding). A visitor over `ParamRef` nodes (with `location`, a UTF-8 byte offset to map to a string index) and their `A_Expr`/`BETWEEN`/`IN` parents would give table, column and operator per parameter, delete the regex layer, and fix `IN ($1, $2)`, whose parameters never match a column today (`precedingContext` cuts at `(` and `,`) and always get a generic value.
 
-## 2026-11-29 · Minor · Tests · SqlBindParams tests spy on its internals
-
-The `replace parameters` tests in `tests/unit/index/dta-calc.test.ts` spy on `extractStmtColumns`/`identifyParameterColumn`/`getColumnStatistics` and hand-build `ColumnStats`; move them to `tests/unit/sql/bind-params.test.ts` on the `statsDriver` seam and make those methods private.
-
 ## 2026-11-30 · Minor · Security · DDL between the shadow check and the query is not seen
 
 The precheck (`shadowPrecheck` in `src/sql/shadow-check.ts`, run by `ClientExecutor` in `src/sql/sql-driver.ts`) reads the catalogs before the query in the same transaction, but catalog lookups for name resolution use the latest committed state, not the transaction snapshot, so a function or operator committed in between is resolved without being checked. The window is narrow and needs concurrent DDL rights.

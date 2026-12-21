@@ -157,7 +157,7 @@ function includesAny(text: string, needles: readonly string[]): boolean {
 }
 
 /** Operator context from the text before a parameter, lowercased once. */
-export function operatorContext(text: string): OperatorContext {
+function operatorContext(text: string): OperatorContext {
   const lowered = text.toLowerCase();
   return {
     lowered,
@@ -522,7 +522,7 @@ export class SqlBindParams {
   }
 
   /** Identify which column a parameter likely belongs to based on context. */
-  identifyParameterColumn(context: string, tableColumns: TableColumns): [string, string] | undefined {
+  private identifyParameterColumn(context: string, tableColumns: TableColumns): [string, string] | undefined {
     for (const [table, columns] of tableColumns) {
       for (const column of columns) {
         const pattern = new RegExp(String.raw`(?<!${IDENT_CHAR})"?${escapeRegExp(column)}"?${COLUMN_PARAM_TAIL}`, 'iu');
@@ -535,7 +535,7 @@ export class SqlBindParams {
   }
 
   /** Statistics for a column from pg_stats (cached, including misses). */
-  async getColumnStatistics(tableName: string, columnName: string): Promise<ColumnStats | null> {
+  private async getColumnStatistics(tableName: string, columnName: string): Promise<ColumnStats | null> {
     const cacheKey = `${tableName}.${columnName}`;
     const cached = this.columnStatsCache.get(cacheKey);
     if (cached !== undefined) {
@@ -565,7 +565,7 @@ export class SqlBindParams {
   }
 
   /** A replacement value based on column statistics. */
-  getReplacementValue(stats: ColumnStats, context: OperatorContext): Sql {
+  private getReplacementValue(stats: ColumnStats, context: OperatorContext): Sql {
     switch (stats.kind) {
       case 'text': {
         return stringReplacement(stats, context.isLike);
@@ -591,7 +591,7 @@ export class SqlBindParams {
   }
 
   /** A generic replacement when the specific column type is unknown. */
-  getGenericReplacement(context: OperatorContext): Sql {
+  private getGenericReplacement(context: OperatorContext): Sql {
     const { lowered } = context;
 
     if (lowered.split(WHITESPACE_PATTERN).some((word) => ['date', 'timestamp', 'time'].includes(word))) {
@@ -649,7 +649,7 @@ export class SqlBindParams {
   }
 
   /** Extract columns from a parsed SelectStmt; an unqualified column goes to the tables of its scope that have it. */
-  async extractStmtColumns(stmt: AstNode): Promise<Map<string, Set<string>>> {
+  private async extractStmtColumns(stmt: AstNode): Promise<Map<string, Set<string>>> {
     try {
       return (await collectColumns(stmt, this.catalogColumns)).used;
     } catch {

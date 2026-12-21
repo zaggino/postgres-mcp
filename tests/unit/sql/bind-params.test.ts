@@ -159,6 +159,19 @@ function statsDriver(row: Row): SqlExecutor {
   return catalogExecutor(STATS_CATALOG, () => [row]);
 }
 
+/** Answers each statistics query with the row `stats` holds under its `table.column`, or with none. */
+function columnStatsDriver(
+  catalog: Readonly<Record<string, readonly string[]>>,
+  stats: Readonly<Record<string, Row>>
+): SqlExecutor {
+  return catalogExecutor(catalog, (query) =>
+    Object.entries(stats).flatMap(([key, row]) => {
+      const [table, column] = key.split('.');
+      return query.includes(`s.tablename = '${table}' AND s.attname = '${column}'`) ? [row] : [];
+    })
+  );
+}
+
 test('columns inside bare SQL/JSON structs are collected', async () => {
   await expect(analyse("SELECT json_value(t.col, '$.a') FROM t WHERE t.id = 1")).resolves.toEqual({
     tables: ['t'],
@@ -170,6 +183,8 @@ test('columns inside bare SQL/JSON structs are collected', async () => {
 const INT8 = { type_schema: 'pg_catalog', type_name: 'int8' };
 const FLOAT8 = { type_schema: 'pg_catalog', type_name: 'float8' };
 const TEXT = { type_schema: 'pg_catalog', type_name: 'text' };
+const TIMESTAMP = { type_schema: 'pg_catalog', type_name: 'timestamp' };
+const NO_VALUES = { common_vals: null, common_freqs: null, histogram_bounds: null };
 
 test('a pg_stats integer beyond 2^53 is bound with every digit and cast to its type', async () => {
   const bind = bindParams(
@@ -235,16 +250,127 @@ test('a BETWEEN on $1 and $2 does not rewrite the prefix of $10', async () => {
   expect(result).toBe('SELECT * FROM t WHERE a BETWEEN 10 AND 100 AND b = 44');
 });
 
-test('a column name with regex metacharacters is identified', () => {
-  const bind = bindParams(noDatabase);
+test('a numeric column is bound to its middle histogram bound in a range and its first common value in an equality', async () => {
+  const bind = bindParams(
+    statsDriver({
+      type_schema: 'pg_catalog',
+      type_name: 'numeric',
+      common_vals: '{99.99,49.99}',
+      common_freqs: [0.5, 0.3],
+      histogram_bounds: '{10,50,100,500}',
+    })
+  );
 
-  expect(bind.identifyParameterColumn('where "a+b" = $1', new Map([['t', ['a+b']]]))).toEqual(['t', 'a+b']);
+  await expect(bind.replaceParameters('SELECT id FROM t WHERE t.price > $1')).resolves.toBe(
+    `SELECT id FROM t WHERE t.price > '100'::"pg_catalog"."numeric"`
+  );
+  await expect(bind.replaceParameters('SELECT id FROM t WHERE t.price = $1')).resolves.toBe(
+    `SELECT id FROM t WHERE t.price = '99.99'::"pg_catalog"."numeric"`
+  );
 });
 
-test('a column is not matched inside a longer column name', () => {
+test('a timestamp column is bound to a later date in a range than in an equality', async () => {
+  const bind = bindParams(columnStatsDriver({ t: ['created'] }, { 't.created': { ...TIMESTAMP, ...NO_VALUES } }));
+
+  await expect(bind.replaceParameters('SELECT 1 FROM t WHERE created > $1')).resolves.toBe(
+    "SELECT 1 FROM t WHERE created > '2023-01-15'"
+  );
+  await expect(bind.replaceParameters('SELECT 1 FROM t WHERE created = $1')).resolves.toBe(
+    "SELECT 1 FROM t WHERE created = '2023-01-01'"
+  );
+});
+
+test('a boolean column is bound to true', async () => {
+  const bind = bindParams(
+    columnStatsDriver(
+      { t: ['active'] },
+      { 't.active': { ...NO_VALUES, type_schema: 'pg_catalog', type_name: 'bool', common_vals: '{f,t}' } }
+    )
+  );
+
+  await expect(bind.replaceParameters('SELECT 1 FROM t WHERE active = $1')).resolves.toBe(
+    'SELECT 1 FROM t WHERE active = true'
+  );
+});
+
+test('a LIKE parameter is bound to a pattern, not to a common value', async () => {
+  const bind = bindParams(
+    statsDriver({ ...TEXT, common_vals: '{John,Alice}', common_freqs: [0.5, 0.3], histogram_bounds: null })
+  );
+
+  await expect(bind.replaceParameters('SELECT id FROM t WHERE name LIKE $1')).resolves.toBe(
+    "SELECT id FROM t WHERE name LIKE '%test%'"
+  );
+});
+
+test('each parameter of a join is bound from the statistics of its own column', async () => {
+  const bind = bindParams(
+    columnStatsDriver(
+      { users: ['id', 'name', 'status'], orders: ['id', 'user_id', 'amount', 'order_date'] },
+      {
+        'users.status': { ...NO_VALUES, ...TEXT, common_vals: '{active,inactive}', common_freqs: [0.6, 0.4] },
+        'orders.amount': { ...NO_VALUES, ...FLOAT8, histogram_bounds: '{10,50,100}' },
+        'orders.order_date': { ...NO_VALUES, ...TIMESTAMP },
+      }
+    )
+  );
+
+  const result = await bind.replaceParameters(`
+    SELECT u.name, o.amount
+    FROM users u
+    JOIN orders o ON u.id = o.user_id
+    WHERE u.status = $1
+    AND o.amount BETWEEN $2 AND $3
+    AND o.order_date > $4`);
+
+  expect(result).toBe(`
+    SELECT u.name, o.amount
+    FROM users u
+    JOIN orders o ON u.id = o.user_id
+    WHERE u.status = 'active'::"pg_catalog"."text"
+    AND o.amount BETWEEN '10'::"pg_catalog"."float8" AND '100'::"pg_catalog"."float8"
+    AND o.order_date > '2023-01-15'`);
+});
+
+test('a statement whose columns are not collected gets values guessed from the column names', async () => {
   const bind = bindParams(noDatabase);
 
-  expect(bind.identifyParameterColumn('where user_id = $1', new Map([['t', ['id']]]))).toBeUndefined();
+  await expect(bind.replaceParameters('DELETE FROM users WHERE id = $1')).resolves.toBe(
+    'DELETE FROM users WHERE id = 46'
+  );
+  await expect(
+    bind.replaceParameters(
+      'DELETE FROM users WHERE status = $1 AND created_at > $2 AND name LIKE $3 AND age BETWEEN $4 AND $5'
+    )
+  ).resolves.toBe(
+    "DELETE FROM users WHERE status = 'active' AND created_at > '2023-01-01' AND name like '%' AND age BETWEEN 10 AND 100"
+  );
+});
+
+test('a column name with regex metacharacters is bound from its statistics', async () => {
+  const bind = bindParams(
+    columnStatsDriver({ t: ['a+b'] }, { 't.a+b': { ...NO_VALUES, ...TEXT, common_vals: '{x}', common_freqs: [0.5] } })
+  );
+
+  await expect(bind.replaceParameters('SELECT 1 FROM t WHERE "a+b" = $1')).resolves.toBe(
+    `SELECT 1 FROM t WHERE "a+b" = 'x'::"pg_catalog"."text"`
+  );
+});
+
+test('a parameter is not bound from a column whose name ends the compared column name', async () => {
+  const bind = bindParams(
+    columnStatsDriver(
+      { t: ['id', 'user_id'] },
+      {
+        't.id': { ...NO_VALUES, ...INT8, common_vals: '{1}', common_freqs: [0.5] },
+        't.user_id': { ...NO_VALUES, ...INT8, common_vals: '{2}', common_freqs: [0.5] },
+      }
+    )
+  );
+
+  await expect(bind.replaceParameters('SELECT id FROM t WHERE user_id = $1')).resolves.toBe(
+    `SELECT id FROM t WHERE user_id = '2'::"pg_catalog"."int8"`
+  );
 });
 
 test('a non-ASCII column in a BETWEEN is resolved to its statistics', async () => {

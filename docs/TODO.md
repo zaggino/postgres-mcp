@@ -112,10 +112,6 @@ The precheck (`shadowPrecheck` in `src/sql/shadow-check.ts`, run by `ClientExecu
 
 `ColumnWalk` in `src/sql/column-collector.ts` records columns into four `Found` sinks (`used`, `conditions`, `filters`, `equalities`), although equalities are a subset of filters, which are a subset of conditions. The walk asks which clause it is in by sink identity (`sinks.includes(this.filters)`), `collectColumns` resolves the same names through the catalog four times, and `generateCandidates` in `src/index/dta-calc.ts` merges the sets back and rebuilds the order in `orderIndexColumns`. Record one role per column instead (equality, filter, sort, used; strongest wins), resolve once, and rank by lookup.
 
-## 2026-11-30 · Minor · Refactor · Advisor candidates are generated from columns no condition uses
-
-`generateCandidates` in `src/index/dta-calc.ts` builds every combination of a table's used columns and only then drops, in `filterCandidatesByQueryConditions`, each candidate with a column outside the conditions. Keeping only condition columns before `combinations` gives the same candidates without the wasted ones, and reduces `filterCandidatesByQueryConditions` (called directly by a test in `tests/unit/index/dta-calc.test.ts`) to that predicate.
-
 ## 2026-11-30 · Minor · Security · Allowlisted function names reach superuser-owned extension overloads
 
 The function allowlist in `src/sql/allowlists.ts` is checked by name, and the shadow arm of `shadowPrecheck` (`src/sql/shadow-check.ts`) exempts extension members a superuser or trusted role (`--trusted-roles`) owns, so an installed extension's function that shares a name with an allowlisted one (`name`, `oid`, `path` and `timezone` are generic examples) is callable, by call syntax or attribute notation, whatever it does. A lesser role can no longer plant one this way, but an extension a superuser or trusted role installed can ship one. No stock contrib extension is known to ship such a function. Option: refuse a non-`pg_catalog` overload of an allowlisted name unless its extension is on a list.
@@ -142,7 +138,3 @@ Add the retirement and listing cases to `tests/unit/database-registry.test.ts` a
 ## 2026-12-11 · Minor · Refactor · The index advisor carries raw EXPLAIN JSON instead of plan trees
 
 `ExplainPlanTool.generateExplainPlanWithHypotheticalIndexes` (`src/explain/explain-plan.ts`) returns the first EXPLAIN element as `unknown`, without the object check `runExplainQuery` makes. The advisor then validates it again in several places: `isEmptyPlan`, the `isJsonObject` copy in `getExplainPlanWithIndexes`, and `extractCostFromJsonPlan` in `src/index/index-opt-base.ts`, plus `ExplainPlanArtifact.formatPlanSummary` and `createPlanDiff` in `src/artifacts.ts`, which re-parse it inside `try`/`catch` and return `null`. Return a parsed `PlanNode` (or `null`) from one checked helper shared with `runExplainQuery`, and cache trees. Cost then becomes `totalCost`, and the advisor's before, after and diff plan text can use `formatPlanNode` and `diffPlanTrees` directly, the same comparison `HypotheticalPlanComparison` gives `explain_query`. Decide whether a non-numeric `Total Cost` still throws or becomes an infinite cost.
-
-## 2026-12-11 · Minor · Refactor · Advisor helpers take an index candidate where an index definition is enough
-
-`indexExists` and `filterCandidatesByQueryConditions` in `src/index/dta-calc.ts` take an `IndexCandidate` and only read `candidate.index`, and `estimateIndexSize` is called as `estimateIndexSize(c.index.table, c.index.columns)` in `dta-calc.ts` and `index-opt-base.ts`. Make them take an `IndexDefinition`, so only code that reads `potentialProblematicReason` handles candidates.

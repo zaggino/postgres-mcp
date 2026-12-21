@@ -142,9 +142,6 @@ export async function executeSql(
   return formatTextResponse(toJson(objects));
 }
 
-const INVALID_INDEX_HINT =
-  'If the build had started, an invalid index may remain: look for it in pg_index (indisvalid = false) and drop it before retrying.';
-
 /** The body in unrestricted mode, which also runs the statements Postgres refuses inside a transaction. */
 async function executeAnySql(sqlDriver: SqlExecutor, args: ToolArgs<typeof executeSqlInput>): Promise<CallToolResult> {
   const standalone = await standaloneStatement(args.sql);
@@ -154,8 +151,8 @@ async function executeAnySql(sqlDriver: SqlExecutor, args: ToolArgs<typeof execu
   try {
     await sqlDriver.executeTable(args.sql, { autocommit: true });
   } catch (error) {
-    if (standalone.buildsIndexConcurrently) {
-      return formatError(new ErrorResult(`${errorMessage(error)}\n${INVALID_INDEX_HINT}`, { cause: error }));
+    if (standalone.failureHint !== null) {
+      return formatError(new ErrorResult(`${errorMessage(error)}\n${standalone.failureHint}`, { cause: error }));
     }
     throw error;
   }

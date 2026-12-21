@@ -177,6 +177,19 @@ test('restricted execute_sql refuses VACUUM without sending it', async () => {
   expect(sent.filter((text) => text.includes('VACUUM'))).toEqual([]);
 });
 
+test('execute_sql reports a VACUUM Postgres rejected with its error alone', async () => {
+  const { result } = await callSql('VACUUM t', {
+    handler: ({ text }) => {
+      if (text === 'VACUUM t') {
+        throw databaseError('relation "t" does not exist', '42P01');
+      }
+      return [noRowsResult];
+    },
+  });
+
+  expect(result).toEqual({ content: [{ type: 'text', text: 'Error: relation "t" does not exist' }] });
+});
+
 const CONCURRENT_BUILD = 'CREATE UNIQUE INDEX CONCURRENTLY i ON t (a)';
 const INVALID_INDEX_HINT =
   'If the build had started, an invalid index may remain: look for it in pg_index (indisvalid = false) and drop it before retrying.';

@@ -5,8 +5,6 @@ import { standaloneStatement } from '../../../src/sql/standalone.ts';
 test.each([
   'VACUUM',
   'VACUUM (ANALYZE) t;',
-  'DROP INDEX CONCURRENTLY i',
-  'ALTER TABLE p DETACH PARTITION c CONCURRENTLY',
   'REINDEX TABLE t',
   'CLUSTER',
   'CREATE DATABASE d',
@@ -21,15 +19,20 @@ test.each([
   "COMMIT PREPARED 'x'",
   "ROLLBACK PREPARED 'x'",
 ])('%s has to run outside a transaction', async (sql) => {
-  await expect(standaloneStatement(sql)).resolves.toEqual({ buildsIndexConcurrently: false });
+  await expect(standaloneStatement(sql)).resolves.toEqual({ failureHint: null });
 });
 
-test.each(['CREATE INDEX CONCURRENTLY ON t (a)', 'REINDEX INDEX CONCURRENTLY i', 'REINDEX (CONCURRENTLY) TABLE t'])(
-  '%s has to run outside a transaction and builds an index concurrently',
-  async (sql) => {
-    await expect(standaloneStatement(sql)).resolves.toEqual({ buildsIndexConcurrently: true });
-  }
-);
+test.each([
+  ['CREATE INDEX CONCURRENTLY ON t (a)', 'an invalid index may remain'],
+  ['REINDEX INDEX CONCURRENTLY i', 'an invalid index may remain'],
+  ['REINDEX (CONCURRENTLY) TABLE t', 'an invalid index may remain'],
+  ['DROP INDEX CONCURRENTLY i', 'run the same DROP INDEX CONCURRENTLY again'],
+  ['ALTER TABLE p DETACH PARTITION c CONCURRENTLY', 'DETACH PARTITION ... FINALIZE'],
+])('%s has to run outside a transaction, and its failure hint says: %s', async (sql, hint) => {
+  const standalone = await standaloneStatement(sql);
+
+  expect(standalone?.failureHint).toContain(hint);
+});
 
 test.each([
   'ANALYZE t',

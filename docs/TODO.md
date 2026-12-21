@@ -135,9 +135,10 @@ Add the retirement and listing cases to `tests/unit/database-registry.test.ts` a
 
 `ExplainPlanTool.generateExplainPlanWithHypotheticalIndexes` (`src/explain/explain-plan.ts`) returns the first EXPLAIN element as `unknown`, without the object check `runExplainQuery` makes. The advisor then validates it again in several places: `isEmptyPlan`, the `isJsonObject` copy in `getExplainPlanWithIndexes`, and `extractCostFromJsonPlan` in `src/index/index-opt-base.ts`, plus `ExplainPlanArtifact.formatPlanSummary` and `createPlanDiff` in `src/artifacts.ts`, which re-parse it inside `try`/`catch` and return `null`. Return a parsed `PlanNode` (or `null`) from one checked helper shared with `runExplainQuery`, and cache trees. Cost then becomes `totalCost`, and the advisor's before, after and diff plan text can use `formatPlanNode` and `diffPlanTrees` directly, the same comparison `HypotheticalPlanComparison` gives `explain_query`. Decide whether a non-numeric `Total Cost` still throws or becomes an infinite cost.
 
-## 2026-12-21 · Minor · Feature · Procedures that commit, and statements the parser does not know, still run in a transaction
+## 2026-12-21 · Minor · Feature · A procedure or DO block that commits fails in unrestricted mode
 
-Unrestricted `execute_sql` runs a statement outside a transaction only when `standaloneStatement` (`src/sql/standalone.ts`) recognises it. Two kinds still fail inside the call's `BEGIN`:
+`execute_sql` runs `CALL` and `DO` inside the call's `BEGIN`, so a body that commits or rolls back fails with "invalid transaction termination". `standaloneStatement` (`src/sql/standalone.ts`) could run them without one, but `CALL` can return rows, and a failed array-type lookup (`decodeArrayColumns`) would then follow a commit, so that failure needs its own error text.
 
-- A `CALL` or `DO` whose body commits or rolls back fails with "invalid transaction termination". Without `BEGIN` it would work, but `CALL` can return rows, and a failed array-type lookup (`decodeArrayColumns`) would then follow a commit, so it needs its own error text.
-- A statement newer than the parser (`libpg-query` 18), such as PostgreSQL 19's `REPACK`, does not parse and counts as an ordinary one. Add it once the parser knows it.
+## 2026-12-21 · Minor · Feature · Statements newer than the parser always run in a transaction
+
+`standaloneStatement` (`src/sql/standalone.ts`) treats SQL that `libpg-query` 18 cannot parse as an ordinary statement, so one that PostgreSQL 19 added and refuses inside a transaction, such as `REPACK`, fails in unrestricted `execute_sql`. Add its node type once the parser knows it.

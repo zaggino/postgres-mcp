@@ -54,14 +54,33 @@ test.each([
   expect(fake.queries.find((q) => q.text.startsWith('BEGIN'))?.text).toBe('BEGIN TRANSACTION READ ONLY');
 });
 
-test('a read-only driver keeps its READ ONLY transaction for a query asked to run without one', async () => {
+test.each([
+  {
+    name: 'a read-only driver',
+    readOnly: true,
+    run: (driver: SqlDriver) => driver.executeTable('VACUUM', { autocommit: true }),
+    sent: ['BEGIN TRANSACTION READ ONLY', 'VACUUM', 'ROLLBACK'],
+  },
+  {
+    name: 'a read-only call',
+    readOnly: false,
+    run: (driver: SqlDriver) => driver.executeTable('VACUUM', { autocommit: true, readOnly: true }),
+    sent: ['BEGIN TRANSACTION READ ONLY', 'VACUUM', 'ROLLBACK'],
+  },
+  {
+    name: 'executeResultSet',
+    readOnly: false,
+    run: (driver: SqlDriver) => driver.executeResultSet('VACUUM', null, { autocommit: true }),
+    sent: ['BEGIN', 'VACUUM', 'COMMIT'],
+  },
+])('$name keeps its transaction when asked to run without one', async ({ readOnly, run, sent }) => {
   const fake = createFakePool();
   const conn = new DbConnPool('postgresql://user:pass@localhost/db', () => fake.pool);
 
-  await new SqlDriver({ conn, readOnly: true }).executeTable('VACUUM', { autocommit: true });
+  await run(new SqlDriver({ conn, readOnly }));
 
   // The first statement is the new pool's probe.
-  expect(fake.queries.slice(1).map(({ text }) => text)).toEqual(['BEGIN TRANSACTION READ ONLY', 'VACUUM', 'ROLLBACK']);
+  expect(fake.queries.slice(1).map(({ text }) => text)).toEqual(sent);
 });
 
 async function statementsSentBy(name: string, args: Record<string, unknown>): Promise<string[]> {

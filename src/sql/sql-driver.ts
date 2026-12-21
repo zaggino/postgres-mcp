@@ -967,8 +967,12 @@ export class SqlDriver implements SqlExecutor {
     return await this.#run((tx) => tx.executeTable(query, options), options);
   }
 
-  async transaction<R>(fn: (tx: QueryExecutor) => Promise<R>, options: TransactionOptions = {}): Promise<R> {
-    return await this.#run(fn, options);
+  async transaction<R>(
+    fn: (tx: QueryExecutor) => Promise<R>,
+    { restrictedSession, readOnly }: TransactionOptions = {}
+  ): Promise<R> {
+    // Picked one by one: a caller's wider QueryOptions could carry `autocommit`, which would drop the transaction.
+    return await this.#run(fn, { restrictedSession, readOnly });
   }
 
   async #run<R>(

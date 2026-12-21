@@ -2,8 +2,8 @@ import { AstNode, parseSql } from './pg-ast.ts';
 
 /** A statement that has to run outside a transaction block. */
 export interface StandaloneStatement {
-  /** A CREATE INDEX or REINDEX with CONCURRENTLY, which can leave an invalid index behind when it fails. */
-  buildsIndexConcurrently: boolean;
+  /** What a failure can leave behind and how to clean it up; null when a failure leaves nothing. */
+  failureHint: string | null;
 }
 
 /**
@@ -53,11 +53,33 @@ function isStandalone(stmt: AstNode): boolean {
   }
 }
 
-function buildsIndexConcurrently(stmt: AstNode): boolean {
-  return (
-    stmt.is('IndexStmt') ||
-    (stmt.is('ReindexStmt') && stmt.nodes('params').some((param) => param.string('defname') === 'concurrently'))
-  );
+const INVALID_INDEX_HINT =
+  'If the build had started, an invalid index may remain: look for it in pg_index (indisvalid = false) and drop it before retrying.';
+const UNFINISHED_DROP_HINT =
+  'If the drop had started, the index may remain but be invalid: run the same DROP INDEX CONCURRENTLY again to finish it.';
+const PENDING_DETACH_HINT =
+  'If the detach had started, the partition may be pending detach: finish it with ALTER TABLE ... DETACH PARTITION ... FINALIZE.';
+
+/** The CONCURRENTLY forms commit in steps, so a failure keeps the steps already done. */
+function failureHint(stmt: AstNode): string | null {
+  switch (stmt.type) {
+    case 'IndexStmt': {
+      return INVALID_INDEX_HINT;
+    }
+    case 'ReindexStmt': {
+      const concurrently = stmt.nodes('params').some((param) => param.string('defname') === 'concurrently');
+      return concurrently ? INVALID_INDEX_HINT : null;
+    }
+    case 'DropStmt': {
+      return UNFINISHED_DROP_HINT;
+    }
+    case 'AlterTableStmt': {
+      return PENDING_DETACH_HINT;
+    }
+    default: {
+      return null;
+    }
+  }
 }
 
 /**
@@ -72,5 +94,5 @@ export async function standaloneStatement(sql: string): Promise<StandaloneStatem
     return null;
   }
   const stmt = stmts.length === 1 ? AstNode.from(stmts[0]?.stmt) : undefined;
-  return stmt && isStandalone(stmt) ? { buildsIndexConcurrently: buildsIndexConcurrently(stmt) } : null;
+  return stmt && isStandalone(stmt) ? { failureHint: failureHint(stmt) } : null;
 }

@@ -83,19 +83,17 @@ const DISCOVERY_QUERY = 'SELECT datname FROM pg_database WHERE datallowconn AND 
 const DISCOVERY_FRESH_MS = 30_000;
 const REGEX_METACHARACTERS = /[.+^${}()|[\]\\]/gu;
 
-/**
- * The URI of a discovered database. pg decodes the URL path with `decodeURI`, which leaves `%2F`, `%3F`, `%23`
- * and the other reserved escapes in place, so such a name would reach a different database than the one listed.
- */
+/** The URI of a discovered database; `poolConfig` decodes the name from its path. */
 function databaseUri(serverUri: string, datname: string, name: string): UriSpec {
-  const path = encodeURIComponent(datname);
-  if (decodeURI(path) !== datname) {
+  const path = `/${encodeURIComponent(datname)}`;
+  const url = new URL(serverUri);
+  url.pathname = path;
+  // A URL drops the path segments `.` and `..`, and pg would then open its default database.
+  if (url.pathname !== path) {
     return {
-      error: `Database "${name}" cannot be used: its name contains characters a connection URL cannot carry (such as / ? # & =).`,
+      error: `Database "${name}" cannot be used: a connection URL cannot carry a database named "." or "..".`,
     };
   }
-  const url = new URL(serverUri);
-  url.pathname = `/${path}`;
   return { uri: url.toString() };
 }
 

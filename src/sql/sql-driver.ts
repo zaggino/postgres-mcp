@@ -2,6 +2,7 @@ import net from 'node:net';
 import tls from 'node:tls';
 
 import pg from 'pg';
+import { parseIntoClientConfig } from 'pg-connection-string';
 
 import { errorMessage } from '../errors.ts';
 import { log, logLine } from '../log.ts';
@@ -17,6 +18,8 @@ const EMBEDDED_URL = /(?<head>postgres(?:ql)?:\/\/[^:]+:)(?<password>[^@]+)(?<ta
 const PASSWORD_PARAM = /(?<key>password=)(?<value>[^\s&;"']+)/giu;
 const DSN_SINGLE_QUOTE = /(?<key>password\s*=\s*')(?<value>[^']+)(?<end>')/giu;
 const DSN_DOUBLE_QUOTE = /(?<key>password\s*=\s*")(?<value>[^"]+)(?<end>")/giu;
+/** The escapes `decodeURI` leaves encoded: `# $ & + , / : ; = ? @`. */
+const RESERVED_ESCAPE = /%(?:2[346bcf]|3[abdf]|40)/iu;
 
 /** One result row, keyed by column name, with values as pg's type parsers produce them. */
 export type Row = Record<string, unknown>;
@@ -253,23 +256,41 @@ const POOL_MAX = 5;
 const CONNECT_TIMEOUT_MS = 10_000;
 
 /**
+ * The database a postgres URL names, when its path holds an escape pg would leave encoded (pg decodes the path with
+ * `decodeURI`). Undefined otherwise, and for a path that cannot be decoded.
+ */
+function reservedDatabaseName({ protocol, pathname }: URL): string | undefined {
+  if ((protocol !== 'postgres:' && protocol !== 'postgresql:') || !RESERVED_ESCAPE.test(pathname)) {
+    return undefined;
+  }
+  try {
+    return decodeURIComponent(pathname.slice(1));
+  } catch {
+    return undefined;
+  }
+}
+
+/**
  * Pool config for a connection string. pg lets a connection string's own parameters override config fields but
  * lets config.application_name beat PGAPPNAME, so the default is set only when neither the URI nor PGAPPNAME has one.
  */
 export function poolConfig(connectionString: string, env: NodeJS.ProcessEnv = process.env): pg.PoolConfig {
   let uriHasApplicationName = false;
+  let database: string | undefined;
   try {
-    uriHasApplicationName = new URL(connectionString).searchParams.has('application_name');
+    const url = new URL(connectionString);
+    uriHasApplicationName = url.searchParams.has('application_name');
+    database = reservedDatabaseName(url);
   } catch {
     // Not a URL; pg parses it its own way and any application_name in it still overrides ours.
   }
-  return {
-    connectionString,
-    max: POOL_MAX,
-    connectionTimeoutMillis: CONNECT_TIMEOUT_MS,
-    types: customTypes,
-    ...(uriHasApplicationName || env.PGAPPNAME ? {} : { application_name: APPLICATION_NAME }),
-  };
+  const limits = { max: POOL_MAX, connectionTimeoutMillis: CONNECT_TIMEOUT_MS, types: customTypes };
+  const defaults = uriHasApplicationName || env.PGAPPNAME ? {} : { application_name: APPLICATION_NAME };
+  if (database === undefined) {
+    return { connectionString, ...limits, ...defaults };
+  }
+  // pg lets a connection string override the `database` field, so the string is parsed here and left out.
+  return { ...defaults, ...parseIntoClientConfig(connectionString), ...limits, database };
 }
 
 /** What a CancelRequest needs from a connection: where its backend is, its key, and how the connection was encrypted. */

@@ -576,6 +576,33 @@ test('poolConfig keeps an application_name given by PGAPPNAME', () => {
   expect(poolConfig('postgresql://user:pass@localhost/db', { PGAPPNAME: 'mine' }).application_name).toBeUndefined();
 });
 
+test.each(['a/b', 'a?b', 'a#b', 'a%2Fb', 'a%b', 'a b', 'é/x'])(
+  'poolConfig opens the database %s named by an encoded URI',
+  (name) => {
+    const config = poolConfig(`postgresql://user:pass@localhost/${encodeURIComponent(name)}`, {});
+
+    expect(new pg.Client(config).database).toBe(name);
+  }
+);
+
+test('poolConfig keeps the rest of the URI for a database name with a reserved character', () => {
+  const config = poolConfig(
+    'postgresql://someone:pass@db.example:6543/a%2Fb?sslmode=disable&application_name=mine',
+    {}
+  );
+
+  const client = new pg.Client(config);
+
+  expect(client).toMatchObject({ database: 'a/b', host: 'db.example', port: 6543, user: 'someone', ssl: false });
+  expect(config.application_name).toBe('mine');
+});
+
+test('poolConfig leaves a database path it cannot decode to pg', () => {
+  const config = poolConfig('postgresql://user:pass@localhost/a%2F%zz', {});
+
+  expect(new pg.Client(config).database).toBe('a%2F%zz');
+});
+
 test('a 57014 on a later statement is judged by that statement alone, not by the time since the body began', async () => {
   let now = 0;
   const { driver } = driverFor(({ text }) => {

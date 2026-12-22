@@ -32,6 +32,8 @@ const PROFILE_QUERY = `
                    (SELECT l.enumlabel FROM pg_catalog.pg_enum l
                     WHERE l.enumtypid = t.oid ORDER BY l.enumsortorder LIMIT 1) AS first_label,
                    e.typname AS element_type,
+                   en.nspname AS element_schema,
+                   COALESCE(pg_catalog.pg_type_is_visible(e.oid), false) AS element_visible,
                    s.most_common_vals AS common_vals,
                    s.most_common_freqs AS common_freqs,
                    s.histogram_bounds
@@ -39,6 +41,7 @@ const PROFILE_QUERY = `
             JOIN pg_catalog.pg_type t ON t.oid = c.oid
             JOIN pg_catalog.pg_namespace n ON n.oid = t.typnamespace
             LEFT JOIN pg_catalog.pg_type e ON e.oid = t.typelem AND t.typcategory = 'A'
+            LEFT JOIN pg_catalog.pg_namespace en ON en.oid = e.typnamespace
             LEFT JOIN pg_catalog.pg_stats s
               ON s.schemaname = {} AND s.tablename = {} AND s.attname = {}
             WHERE c.typtype <> 'd'
@@ -55,6 +58,11 @@ export interface ColumnProfile {
   readonly firstLabel: string | null;
   /** The cast to the column's type; undefined for a type outside `pg_catalog`, which restricted mode refuses to name. */
   readonly cast: string | undefined;
+  /**
+   * The cast to the element type of an array, unqualified when it is outside `pg_catalog` and on the search_path, else
+   * undefined; `cast` for a type that is no array.
+   */
+  readonly elementCast: string | undefined;
   /** Raw text of each element; null is a NULL element. */
   readonly commonVals: (string | null)[] | null;
   /** Frequencies of `commonVals`, in the same order. */
@@ -83,23 +91,48 @@ function parseStatList(raw: string | null): (string | null)[] | null {
   return null;
 }
 
+function catalogCast(typeName: string): string {
+  return `::${identifier('pg_catalog', typeName).toSql()}`;
+}
+
+function elementCastOf(row: Row, elementType: string): string | undefined {
+  if (cell.nullableText(row, 'element_schema') === 'pg_catalog') {
+    return catalogCast(elementType);
+  }
+  return cell.boolean(row, 'element_visible') ? `::${identifier(elementType).toSql()}` : undefined;
+}
+
+/** The kind of a column's type; only the name of a `pg_catalog` type says what it holds. */
+function kindOf(row: Row, isBuiltIn: boolean, typeName: string): ColumnKind {
+  // A string type from an extension or a domain, such as citext, has no name `columnKind` knows.
+  if (cell.boolean(row, 'is_string')) {
+    return 'text';
+  }
+  // A type outside `pg_catalog` can have the name of a built-in one and hold something else.
+  return isBuiltIn ? columnKind(typeName) : 'other';
+}
+
 function toColumnProfile(row: Row): ColumnProfile {
   const typeSchema = cell.text(row, 'type_schema');
   const typeName = cell.text(row, 'type_name');
-  // A string type from an extension or a domain, such as citext, has no name `columnKind` knows.
-  const kind = cell.boolean(row, 'is_string') ? 'text' : columnKind(typeName);
+  const isBuiltIn = typeSchema === 'pg_catalog';
+  const cast = isBuiltIn ? catalogCast(typeName) : undefined;
+  const elementType = cell.nullableText(row, 'element_type');
+  const kind = kindOf(row, isBuiltIn, typeName);
   const firstLabel = cell.nullableText(row, 'first_label');
   // A histogram bound is one row's value and ends up in the advisor's output. Text, JSON and binary bounds are dropped
   // because they are often an email, a token or a document. Number, date and uuid bounds are row values too and are
   // kept because the plan depends on them. Common values of every type, JSON and binary included, are written into the
   // query, although Postgres lists a value as common once it repeats, which can be in only a few rows.
-  const keepsHistogram = (kind !== 'text' && kind !== 'other') || typeName === 'uuid' || firstLabel !== null;
+  const keepsHistogram =
+    (kind !== 'text' && kind !== 'other') || (isBuiltIn && typeName === 'uuid') || firstLabel !== null;
   return {
     kind,
     typeName,
-    elementType: cell.nullableText(row, 'element_type'),
+    elementType,
     firstLabel,
-    cast: typeSchema === 'pg_catalog' ? `::${identifier(typeSchema, typeName).toSql()}` : undefined,
+    cast,
+    elementCast: elementType === null ? cast : elementCastOf(row, elementType),
     commonVals: parseStatList(cell.nullableText(row, 'common_vals')),
     commonFreqs: cell.nullableNumberArray(row, 'common_freqs'),
     histogramBounds: keepsHistogram ? parseStatList(cell.nullableText(row, 'histogram_bounds')) : null,

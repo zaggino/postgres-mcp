@@ -1,6 +1,6 @@
 import type { ColumnProfile } from './column-profile.ts';
 import type { SqlType } from './expressions.ts';
-import { identifier, literal } from './literal.ts';
+import { literal } from './literal.ts';
 import type { ComparisonUse, ParameterUseKind, ParameterUse } from './parameter-uses.ts';
 import { isComparisonUse } from './parameter-uses.ts';
 import type { ColumnKind } from './pg-types.ts';
@@ -37,7 +37,7 @@ const EMPTY_ARRAY = '{}';
 const EMPTY_RANGES: ReadonlyMap<string, string> = new Map(
   ['int4', 'int8', 'num', 'date', 'ts', 'tstz'].flatMap((prefix) => [
     [`${prefix}range`, 'empty'],
-    [`${prefix}multirange`, '{}'],
+    [`${prefix}multirange`, EMPTY_ARRAY],
   ])
 );
 
@@ -241,11 +241,9 @@ function arrayValue(profile: ColumnProfile, { cast }: ParameterUse): string {
 }
 
 /** A value to compare with the elements of an array column. */
-function elementValue({ typeName, elementType, cast }: ColumnProfile): string {
-  const element = elementType ?? typeName;
-  // `ARRAY['41']` is a text[], so the element needs its own cast; a type outside `pg_catalog` gets none.
-  const elementCast = cast === undefined ? '' : `::${identifier('pg_catalog', element).toSql()}`;
-  return `${castValue({ type: element, isArray: false }, 'equality', null)}${elementCast}`;
+function elementValue({ typeName, elementType, elementCast }: ColumnProfile): string {
+  // `ARRAY['41']` and `ARRAY[NULL]` are text[], so the element needs its own cast.
+  return `${castValue({ type: elementType ?? typeName, isArray: false }, 'equality', null)}${elementCast ?? ''}`;
 }
 
 const NUMBER_WORDS: readonly string[] = [
@@ -286,7 +284,10 @@ function guessedContent(columnName: string): 'number' | 'date' | 'status' {
   ) {
     return 'date';
   }
-  return hasPart(STATUS_WORDS) || (runTogether && includesAny(name, STATUS_WORDS)) ? 'status' : 'number';
+  if (hasPart(STATUS_WORDS) || (runTogether && includesAny(name, STATUS_WORDS))) {
+    return 'status';
+  }
+  return 'number';
 }
 
 /** A value guessed from the column's name, quoted so Postgres reads it as the type of the other operand. */
@@ -352,8 +353,6 @@ const USE_VALUES: Readonly<Record<ParameterUseKind, UseRule>> = {
   instant: underCast(() => `${literal(SAMPLE_DATE)}::timestamp`),
   duration: underCast(() => SAMPLE_INTERVAL),
   number: underCast(() => SAMPLE_NUMBER),
-  // Quoted, so Postgres reads it as the type of the other operand.
-  modulo: underCast(() => QUOTED_SAMPLE_NUMBER),
   // Postgres gives a NULL the type of the sibling branch.
   untyped: underCast(() => 'NULL'),
   condition: underCast(() => 'true'),
@@ -368,9 +367,9 @@ const USE_VALUES: Readonly<Record<ParameterUseKind, UseRule>> = {
 
 /** The SQL to write in place of a parameter; `profile` is null when the column or its type is unknown. */
 export function parameterValue(parameter: ParameterUse, profile: ColumnProfile | null): string {
-  const { use, cast } = parameter;
+  const { use, cast, typedLiteral } = parameter;
   // `type '...'` takes a string constant only, so neither a `::` cast nor NULL can go there.
-  if (cast?.literal) {
+  if (typedLiteral && cast) {
     return literal(castText(cast, use, profile) ?? SAMPLE_TEXT);
   }
   const { castDecides, value } = USE_VALUES[use];

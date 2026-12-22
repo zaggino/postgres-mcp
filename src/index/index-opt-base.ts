@@ -128,7 +128,7 @@ export abstract class IndexTuningBase {
   sizeEstimateCache = new Map<string, number>();
   tableSizeCache = new Map<string, number>();
   explainPlansCache = new Map<string, Record<string, unknown>>();
-  readonly sqlBindParams: SqlBindParams;
+  private readonly sqlBindParams: SqlBindParams;
   /** The catalog's columns per table, shared by the column collectors of one analysis. */
   protected readonly catalogColumns: CatalogColumns;
 

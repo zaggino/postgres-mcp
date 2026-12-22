@@ -1,5 +1,5 @@
 import type { ColumnReference } from './catalog-columns.ts';
-import type { Cast } from './expressions.ts';
+import type { SqlType } from './expressions.ts';
 import { builtInName, castOf, columnIn, isInterval, isNull, resultsOf, scalarTypeOf, typeOf } from './expressions.ts';
 import type { AstNode } from './pg-ast.ts';
 import { differsByInterval } from './pg-types.ts';
@@ -38,7 +38,7 @@ export type ParameterUseKind =
   | 'shift'
   /** The offset of a RANGE frame, a distance in the ORDER BY column. */
   | 'distance'
-  /** Has an interval or the current timestamp added or subtracted. */
+  /** Has an interval or the current timestamp added or subtracted, or is converted by `AT TIME ZONE`. */
   | 'instant'
   /** Added to or subtracted from the current timestamp, or the offset of a RANGE frame over a cast to a date or time. */
   | 'duration'
@@ -47,8 +47,6 @@ export type ParameterUseKind =
    * with no typed sibling and no column beside it.
    */
   | 'number'
-  /** An operand of `%`. */
-  | 'modulo'
   /** Takes its type from a sibling branch of a CASE, COALESCE, GREATEST or LEAST. */
   | 'untyped'
   /** A boolean condition of its own, or the operand of `IS TRUE` and the like. */
@@ -78,15 +76,18 @@ export interface ParameterUse {
   readonly column?: { readonly name: string; readonly table?: string };
   /**
    * The type the value must have: the innermost cast around the parameter, else the element type of the cast around its
-   * array, else the type of the operand it is compared with. `literal` marks the typed-literal form (`interval $1`).
+   * array, else the type of the operand it is compared with.
    */
-  readonly cast?: Cast;
+  readonly cast?: SqlType;
+  /** Set when the innermost cast around the parameter is the typed-literal form (`interval $1`). */
+  readonly typedLiteral?: boolean;
 }
 
 /** The parameter an operand is. */
 interface Operand {
   readonly location: number;
   readonly cast: ParameterUse['cast'];
+  readonly typedLiteral?: boolean;
 }
 
 /** One side of a comparison or an operator, which may be a parameter. */
@@ -94,7 +95,7 @@ interface Side {
   readonly node: AstNode | undefined;
   readonly use: ParameterUseKind;
   /** The type the array around it gives it. */
-  readonly elementCast?: Cast | undefined;
+  readonly elementCast?: SqlType | undefined;
 }
 
 /** A parameter the walk recorded. */
@@ -120,7 +121,6 @@ const COMPARISON_USES: ReadonlyMap<string, ParameterUseKind> = new Map([
   ['-', 'shift'],
   ['*', 'number'],
   ['/', 'number'],
-  ['%', 'modulo'],
 ]);
 
 /** The A_Expr kinds, besides a plain operator, that compare their two operands. */
@@ -153,7 +153,7 @@ function useOfOperator(names: readonly string[]): ParameterUseKind {
 /** An `ARRAY[...]` operand: its elements, and the type the innermost array cast around it gives each of them. */
 interface ArrayOperand {
   readonly elements: readonly AstNode[];
-  readonly elementCast: Cast | undefined;
+  readonly elementCast: SqlType | undefined;
 }
 
 /** The `ARRAY[...]` an operand is, possibly under casts. */
@@ -161,7 +161,7 @@ function arrayIn(node: AstNode | undefined): ArrayOperand | undefined {
   if (node?.is('TypeCast')) {
     const inner = arrayIn(node.node('arg'));
     const type = castOf(node);
-    const elementCast = type?.isArray ? { type: type.type, isArray: false, literal: false } : undefined;
+    const elementCast = type?.isArray ? { type: type.type, isArray: false } : undefined;
     return inner && { elements: inner.elements, elementCast: inner.elementCast ?? elementCast };
   }
   return node?.is('A_ArrayExpr') ? { elements: node.nodes('elements'), elementCast: undefined } : undefined;
@@ -188,7 +188,7 @@ function operandUses(
     return [use, use];
   }
   // What a column is subtracted from is a value like the column's.
-  const fromColumn = name === '-' && parameterIn(left) && right?.is('ColumnRef');
+  const fromColumn = name === '-' && parameterIn(left) !== undefined && right?.is('ColumnRef') === true;
   let leftUse: ParameterUseKind = fromColumn ? 'equality' : 'shift';
   if (isInstant(right)) {
     leftUse = name === '+' ? 'duration' : 'instant';
@@ -213,7 +213,12 @@ function isPatternWrapper(node: AstNode): boolean {
 function parameterIn(node: AstNode | undefined): Operand | undefined {
   if (node?.is('TypeCast')) {
     const inner = parameterIn(node.node('arg'));
-    return inner && { location: inner.location, cast: inner.cast ?? castOf(node) };
+    if (!inner || inner.cast) {
+      return inner;
+    }
+    // The typed-literal form is the only cast the parser gives no location.
+    const typedLiteral = node.number('location') === -1;
+    return { location: inner.location, cast: castOf(node), ...(typedLiteral && { typedLiteral }) };
   }
   if (node?.is('CollateClause')) {
     return parameterIn(node.node('arg'));
@@ -222,19 +227,6 @@ function parameterIn(node: AstNode | undefined): Operand | undefined {
     return parameterIn(node.nodes('args')[0]);
   }
   return node?.is('ParamRef') ? { location: node.number('location') ?? 0, cast: undefined } : undefined;
-}
-
-function holdsParameter(node: AstNode): boolean {
-  return node.is('ParamRef') || node.children().some(holdsParameter);
-}
-
-/** The type of the other operand, unless it is a cast that holds a parameter of its own. */
-function operandCast(operand: AstNode | undefined): ParameterUse['cast'] {
-  if (operand?.is('TypeCast') && holdsParameter(operand)) {
-    return undefined;
-  }
-  const type = typeOf(operand);
-  return type && { ...type, literal: false };
 }
 
 /** Whether no value branch has a type: each is NULL or a parameter without a cast. */
@@ -296,7 +288,7 @@ export class ParameterUses {
     }
   }
 
-  /** The arguments of a built-in call that name a field or a time zone. */
+  /** The arguments of a built-in call whose use the function says: a field, a time zone or the time it converts. */
   private fieldArguments(call: AstNode, level: Level): void {
     const name = builtInName(call);
     const args = call.nodes('args');
@@ -305,6 +297,7 @@ export class ParameterUses {
     } else if (name === 'timezone' && args.length === 2) {
       // `x AT LOCAL` is `timezone(x)`, whose only argument is no zone.
       this.record({ node: args[0], use: 'zone' }, level);
+      this.record({ node: args[1], use: 'instant' }, level);
     }
   }
 
@@ -369,11 +362,11 @@ export class ParameterUses {
     const leftArray = arrayIn(left);
     const array = leftArray ?? arrayIn(right);
     if (array && ARRAY_OPERATORS.has(names.at(-1) ?? '')) {
+      const beside = leftArray ? right : left;
       for (const element of array.elements) {
-        const side: Side = { node: element, use: 'element', elementCast: array.elementCast };
-        this.record(side, level, leftArray ? right : left);
+        this.record({ node: element, use: 'element', elementCast: array.elementCast }, level, beside);
       }
-      this.record({ node: leftArray ? right : left, use: 'array' }, level);
+      this.record({ node: beside, use: 'array' }, level);
       return;
     }
     const [leftUse, rightUse] = operandUses(names, left, right);
@@ -495,7 +488,7 @@ export class ParameterUses {
   private record(operand: Side, level: Level, other?: AstNode): void {
     // Following the column is not worth it for an operand that is no parameter.
     const column = parameterIn(operand.node) && columnIn(other);
-    this.add(operand, column && comparedColumnAt(column, level), operandCast(other));
+    this.add(operand, column && comparedColumnAt(column, level), typeOf(other));
   }
 
   /**
@@ -514,6 +507,7 @@ export class ParameterUses {
     this.found.set(parameter.location, {
       location: parameter.location,
       cast: parameter.cast ?? elementCast ?? (isComparisonUse(use) ? cast : undefined),
+      ...(parameter.typedLiteral && { typedLiteral: true }),
       use,
       column: compared,
     });
@@ -539,16 +533,17 @@ function placedColumn(
 
 /** A found parameter as reported, its column carrying the table it is placed in. */
 export function parameterUse(
-  { location, use, column, cast }: FoundParameter,
+  { location, use, column, cast, typedLiteral }: FoundParameter,
   owners: ReadonlyMap<ColumnReference, readonly string[]>
 ): ParameterUse {
   const placed = column && placedColumn(column, owners);
   const computedType = !placed && isComparisonUse(use) ? column?.computed?.type : undefined;
-  const type = cast ?? (computedType && { ...computedType, literal: false });
+  const type = cast ?? computedType;
   return {
     location,
     use,
     ...(placed && { column: placed }),
     ...(type && { cast: type }),
+    ...(typedLiteral && { typedLiteral }),
   };
 }

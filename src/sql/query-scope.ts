@@ -21,6 +21,8 @@ interface Source {
   readonly schema: string | undefined;
   /** A table's `writtenTableName`, the query behind a derived table or CTE, or undefined for a function. */
   readonly origin: string | Derived | undefined;
+  /** Something other than a table of this level could produce an unqualified column. */
+  readonly opaque: boolean;
 }
 
 /** The FROM items a query level reads. */
@@ -108,6 +110,33 @@ function fromItemLevel(item: AstNode, beside: Level, before: Scope): Level {
     : { scopes: [...beside.scopes, before], ctes: beside.ctes };
 }
 
+/** The source a FROM item that is no join is, walked at `level`, with `ctes` visible where it is written. */
+function sourceOf(item: AstNode, level: Level, ctes: Level['ctes']): Source {
+  const alias = item.node('alias');
+  const aliasname = alias?.string('aliasname');
+  const columns = alias?.strings('colnames') ?? [];
+  const relname = item.string('relname');
+  if (item.is('RangeVar') && relname !== undefined && !isCteReference(item, ctes)) {
+    const schema = item.string('schemaname');
+    return {
+      name: aliasname ?? relname,
+      schema: aliasname === undefined ? schema : undefined,
+      origin: writtenTableName(schema, relname),
+      // Column aliases rename the item's columns, so a name of this level may be one the catalog does not show.
+      opaque: columns.length > 0,
+    };
+  }
+  // A CTE reference, a subquery, a function or a table function: its columns come from elsewhere.
+  let origin: Derived | undefined;
+  if (item.is('RangeVar') && relname !== undefined) {
+    const cte = ctes.get(relname);
+    origin = cte && { ...cte, columns: [...columns, ...cte.columns.slice(columns.length)] };
+  } else if (item.is('RangeSubselect')) {
+    origin = derivedFrom(item.node('subquery'), level, columns);
+  }
+  return { name: aliasname ?? relname, schema: undefined, origin, opaque: true };
+}
+
 /**
  * The scope of the FROM items of a SelectStmt that a column can name or come from, and the steps of walking them, both
  * in FROM order. Joins and TABLESAMPLE are entered for the scope. `beside` is the level the items are written in. A
@@ -118,42 +147,12 @@ function scopeOf(
   beside: Level,
   setOperation: boolean
 ): { readonly scope: Scope; readonly from: readonly FromStep[] } {
-  let opaque = setOperation;
   const from: FromStep[] = [];
   const sources: Source[] = [];
-  const scopeSoFar = (): Scope => ({ sources: [...sources], opaque });
-  const addSource = (item: AstNode | undefined, level: Level): void => {
-    if (item === undefined) {
-      return;
-    }
-    const alias = item.node('alias');
-    const aliasname = alias?.string('aliasname');
-    const columns = alias?.strings('colnames') ?? [];
-    const relname = item.string('relname');
-    if (columns.length > 0) {
-      // Column aliases rename the item's columns, so a name of this level may be one the catalog does not show.
-      opaque = true;
-    }
-    if (item.is('RangeVar') && relname !== undefined && !isCteReference(item, beside.ctes)) {
-      const schema = item.string('schemaname');
-      sources.push({
-        name: aliasname ?? relname,
-        schema: aliasname === undefined ? schema : undefined,
-        origin: writtenTableName(schema, relname),
-      });
-    } else {
-      // A CTE reference, a subquery, a function or a table function: its columns come from elsewhere.
-      opaque = true;
-      let origin: Derived | undefined;
-      if (item.is('RangeVar') && relname !== undefined) {
-        const cte = beside.ctes.get(relname);
-        origin = cte && { ...cte, columns: [...columns, ...cte.columns.slice(columns.length)] };
-      } else if (item.is('RangeSubselect')) {
-        origin = derivedFrom(item.node('subquery'), level, columns);
-      }
-      sources.push({ name: aliasname ?? relname, schema: undefined, origin });
-    }
-  };
+  const scopeSoFar = (): Scope => ({
+    sources: [...sources],
+    opaque: setOperation || sources.some((source) => source.opaque),
+  });
   const add = (item: AstNode | undefined): void => {
     if (item === undefined) {
       return;
@@ -161,16 +160,19 @@ function scopeOf(
     if (item.is('JoinExpr')) {
       add(item.node('larg'));
       add(item.node('rarg'));
-      // Set after the joined items, whose levels the column aliases of their join do not change.
+      // Added after the joined items, whose levels the column aliases of their join do not change.
       if ((item.node('alias')?.strings('colnames') ?? []).length > 0) {
-        opaque = true;
+        sources.push({ name: undefined, schema: undefined, origin: undefined, opaque: true });
       }
       from.push({ join: item });
       return;
     }
     const level = fromItemLevel(item, beside, scopeSoFar());
     from.push({ item, level });
-    addSource(item.is('RangeTableSample') ? item.node('relation') : item, level);
+    const relation = item.is('RangeTableSample') ? item.node('relation') : item;
+    if (relation) {
+      sources.push(sourceOf(relation, level, beside.ctes));
+    }
   };
   for (const item of fromItems) {
     add(item);

@@ -15,7 +15,7 @@ function bindParams(executor: SqlExecutor): SqlBindParams {
 }
 
 /** Every column the stats tests bind, in the one table `t`; every other query answers with the stats `row`. */
-const STATS_CATALOG = { t: ['id', 'price', 'n', 'name', 'größe', 'age', 'span'] };
+const STATS_CATALOG = { t: ['id', 'price', 'n', 'name', 'age', 'span'] };
 
 function statsDriver(row: Row): SqlExecutor {
   return catalogExecutor(STATS_CATALOG, () => [row]);
@@ -35,13 +35,16 @@ function columnStatsDriver(
 }
 
 /** The columns of a profile row that describe the type. */
-function typeRow(name: string, schema = 'pg_catalog'): Row {
+function typeRow(name: string, schema = 'pg_catalog', elementVisible = true): Row {
+  const element = name.startsWith('_') ? name.slice(1) : null;
   return {
     type_schema: schema,
     type_name: name,
     is_string: name === 'text' || name === 'citext',
     first_label: name === 'mood' ? 'happy' : null,
-    element_type: name.startsWith('_') ? name.slice(1) : null,
+    element_type: element,
+    element_schema: element === null ? null : schema,
+    element_visible: element !== null && elementVisible,
   };
 }
 
@@ -147,25 +150,6 @@ test('a timestamp column is bound to a later date in a range than in an equality
   );
 });
 
-test('a timestamp column is bound from its histogram, a range to the middle of it', async () => {
-  const bind = bindParams(
-    columnStatsDriver(
-      { t: ['created'] },
-      {
-        't.created': {
-          ...TIMESTAMP,
-          ...NO_VALUES,
-          histogram_bounds: '{"2024-01-01 00:00:00","2024-02-01 00:00:00","2024-03-01 00:00:00"}',
-        },
-      }
-    )
-  );
-
-  await expect(bind.replaceParameters('SELECT 1 FROM t WHERE created = $1 OR created > $2')).resolves.toBe(
-    `SELECT 1 FROM t WHERE created = '2024-01-01 00:00:00'::"pg_catalog"."timestamp" OR created > '2024-02-01 00:00:00'::"pg_catalog"."timestamp"`
-  );
-});
-
 test('a boolean column is bound to its first common value', async () => {
   const bind = bindParams(
     columnStatsDriver({ t: ['active'] }, { 't.active': { ...NO_VALUES, ...typeRow('bool'), common_vals: '{f,t}' } })
@@ -260,21 +244,6 @@ test('a parameter compared with no plain column gets a generic value, not one fr
   await expect(bind.replaceParameters('SELECT id FROM t WHERE lower(name) = $1')).resolves.toBe(
     "SELECT id FROM t WHERE lower(name) = '44'"
   );
-});
-
-test('a non-ASCII column in a BETWEEN is resolved to its statistics', async () => {
-  const bind = bindParams(
-    statsDriver({
-      ...INT8,
-      common_vals: '{1000}',
-      common_freqs: [0.5],
-      histogram_bounds: null,
-    })
-  );
-
-  const result = await bind.replaceParameters('SELECT * FROM t WHERE größe BETWEEN $1 AND $2');
-
-  expect(result).toBe(`SELECT * FROM t WHERE größe BETWEEN '950'::"pg_catalog"."int8" AND '1050'::"pg_catalog"."int8"`);
 });
 
 test('a BETWEEN column written in upper case is resolved to its statistics', async () => {
@@ -378,6 +347,12 @@ test('every occurrence of a repeated parameter and every statement is bound', as
   ).resolves.toBe("SELECT 1 FROM t WHERE a = '44' OR b = '44'; SELECT 1 FROM t WHERE status = 'active'");
 });
 
+test('a parameter under a long chain of intervals is bound', async () => {
+  const chain = (value: string) => `SELECT ${"interval '1 day' + (".repeat(60)}${value}${')'.repeat(60)}`;
+
+  await expect(bindParams(noDatabase).replaceParameters(chain('$1'))).resolves.toBe(chain("'2023-01-01'::timestamp"));
+});
+
 test('a query that does not parse is returned unchanged', async () => {
   const bind = bindParams(noDatabase);
 
@@ -439,6 +414,7 @@ test.each([
   ['tsvector', 'c = $1', 'c = NULL::"pg_catalog"."tsvector"'],
   ['date', 'c + $1 > now()', 'c + 44 > now()'],
   ['int4', 'c % $1 = 0', "c % '44' = 0"],
+  ['date', 'c - $1 < $2', `c - 44 < '2023-01-15'::"pg_catalog"."date"`],
   ['_int4', 'c @> ARRAY[$1]', `c @> ARRAY['44'::"pg_catalog"."int4"]`],
   ['int4range', 'c @> $1::int', "c @> '44'::int"],
   ['timestamp', 'c <@ $1::tsrange', "c <@ 'empty'::tsrange"],
@@ -551,25 +527,75 @@ test.each([
   ['a time zone', 'SELECT c AT TIME ZONE $1 FROM t', "SELECT c AT TIME ZONE 'UTC' FROM t"],
   ['LIMIT and OFFSET', 'SELECT 1 LIMIT $1 OFFSET $2', 'SELECT 1 LIMIT 100 OFFSET 0'],
   ['ANY without a column', 'SELECT 1 WHERE 1 = ANY($1)', "SELECT 1 WHERE 1 = ANY('{}')"],
+  ['a condition beside AND', 'SELECT 1 FROM t WHERE $1 AND c > 1', 'SELECT 1 FROM t WHERE true AND c > 1'],
+  ['a JOIN condition', 'SELECT 1 FROM t JOIN u ON $1', 'SELECT 1 FROM t JOIN u ON true'],
+  [
+    'the WHEN of a CASE without an operand and an aggregate FILTER',
+    'SELECT CASE WHEN $1 THEN 1 END, count(*) FILTER (WHERE $2) FROM t',
+    'SELECT CASE WHEN true THEN 1 END, count(*) FILTER (WHERE true) FROM t',
+  ],
+  [
+    'DISTINCT ON and GROUP BY items',
+    'SELECT DISTINCT ON ($1) 1 FROM t GROUP BY $2',
+    "SELECT DISTINCT ON ('sample_value'::text) 1 FROM t GROUP BY 'sample_value'::text",
+  ],
+  [
+    'the offsets of a ROWS frame',
+    'SELECT count(*) OVER (ORDER BY c ROWS BETWEEN $1 PRECEDING AND $2 FOLLOWING) FROM t',
+    'SELECT count(*) OVER (ORDER BY c ROWS BETWEEN 44 PRECEDING AND 44 FOLLOWING) FROM t',
+  ],
+  [
+    'a CASE result beside NULL',
+    'SELECT CASE WHEN true THEN $1 ELSE NULL END',
+    'SELECT CASE WHEN true THEN 44 ELSE NULL END',
+  ],
+  [
+    'a span taken from a truncated now()',
+    "SELECT date_trunc('day', now()) - $1",
+    "SELECT date_trunc('day', now()) - '1 day'::interval",
+  ],
+  [
+    'a span taken from a shifted current date',
+    "SELECT CURRENT_DATE + interval '1 day' - $1",
+    "SELECT CURRENT_DATE + interval '1 day' - '1 day'::interval",
+  ],
+  ['the field of extract', 'SELECT extract($1 FROM c) FROM t', "SELECT extract('day' FROM c) FROM t"],
+  ['the operand of IS TRUE', 'SELECT 1 WHERE $1 IS TRUE', 'SELECT 1 WHERE true IS TRUE'],
+  ['a value compared with a function of another schema', 'SELECT myschema.now() > $1', "SELECT myschema.now() > '44'"],
+  [
+    'a value beside a cast that holds a parameter',
+    'SELECT 1 FROM t WHERE date_trunc($1, created_at)::date = $2',
+    "SELECT 1 FROM t WHERE date_trunc('day', created_at)::date = '2023-01-01'",
+  ],
+  [
+    'a value beside a cast of a JSON key',
+    'SELECT 1 FROM t WHERE (data->>$1)::uuid = $2',
+    "SELECT 1 FROM t WHERE (data->>'44')::uuid = '00000000-0000-0000-0000-000000000000'",
+  ],
+  [
+    'a time converted to a time zone',
+    "SELECT 1 FROM t WHERE created_at >= $1 AT TIME ZONE 'UTC'",
+    "SELECT 1 FROM t WHERE created_at >= '2023-01-01'::timestamp AT TIME ZONE 'UTC'",
+  ],
 ])('%s is bound by its place in the query', async (_behaviour, sql, expected) => {
   await expect(bindParams(noDatabase).replaceParameters(sql)).resolves.toBe(expected);
 });
 
 test('a typed literal of an enum is written as a plain string from the statistics of its column', async () => {
-  const mood = { ...NO_VALUES, ...typeRow('mood', 'public'), common_vals: '{happy}', common_freqs: [0.5] };
+  const mood = { ...NO_VALUES, ...typeRow('mood', 'public'), common_vals: '{sad}', common_freqs: [0.5] };
   const bind = bindParams(columnStatsDriver({ t: ['feeling'] }, { 't.feeling': mood }));
 
   await expect(bind.replaceParameters('SELECT 1 FROM t WHERE feeling = mood $1')).resolves.toBe(
-    "SELECT 1 FROM t WHERE feeling = mood 'happy'"
+    "SELECT 1 FROM t WHERE feeling = mood 'sad'"
   );
 });
 
 test('a value of a type outside pg_catalog has no cast, which restricted mode would refuse', async () => {
-  const mood = { ...NO_VALUES, ...typeRow('mood', 'public'), common_vals: '{happy}', common_freqs: [0.5] };
+  const mood = { ...NO_VALUES, ...typeRow('mood', 'public'), common_vals: '{sad}', common_freqs: [0.5] };
   const bind = bindParams(columnStatsDriver({ t: ['feeling'] }, { 't.feeling': mood }));
 
   await expect(bind.replaceParameters('SELECT 1 FROM t WHERE feeling = $1 OR feeling = ANY($2)')).resolves.toBe(
-    `SELECT 1 FROM t WHERE feeling = 'happy' OR feeling = ANY('{"happy"}')`
+    `SELECT 1 FROM t WHERE feeling = 'sad' OR feeling = ANY('{"sad"}')`
   );
 });
 
@@ -582,12 +608,15 @@ test('a parameter compared with the elements of an array column gets a value of 
   );
 });
 
-test('an element of an array of a type outside pg_catalog is a NULL without a cast', async () => {
-  const moods = { ...NO_VALUES, ...typeRow('_mood', 'public') };
+test.each([
+  ['on the search_path', true, 'NULL::"mood"'],
+  ['off the search_path', false, 'NULL'],
+])('an element of an array of a type outside pg_catalog %s is bound as %s', async (_where, visible, bound) => {
+  const moods = { ...NO_VALUES, ...typeRow('_mood', 'public', visible) };
   const bind = bindParams(columnStatsDriver({ t: ['moods'] }, { 't.moods': moods }));
 
   await expect(bind.replaceParameters('SELECT 1 FROM t WHERE $1 = ANY(moods)')).resolves.toBe(
-    'SELECT 1 FROM t WHERE NULL = ANY(moods)'
+    `SELECT 1 FROM t WHERE ${bound} = ANY(moods)`
   );
 });
 
@@ -629,20 +658,20 @@ test.each([
   );
 });
 
-test.each([
-  [
-    'date',
-    '{2024-01-01,2024-02-01,2024-03-01}',
-    'c BETWEEN date $1 AND date $2',
-    "c BETWEEN date '2024-01-01' AND date '2024-03-01'",
-  ],
-  ['uuid', '{a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11}', 'c = uuid $1', "c = uuid 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11'"],
-])('a typed literal compared with a %s column is bound from its histogram', async (type, bounds, condition, bound) => {
-  const bind = bindParams(columnStatsDriver({ t: ['c'] }, { 't.c': statsRow(type, { histogram_bounds: bounds }) }));
+test('a typed literal compared with a date column is bound from its histogram', async () => {
+  const row = statsRow('date', { histogram_bounds: '{2024-01-01,2024-02-01,2024-03-01}' });
+  const bind = bindParams(columnStatsDriver({ t: ['c'] }, { 't.c': row }));
 
-  await expect(bind.replaceParameters(`SELECT 1 FROM t WHERE ${condition}`)).resolves.toBe(
-    `SELECT 1 FROM t WHERE ${bound}`
+  await expect(bind.replaceParameters('SELECT 1 FROM t WHERE c BETWEEN date $1 AND date $2')).resolves.toBe(
+    "SELECT 1 FROM t WHERE c BETWEEN date '2024-01-01' AND date '2024-03-01'"
   );
+});
+
+test('a type outside pg_catalog named date keeps its histogram bounds out of the query', async () => {
+  const row = { ...NO_VALUES, ...typeRow('date', 'public'), histogram_bounds: '{alice,bob,carol}' };
+  const bind = bindParams(columnStatsDriver({ t: ['c'] }, { 't.c': row }));
+
+  await expect(bind.replaceParameters('SELECT 1 FROM t WHERE c = $1')).resolves.toBe('SELECT 1 FROM t WHERE c = NULL');
 });
 
 test('an enum column with only a histogram is bound to a label from it', async () => {

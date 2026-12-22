@@ -1406,11 +1406,11 @@ describeWithPostgres('database tuning advisor', (postgres) => {
        CREATE TYPE dta_mood AS ENUM ('happy', 'sad', 'calm');
        CREATE TABLE dta_bind (
          id serial, int_col integer, uuid_col uuid, enum_col dta_mood, note text,
-         created timestamp, day date, span interval, doc jsonb, int_array integer[]
+         created timestamp, day date, span interval, doc jsonb, int_array integer[], moods dta_mood[]
        );
-       INSERT INTO dta_bind (int_col, uuid_col, enum_col, note, created, day, span, doc, int_array)
+       INSERT INTO dta_bind (int_col, uuid_col, enum_col, note, created, day, span, doc, int_array, moods)
          SELECT i % 1000, gen_random_uuid(), (ARRAY['happy', 'sad', 'calm'])[1 + i % 3]::dta_mood, 'note ' || i,
-           timestamp '2024-01-01' + i * interval '1 minute', date '2024-01-01' + i % 365, i * interval '1 second', jsonb_build_object('n', i), ARRAY[i % 10]
+           timestamp '2024-01-01' + i * interval '1 minute', date '2024-01-01' + i % 365, i * interval '1 second', jsonb_build_object('n', i), ARRAY[i % 10], ARRAY['calm']::dta_mood[]
          FROM generate_series(1, 10000) AS i;
        CREATE TABLE dta_bind_notes (id serial, text_col text, uuid_col uuid) WITH (autovacuum_enabled = false);
        INSERT INTO dta_bind_notes (text_col, uuid_col)
@@ -1439,6 +1439,7 @@ describeWithPostgres('database tuning advisor', (postgres) => {
         'SELECT note FROM dta_bind WHERE doc @> $1',
         'SELECT b.note FROM dta_bind AS b LEFT JOIN LATERAL (SELECT n.id FROM dta_bind_notes AS n WHERE n.id = b.id) AS x ON $1',
         'SELECT note FROM dta_bind WHERE int_array @> ARRAY[$1]',
+        'SELECT note FROM dta_bind WHERE moods @> ARRAY[$1]',
         'SELECT note FROM dta_bind WHERE created::date = $1',
         'SELECT note FROM dta_bind WHERE created >= $1 AND created < $1 + interval $2',
         'SELECT note FROM dta_bind WHERE created > now() - $1',

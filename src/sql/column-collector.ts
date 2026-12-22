@@ -1,3 +1,4 @@
+import type { JsonObject } from '../json.ts';
 import type { CatalogColumns, ColumnReference } from './catalog-columns.ts';
 import type { ParameterUse } from './parameter-uses.ts';
 import { parameterUse, ParameterUses } from './parameter-uses.ts';
@@ -117,6 +118,8 @@ class ColumnWalk {
   readonly found: Found[] = [];
   readonly tables = new Set<string>();
   readonly parameters = new ParameterUses();
+  /** The `fields` of the SelectStmts walked. */
+  private readonly selects = new Set<JsonObject>();
 
   /** Walks a statement; one that is no SelectStmt contributes the SelectStmts inside it. */
   statement(stmt: AstNode): void {
@@ -166,6 +169,12 @@ class ColumnWalk {
 
   /** Walks the clauses of a SelectStmt, then its other fields, which only subqueries can be in. */
   private select(select: AstNode, outer: Level): void {
+    // ORDER BY and DISTINCT ON reach a target again through its alias. A subquery in it has the roles of its own
+    // clauses, so a second walk adds nothing, and it would double the work at every level of nesting.
+    if (this.selects.has(select.fields)) {
+      return;
+    }
+    this.selects.add(select.fields);
     const { level, beside, bodies, from } = levelsOf(select, outer);
     const targets = select.nodes('targetList');
     const aliases = new Map<string, AstNode>();

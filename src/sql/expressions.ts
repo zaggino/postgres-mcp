@@ -1,14 +1,10 @@
+import type { JsonObject } from '../json.ts';
 import type { AstNode } from './pg-ast.ts';
 
 /** A type: its name, or the element type's name for an array. */
 export interface SqlType {
   readonly type: string;
   readonly isArray: boolean;
-}
-
-/** A type a value must have. `literal` marks the typed-literal form. */
-export interface Cast extends SqlType {
-  readonly literal: boolean;
 }
 
 /** The functions whose results are values like one argument's, by the position of that argument. */
@@ -50,15 +46,13 @@ const KEYWORD_TYPES: ReadonlyMap<string, string> = new Map([
 ]);
 
 /** The type a TypeCast names. */
-export function castOf(node: AstNode): Cast | undefined {
+export function castOf(node: AstNode): SqlType | undefined {
   const typeName = node.node('typeName');
   const element = typeName?.strings('names').at(-1);
   if (!typeName || element === undefined) {
     return undefined;
   }
-  const isArray = typeName.nodes('arrayBounds').length > 0;
-  // The typed-literal form is the only cast the parser gives no location.
-  return { type: element, isArray, literal: node.number('location') === -1 };
+  return { type: element, isArray: typeName.nodes('arrayBounds').length > 0 };
 }
 
 /** The name of a called function, when it is unqualified or in `pg_catalog`. */
@@ -95,12 +89,11 @@ function callType(call: AstNode): SqlType | undefined {
 
 /** The type of an expression, with a date promoted to `dateBecomes`. */
 function promotedType(node: AstNode | undefined, dateBecomes: 'timestamp' | 'timestamptz'): SqlType | undefined {
-  // Read once: a second look at the operand would double the work at every step of a chain of shifts.
   const type = typeOf(node);
   return type?.type === 'date' && !type.isArray ? scalar(dateBecomes) : type;
 }
 
-/** The operand an interval is added to or subtracted from. */
+/** The operand an interval or a bare parameter is added to or subtracted from, which the result is like. */
 function shiftedOperand(node: AstNode): AstNode | undefined {
   const operator = node.strings('name').at(-1);
   if (node.string('kind') !== 'AEXPR_OP' || (operator !== '+' && operator !== '-')) {
@@ -111,7 +104,14 @@ function shiftedOperand(node: AstNode): AstNode | undefined {
   if (isInterval(right)) {
     return left;
   }
-  return isInterval(left) ? right : undefined;
+  if (isInterval(left)) {
+    return right;
+  }
+  if (right?.is('ParamRef')) {
+    return left;
+  }
+  // What is subtracted from a parameter leaves a difference, which is like neither.
+  return operator === '+' && left?.is('ParamRef') ? right : undefined;
 }
 
 /** Whether a node multiplies or divides an interval, which gives an interval. */
@@ -125,29 +125,49 @@ function scalesInterval(node: AstNode): boolean {
 }
 
 /**
- * The type of an operator over an interval: `+` and `-` give the type of the other side, a date becoming a timestamp,
- * and `*` and `/` give an interval.
+ * The type of an arithmetic operator: `+` and `-` give the type of the shifted side, a date becoming a timestamp when
+ * an interval shifts it, and `*` and `/` over an interval give an interval.
  */
-function intervalArithmeticType(node: AstNode): SqlType | undefined {
-  return scalesInterval(node) ? scalar('interval') : promotedType(shiftedOperand(node), 'timestamp');
+function arithmeticType(node: AstNode): SqlType | undefined {
+  if (scalesInterval(node)) {
+    return scalar('interval');
+  }
+  const shifted = shiftedOperand(node);
+  const byInterval = isInterval(node.node('lexpr')) || isInterval(node.node('rexpr'));
+  return byInterval ? promotedType(shifted, 'timestamp') : typeOf(shifted);
 }
+
+function typeBySyntax(node: AstNode): SqlType | undefined {
+  if (node.is('TypeCast')) {
+    return castOf(node);
+  }
+  if (node.is('SQLValueFunction')) {
+    return scalar(KEYWORD_TYPES.get(node.string('op') ?? ''));
+  }
+  if (node.is('FuncCall')) {
+    return callType(node);
+  }
+  if (node.is('A_Expr')) {
+    return arithmeticType(node);
+  }
+  return node.is('CollateClause') ? typeOf(node.node('arg')) : undefined;
+}
+
+/**
+ * Types by `AstNode.fields`, the object every `AstNode` of one parse-tree node shares. An operator asks for the types
+ * of its operands more than once, so without this a nested expression takes exponential time.
+ */
+const TYPES = new WeakMap<JsonObject, SqlType | undefined>();
 
 /** The type of an expression, when its syntax says it. */
 export function typeOf(node: AstNode | undefined): SqlType | undefined {
-  if (node?.is('TypeCast')) {
-    const cast = castOf(node);
-    return cast && { type: cast.type, isArray: cast.isArray };
+  if (node === undefined) {
+    return undefined;
   }
-  if (node?.is('SQLValueFunction')) {
-    return scalar(KEYWORD_TYPES.get(node.string('op') ?? ''));
+  if (!TYPES.has(node.fields)) {
+    TYPES.set(node.fields, typeBySyntax(node));
   }
-  if (node?.is('FuncCall')) {
-    return callType(node);
-  }
-  if (node?.is('A_Expr')) {
-    return intervalArithmeticType(node);
-  }
-  return node?.is('CollateClause') ? typeOf(node.node('arg')) : undefined;
+  return TYPES.get(node.fields);
 }
 
 /** The name of an expression's type, undefined for an array or when its syntax does not say it. */
@@ -168,7 +188,7 @@ export function isNull(node: AstNode): boolean {
 /**
  * The column whose values an expression has: a column itself, also under COLLATE, the one under a function of
  * `COLUMN_ARGUMENTS`, that of the first result of a CASE, COALESCE, GREATEST or LEAST that has one, or the one an
- * interval is added to or subtracted from.
+ * interval or a bare parameter is added to or subtracted from.
  */
 export function columnIn(operand: AstNode | undefined): AstNode | undefined {
   if (operand === undefined) {

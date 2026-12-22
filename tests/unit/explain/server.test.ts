@@ -130,12 +130,22 @@ test.each([
   ['an INCLUDE list in a column', { table: 'users', columns: ['email) INCLUDE (name'] }, 'users: definition: '],
   ['two columns in one entry', { table: 'users', columns: ['email, name'] }, 'exactly one column'],
   ['a comment spanning two entries', { table: 'users', columns: ['email, name /*', '*/'] }, 'column email, name /*'],
+  [
+    'a comment in a column hiding the next one',
+    { table: 'users', columns: ['email) --', 'name'] },
+    'users: definition: ',
+  ],
   ['a line comment after the table', { table: 'users --', columns: ['email'] }, 'users --: definition: '],
   ['an open comment after the table', { table: 'users /*', columns: ['email'] }, 'users /*: table: '],
   ['a second statement in the table', { table: 'users (c); DROP TABLE users; --', columns: ['x'] }, '--: table: '],
   ['ONLY before the table', { table: 'ONLY users', columns: ['email'] }, 'the table must be a table name'],
   [
     'a comment in the table hiding the method and columns',
+    { table: 'users USING hash (id) --', columns: ['email'] },
+    'users USING hash (id) --: table: ',
+  ],
+  [
+    'a comment in the table hiding the same method and columns',
     { table: 'users USING btree (email) --', columns: ['email'] },
     'users USING btree (email) --: table: ',
   ],

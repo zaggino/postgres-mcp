@@ -438,6 +438,8 @@ const USE_VALUES: Readonly<Record<ParameterUseKind, UseRule>> = {
   // Postgres gives a NULL the type of the sibling branch.
   untyped: underCast(() => 'NULL'),
   condition: underCast(() => 'true'),
+  // Postgres cannot type a parameter that is only tested for NULL.
+  nullTest: underCast(() => QUOTED_SAMPLE_NUMBER),
   // Postgres rejects a bare string as a sort or group item.
   key: underCast(() => `${literal(SAMPLE_TEXT)}::text`),
   escape: ownValue(() => "'!'"),

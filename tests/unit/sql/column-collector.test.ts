@@ -531,7 +531,7 @@ test.each<[string, string, unknown[]]>([
   [
     'a typed literal is marked, and a computed operand gives no column',
     'SELECT 1 FROM users WHERE age > now() - interval $1',
-    [{ param: '$1', use: 'shift', cast: { type: 'interval', literal: true } }],
+    [{ param: '$1', use: 'duration', cast: { type: 'interval', literal: true } }],
   ],
   [
     'LIMIT and OFFSET',
@@ -748,6 +748,79 @@ test.each<[string, string, unknown[]]>([
     'SELECT 1 FROM users WHERE tags && $1',
     [{ param: '$1', use: 'equality', column: { name: 'tags', table: 'users' } }],
   ],
+  [
+    'a column subtracted from a parameter makes it a value of that column',
+    'SELECT 1 FROM users WHERE $1 - age > 0',
+    [{ param: '$1', use: 'equality', column: age }],
+  ],
+  [
+    'what is added to or subtracted from the current timestamp is a duration, unlike a shift of the date',
+    'SELECT 1 WHERE now() - $1 > $2 + LOCALTIMESTAMP AND CURRENT_DATE - $3 > CURRENT_DATE AND $4 - now() > $5::interval',
+    [
+      { param: '$1', use: 'duration' },
+      { param: '$2', use: 'duration' },
+      { param: '$3', use: 'shift' },
+      { param: '$4', use: 'instant' },
+      { param: '$5', use: 'range', cast: { type: 'interval', literal: false } },
+    ],
+  ],
+  [
+    'the offsets of a ROWS frame are numbers',
+    'SELECT count(*) OVER (ORDER BY age ROWS BETWEEN $1 PRECEDING AND $2 FOLLOWING) FROM users',
+    [
+      { param: '$1', use: 'number' },
+      { param: '$2', use: 'number' },
+    ],
+  ],
+  [
+    'the offsets of a RANGE frame shift the ORDER BY column',
+    'SELECT count(*) OVER w FROM users WINDOW w AS (ORDER BY age RANGE $1 PRECEDING)',
+    [{ param: '$1', use: 'shift', column: age }],
+  ],
+  [
+    'the elements of an ARRAY compared with = or <> are elements of the other side',
+    'SELECT 1 FROM users WHERE tags = ARRAY[$1] OR ARRAY[$2] <> tags OR $3 = ARRAY[1]',
+    [
+      { param: '$1', use: 'element', column: { name: 'tags', table: 'users' } },
+      { param: '$2', use: 'element', column: { name: 'tags', table: 'users' } },
+      { param: '$3', use: 'array' },
+    ],
+  ],
+  [
+    'GREATEST and LEAST arguments are value branches',
+    'SELECT GREATEST($1, age), LEAST($2, $3) FROM users',
+    [
+      { param: '$1', use: 'untyped' },
+      { param: '$2', use: 'number' },
+      { param: '$3', use: 'number' },
+    ],
+  ],
+  [
+    'every row of IN (VALUES) is compared with the tested columns by position',
+    'SELECT 1 FROM users WHERE id IN (VALUES ($1)) OR (id, age) IN (VALUES ($2, $3), ($4, $5))',
+    [
+      { param: '$1', use: 'equality', column: id },
+      { param: '$2', use: 'equality', column: id },
+      { param: '$3', use: 'equality', column: age },
+      { param: '$4', use: 'equality', column: id },
+      { param: '$5', use: 'equality', column: age },
+    ],
+  ],
+  [
+    'the leftmost arm of a set operation names its output',
+    'WITH c AS (SELECT id FROM users UNION SELECT total FROM orders) SELECT 1 FROM c WHERE c.id = $1',
+    [{ param: '$1', use: 'equality', column: id }],
+  ],
+  [
+    'NULLIF compares for equality',
+    'SELECT NULLIF(age, $1) FROM users',
+    [{ param: '$1', use: 'equality', column: age }],
+  ],
+  [
+    'a CASE result beside NULL is a number',
+    'SELECT CASE WHEN true THEN $1 ELSE NULL END',
+    [{ param: '$1', use: 'number' }],
+  ],
 ])('parameters: %s', async (_behaviour, sql, expected) => {
   const catalog = { users: ['id', 'age', 'name', 'tags'], orders: ['id', 'total'] };
 
@@ -758,4 +831,27 @@ test('a compared column adds nothing to the columns of the statement', async () 
   await expect(
     rolesOf('SELECT 1 FROM users LIMIT (CASE WHEN age > $1 THEN 1 END)', { users: ['age'] })
   ).resolves.toEqual({});
+});
+
+test('an aliased CTE does not hide the enclosing table that has its name', async () => {
+  const sql =
+    'WITH orders AS (SELECT id FROM audit) SELECT 1 FROM public.orders WHERE EXISTS ' +
+    '(SELECT 1 FROM orders x WHERE x.id = orders.user_id AND orders.total = $1)';
+  const catalog = { audit: ['id'], 'public.orders': ['user_id', 'total'] };
+
+  await expect(rolesOf(sql, catalog)).resolves.toEqual({
+    audit: { id: 'used' },
+    'public.orders': { user_id: 'equality', total: 'equality' },
+  });
+  await expect(parametersOf(sql, catalog)).resolves.toEqual([
+    { param: '$1', use: 'equality', column: { name: 'total', table: 'public.orders' } },
+  ]);
+});
+
+test('a column behind a long chain of CTEs that each read the previous one twice is placed', async () => {
+  const depth = 40;
+  const chain = Array.from({ length: depth }, (_, i) => `c${i + 1} AS (SELECT * FROM c${i} a, c${i} b)`);
+  const sql = `WITH c0 AS (SELECT id FROM users), ${chain.join(', ')} SELECT 1 FROM c${depth} WHERE id = $1`;
+
+  await expect(parametersOf(sql, { users: ['id'] })).resolves.toEqual([{ param: '$1', use: 'equality', column: id }]);
 });

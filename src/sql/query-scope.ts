@@ -3,15 +3,6 @@ import type { CandidateScope, ColumnReference } from './catalog-columns.ts';
 import { writtenTableName } from './catalog-columns.ts';
 import type { AstNode } from './pg-ast.ts';
 
-/** A table in a FROM clause: how it was written, and the alias that hides its name, if any. */
-interface TableEntry {
-  readonly schema: string | undefined;
-  readonly relname: string;
-  /** `writtenTableName` of the schema and relname: the table's key until the catalog gives its canonical name. */
-  readonly written: string;
-  readonly alias: string | undefined;
-}
-
 /** A FROM subquery or CTE: the query behind it and where that is written. */
 interface Derived {
   readonly select: AstNode;
@@ -20,18 +11,21 @@ interface Derived {
   readonly columns: readonly string[];
 }
 
-/** The tables a query level reads. */
+/** A FROM item, as a column can name it. */
+interface Source {
+  /** The one name a qualifier can use: the alias, else the relname. */
+  readonly name: string | undefined;
+  /** Set only for an unaliased table written with a schema. */
+  readonly schema: string | undefined;
+  /** A table's `writtenTableName`, the query behind a derived table or CTE, or undefined for a function. */
+  readonly origin: string | Derived | undefined;
+}
+
+/** The FROM items a query level reads. */
 interface Scope {
-  readonly entries: readonly TableEntry[];
-  /** The tables an unqualified column of this level can belong to, and whether something else could produce it. */
-  readonly candidate: CandidateScope;
-  /**
-   * Derived-table aliases and CTE names (and aliases of CTEs and other FROM items that are no table) in this scope, to
-   * the query behind each; undefined when there is none to follow, as for a function.
-   */
-  readonly derived: ReadonlyMap<string, Derived | undefined>;
-  /** The derived tables of the FROM clause that have a query, in FROM order. */
-  readonly sources: readonly Derived[];
+  readonly sources: readonly Source[];
+  /** Something other than a table of this level could produce an unqualified column. */
+  readonly opaque: boolean;
 }
 
 /** Where a walk is: the scopes of the query levels around it (innermost last) and the CTEs visible there. */
@@ -82,21 +76,24 @@ export function isCteReference(rangeVar: AstNode, ctes: Level['ctes']): boolean 
 }
 
 /**
- * The tables and table aliases a SelectStmt's FROM items name, in FROM order. Joins and TABLESAMPLE are entered;
- * subqueries, CTEs and functions are not: they name no table of this level. `beside` is the level the items are written
- * in. A `setOperation` scope is opaque from the start: its names are the output columns of its arms.
+ * The level a FROM item is walked at, inside `beside`, the level the FROM clause is written in. `before` gives the scope
+ * of the FROM items before it: a subquery not marked LATERAL sees none of them, a LATERAL one and a function do.
+ */
+export function fromItemLevel(item: AstNode, beside: Level, before: () => Scope): Level {
+  return item.is('RangeSubselect') && item.fields.lateral !== true
+    ? beside
+    : { scopes: [...beside.scopes, before()], ctes: beside.ctes };
+}
+
+/**
+ * The FROM items of a SelectStmt that a column can name or come from, in FROM order. Joins and TABLESAMPLE are entered.
+ * `beside` is the level the items are written in. A `setOperation` scope is opaque from the start: its names are the
+ * output columns of its arms.
  */
 export function scopeOf(fromItems: readonly AstNode[], beside: Level, setOperation = false): Scope {
   let opaque = setOperation;
-  const derived = new Map<string, Derived | undefined>();
-  const sources: Derived[] = [];
-  const entries: TableEntry[] = [];
-  const scopeSoFar = (): Scope => ({
-    entries: [...entries],
-    candidate: { tables: [...new Set(entries.map((entry) => entry.written))], opaque },
-    derived: new Map(derived),
-    sources: [...sources],
-  });
+  const sources: Source[] = [];
+  const scopeSoFar = (): Scope => ({ sources: [...sources], opaque });
   const add = (item: AstNode | undefined): void => {
     if (item === undefined) {
       return;
@@ -116,27 +113,22 @@ export function scopeOf(fromItems: readonly AstNode[], beside: Level, setOperati
       add(item.node('relation'));
     } else if (item.is('RangeVar') && relname !== undefined && !isCteReference(item, beside.ctes)) {
       const schema = item.string('schemaname');
-      const written = writtenTableName(schema, relname);
-      entries.push({ schema, relname, written, alias: aliasname });
+      sources.push({
+        name: aliasname ?? relname,
+        schema: aliasname === undefined ? schema : undefined,
+        origin: writtenTableName(schema, relname),
+      });
     } else {
       // A CTE reference, a subquery, a function or a table function: its columns come from elsewhere.
       opaque = true;
-      let source: Derived | undefined;
+      let origin: Derived | undefined;
       if (item.is('RangeVar') && relname !== undefined) {
         const cte = beside.ctes.get(relname);
-        source = cte && { ...cte, columns: [...columns, ...cte.columns.slice(columns.length)] };
-        derived.set(relname, source);
+        origin = cte && { ...cte, columns: [...columns, ...cte.columns.slice(columns.length)] };
       } else if (item.is('RangeSubselect')) {
-        const level: Level =
-          item.fields.lateral === true ? { scopes: [...beside.scopes, scopeSoFar()], ctes: beside.ctes } : beside;
-        source = derivedFrom(item.node('subquery'), level, columns);
+        origin = derivedFrom(item.node('subquery'), fromItemLevel(item, beside, scopeSoFar), columns);
       }
-      if (aliasname !== undefined) {
-        derived.set(aliasname, source);
-      }
-      if (source) {
-        sources.push(source);
-      }
+      sources.push({ name: aliasname ?? relname, schema: undefined, origin });
     }
   };
   for (const item of fromItems) {
@@ -161,34 +153,33 @@ export function levelsOf(select: AstNode, outer: Level): { readonly level: Level
 /**
  * What a column qualifier names (`t` for `t.col`, `s` and `t` for `s.t.col`): the written name of a table, or the query
  * behind a derived table or CTE. The innermost scope of `scopes` (innermost last) that has it decides, so a correlated
- * reference reaches the enclosing query's table. `t` is a table alias, else an unaliased table of the level whose
- * relname is `t`, whether or not its FROM item names a schema (Postgres accepts `orders.col` for `FROM public.orders`,
- * and hides an aliased table's name behind its alias). `s.t` is an unaliased table written with exactly that schema and
+ * reference reaches the enclosing query's table. `t` is an alias, else an unaliased table or CTE of the level by its
+ * name, whether or not a table's FROM item names a schema (Postgres accepts `orders.col` for `FROM public.orders`, and
+ * hides an aliased item's own name behind its alias). `s.t` is an unaliased table written with exactly that schema and
  * relname; an unqualified FROM item `t` is not matched, although Postgres accepts `s.t.col` for it when `t` resolves
- * into `s`, because that needs the catalog. Undefined for a qualifier no scope knows.
+ * into `s`, because that needs the catalog. Undefined for a qualifier no scope knows, and for a function.
  */
-function sourceForQualifier(scopes: readonly Scope[], relname: string, schema?: string): string | Derived | undefined {
+function originForQualifier(scopes: readonly Scope[], name: string, schema?: string): Source['origin'] {
   for (const scope of scopes.toReversed()) {
-    if (schema === undefined) {
-      const table =
-        scope.entries.find((entry) => entry.alias === relname) ??
-        scope.entries.find((entry) => entry.alias === undefined && entry.relname === relname);
-      if (table) {
-        return table.written;
-      }
-      if (scope.derived.has(relname)) {
-        return scope.derived.get(relname);
-      }
-    } else {
-      const table = scope.entries.find(
-        (entry) => entry.alias === undefined && entry.schema === schema && entry.relname === relname
-      );
-      if (table) {
-        return table.written;
-      }
+    const source = scope.sources.find(
+      (candidate) => candidate.name === name && (schema === undefined || candidate.schema === schema)
+    );
+    if (source) {
+      return source.origin;
     }
   }
   return undefined;
+}
+
+/** The tables of a scope an unqualified column can belong to. */
+function candidateScope({ sources, opaque }: Scope): CandidateScope {
+  const tables = sources.flatMap(({ origin }) => (typeof origin === 'string' ? [origin] : []));
+  return { tables: [...new Set(tables)], opaque };
+}
+
+/** The queries behind the derived tables and CTEs of a scope. */
+function derivedOf({ sources }: Scope): Derived[] {
+  return sources.flatMap(({ origin }) => (typeof origin === 'object' ? [origin] : []));
 }
 
 /**
@@ -206,18 +197,18 @@ function lookup(
   if (qualifier.length === 0) {
     const scopes = level.scopes.toReversed();
     return {
-      reference: { column, scopes: scopes.map((scope) => scope.candidate) },
-      sources: scopes.flatMap((scope) => scope.sources),
+      reference: { column, scopes: scopes.map(candidateScope) },
+      sources: scopes.flatMap(derivedOf),
     };
   }
   // Qualified column (u.name, or s.t.name), possibly of an enclosing query (a correlated reference).
   const relname = qualifier.length <= 2 ? qualifier.at(-1) : undefined;
   const schema = qualifier.length === 2 ? qualifier[0] : undefined;
-  const source = relname === undefined ? undefined : sourceForQualifier(level.scopes, relname, schema);
-  if (typeof source === 'string') {
-    return { reference: { column, table: source }, sources: [] };
+  const origin = relname === undefined ? undefined : originForQualifier(level.scopes, relname, schema);
+  if (typeof origin === 'string') {
+    return { reference: { column, table: origin }, sources: [] };
   }
-  return { reference: undefined, sources: source ? [source] : [] };
+  return { reference: undefined, sources: origin ? [origin] : [] };
 }
 
 /** The names in a ColumnRef, a star as `*`. */
@@ -225,15 +216,21 @@ function fieldNames(node: AstNode): string[] {
   return node.nodes('fields').map((field) => (field.is('String') ? (field.string('sval') ?? '') : '*'));
 }
 
+/** What has been followed for one compared column. */
+interface Trail {
+  /** The queries being followed, since a recursive CTE reads itself. */
+  readonly path: readonly JsonObject[];
+  /**
+   * The output columns already followed in each query. A chain of CTEs that each read the previous one twice would
+   * otherwise be followed an exponential number of times.
+   */
+  readonly seen: Map<JsonObject, Set<string>>;
+}
+
 /** Every reference that can place a column: the one to a table first, then those the derived tables lead to. */
-function referencesTo(
-  qualifier: readonly string[],
-  name: string,
-  level: Level,
-  path: readonly JsonObject[]
-): ColumnReference[] {
+function referencesTo(qualifier: readonly string[], name: string, level: Level, trail: Trail): ColumnReference[] {
   const { reference, sources } = lookup(qualifier, name, level);
-  return [...(reference ? [reference] : []), ...sources.flatMap((source) => followed(source, name, path))];
+  return [...(reference ? [reference] : []), ...sources.flatMap((source) => followed(source, name, trail))];
 }
 
 /** Whether a select-list expression is a star: `*`, `t.*` or `(expr).*`. */
@@ -258,13 +255,16 @@ export function targetAt(targets: readonly AstNode[], index: number | undefined)
 
 /**
  * The references behind the output column `name` of a derived table. A star stands for the FROM of its query, and a set
- * operation takes its column names from its leftmost arm. An expression leads to no table. `path` holds the queries
- * being followed, since a recursive CTE reads itself.
+ * operation takes its column names from its leftmost arm. An expression leads to no table.
  */
-function followed({ select, level, columns }: Derived, name: string, path: readonly JsonObject[]): ColumnReference[] {
-  if (path.includes(select.fields)) {
+function followed({ select, level, columns }: Derived, name: string, { path, seen }: Trail): ColumnReference[] {
+  // Column aliases differ between the references to one CTE, so they are part of what was followed.
+  const key = JSON.stringify([name, columns]);
+  const done = seen.get(select.fields) ?? new Set();
+  if (path.includes(select.fields) || done.has(key)) {
     return [];
   }
+  seen.set(select.fields, done.add(key));
   let arm = select;
   let outer = level;
   for (let left = arm.node('larg'); left; left = arm.node('larg')) {
@@ -272,13 +272,14 @@ function followed({ select, level, columns }: Derived, name: string, path: reado
     arm = left;
   }
   const inner = levelsOf(arm, outer).level;
-  const deeper = [...path, select.fields];
+  const deeper: Trail = { path: [...path, select.fields], seen };
   const behind = (value: AstNode | undefined): ColumnReference[] => {
     if (!value?.is('ColumnRef')) {
       return [];
     }
     const names = fieldNames(value);
-    return referencesTo(names.slice(0, -1), names.at(-1) === '*' ? name : (names.at(-1) ?? name), inner, deeper);
+    const last = names.at(-1);
+    return referencesTo(names.slice(0, -1), last === undefined || last === '*' ? name : last, inner, deeper);
   };
   const targets = arm.nodes('targetList');
   const renamed = columns.indexOf(name);
@@ -313,5 +314,7 @@ export function comparedColumnAt(node: AstNode, level: Level): ComparedColumn | 
   if (name === undefined || fields.includes('*')) {
     return undefined;
   }
-  return { name, references: referencesTo(fields.slice(0, -1), name, level, []) };
+  const references = referencesTo(fields.slice(0, -1), name, level, { path: [], seen: new Map() });
+  const unique = new Map(references.map((reference) => [JSON.stringify(reference), reference]));
+  return { name, references: [...unique.values()] };
 }

@@ -9,22 +9,37 @@ import type { Row } from './sql-driver.ts';
 import { parseArrayLiteral } from './type-parsers.ts';
 
 /**
- * The column is found by table oid and name, which also covers a materialized view. A domain is read as its base type.
- * pg_stats is keyed by names, so those are matched too.
+ * The column is found by table oid and name, which also covers a materialized view. A domain, also one over another
+ * domain, is read as its innermost base type. pg_stats is keyed by names, so those are matched too.
  */
 const PROFILE_QUERY = `
+            WITH RECURSIVE chain(oid, typtype, typbasetype) AS (
+              SELECT d.oid, d.typtype, d.typbasetype
+              FROM pg_catalog.pg_attribute a
+              JOIN pg_catalog.pg_type d ON d.oid = a.atttypid
+              WHERE a.attrelid = {}::oid AND a.attname = {} AND NOT a.attisdropped
+              UNION ALL
+              SELECT d.oid, d.typtype, d.typbasetype
+              FROM chain c
+              JOIN pg_catalog.pg_type d ON d.oid = c.typbasetype
+              WHERE c.typtype = 'd'
+            )
             SELECT n.nspname AS type_schema,
                    t.typname AS type_name,
+                   t.typcategory = 'S' AS is_string,
+                   t.typtype = 'e' AS is_enum,
+                   t.typtype IN ('r', 'm') AS is_range,
+                   e.typname AS element_type,
                    s.most_common_vals AS common_vals,
                    s.most_common_freqs AS common_freqs,
                    s.histogram_bounds
-            FROM pg_catalog.pg_attribute a
-            JOIN pg_catalog.pg_type d ON d.oid = a.atttypid
-            JOIN pg_catalog.pg_type t ON t.oid = CASE WHEN d.typtype = 'd' THEN d.typbasetype ELSE d.oid END
+            FROM chain c
+            JOIN pg_catalog.pg_type t ON t.oid = c.oid
             JOIN pg_catalog.pg_namespace n ON n.oid = t.typnamespace
+            LEFT JOIN pg_catalog.pg_type e ON e.oid = t.typelem AND t.typcategory = 'A'
             LEFT JOIN pg_catalog.pg_stats s
               ON s.schemaname = {} AND s.tablename = {} AND s.attname = {}
-            WHERE a.attrelid = {}::oid AND a.attname = {} AND NOT a.attisdropped
+            WHERE c.typtype <> 'd'
             `;
 
 /** How a column's values are written, classified once from the column's type. */
@@ -35,14 +50,57 @@ export interface ColumnProfile {
   kind: ColumnKind;
   /** The type's name in `pg_type`, the base type's for a domain. */
   typeName: string;
+  /** The element type's name in `pg_type` for an array type, else null. */
+  elementType: string | null;
+  /** A range or multirange type. */
+  isRange: boolean;
   /** The cast to the column's type; undefined for a type outside `pg_catalog`, which restricted mode refuses to name. */
   cast: string | undefined;
   /** Raw text of each element; null is a NULL element. */
   commonVals: (string | null)[] | null;
   /** Frequencies of `commonVals`, in the same order. */
   commonFreqs: number[] | null;
+  /** Null also for a type whose histogram bounds are not to be written into a query. */
   histogramBounds: (string | null)[] | null;
 }
+
+const INT2_RANGE = [-32_768n, 32_767n] as const;
+const INT4_RANGE = [-2_147_483_648n, 2_147_483_647n] as const;
+const INT8_RANGE = [-(2n ** 63n), 2n ** 63n - 1n] as const;
+
+/** The lowest and highest value of an integer type, by its name in `pg_type`. */
+export function integerRange(typeName: string): readonly [bigint, bigint] {
+  switch (typeName) {
+    case 'int2': {
+      return INT2_RANGE;
+    }
+    case 'int4': {
+      return INT4_RANGE;
+    }
+    default: {
+      return INT8_RANGE;
+    }
+  }
+}
+
+/** The types an interval can be added to or subtracted from; a date takes a number of days, which keeps it a date. */
+export const INTERVAL_SHIFTED_TYPES: ReadonlySet<string> = new Set([
+  'timestamp',
+  'timestamptz',
+  'time',
+  'timetz',
+  'interval',
+]);
+
+/** The kinds whose histogram bounds may be written into a query, besides enums and uuid. */
+const HISTOGRAM_KINDS: ReadonlySet<ColumnKind> = new Set([
+  'integer',
+  'float',
+  'interval',
+  'temporal',
+  'timeOfDay',
+  'boolean',
+]);
 
 /** The kind of a column, by its type's name in `pg_type`. */
 export function columnKind(typeName: string): ColumnKind {
@@ -108,13 +166,20 @@ function parseStatList(raw: string | null): (string | null)[] | null {
 function toColumnProfile(row: Row): ColumnProfile {
   const typeSchema = cell.text(row, 'type_schema');
   const typeName = cell.text(row, 'type_name');
+  // A string type from an extension or a domain, such as citext, has no name `columnKind` knows.
+  const kind = cell.boolean(row, 'is_string') ? 'text' : columnKind(typeName);
+  // A histogram bound is one row's value (an email, a token, a hash), and a unique column has nothing else, so only
+  // types whose values carry no such data keep theirs: it would end up in the advisor's output.
+  const keepsHistogram = HISTOGRAM_KINDS.has(kind) || typeName === 'uuid' || cell.boolean(row, 'is_enum');
   return {
-    kind: columnKind(typeName),
+    kind,
     typeName,
+    elementType: cell.nullableText(row, 'element_type'),
+    isRange: cell.boolean(row, 'is_range'),
     cast: typeSchema === 'pg_catalog' ? `::${identifier(typeSchema, typeName).toSql()}` : undefined,
     commonVals: parseStatList(cell.nullableText(row, 'common_vals')),
     commonFreqs: cell.nullableNumberArray(row, 'common_freqs'),
-    histogramBounds: parseStatList(cell.nullableText(row, 'histogram_bounds')),
+    histogramBounds: keepsHistogram ? parseStatList(cell.nullableText(row, 'histogram_bounds')) : null,
   };
 }
 
@@ -148,10 +213,10 @@ export class ColumnProfiles {
         return null;
       }
       const [row] = await SafeSqlDriver.executeParamQuery(this.sqlDriver, PROFILE_QUERY, [
+        table.oid,
+        columnName,
         table.schema,
         table.relname,
-        columnName,
-        table.oid,
         columnName,
       ]);
       return row ? toColumnProfile(row) : null;

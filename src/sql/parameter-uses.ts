@@ -6,7 +6,8 @@ import { comparedColumnAt, levelsOf } from './query-scope.ts';
 /**
  * What the statement does with a parameter. `lower` and `upper` are the bounds of a BETWEEN, `array` is the list of an
  * `ANY` or `ALL`, `element` is compared with the elements of an array, `shift` is added or subtracted, `instant` has an
- * interval added or subtracted, `number` is multiplied or divided, `modulo` is an operand of `%`, `untyped` takes its
+ * interval or the current timestamp added or subtracted, `duration` is added to or subtracted from the current timestamp, `number` is multiplied,
+ * divided or counts the rows of a window frame, `modulo` is an operand of `%`, `untyped` takes its
  * type from a sibling branch of a CASE or COALESCE, `condition` is a boolean condition of its own, `key` is a sort,
  * group or DISTINCT ON item, `escape` is the escape character of a pattern, and `other` covers every use that says
  * nothing more about the value.
@@ -22,6 +23,7 @@ export type ParameterRole =
   | 'element'
   | 'shift'
   | 'instant'
+  | 'duration'
   | 'number'
   | 'modulo'
   | 'untyped'
@@ -55,7 +57,7 @@ interface Operand {
 }
 
 /** A parameter the walk recorded. */
-export interface FoundParameter extends Operand {
+interface FoundParameter extends Operand {
   readonly use: ParameterRole;
   readonly column: ComparedColumn | undefined;
 }
@@ -88,10 +90,27 @@ const PAIRED_KIND_USES: ReadonlyMap<string, ParameterRole> = new Map([
 ]);
 
 /** The operators that read an `ARRAY[...]` operand element by element. */
-const ARRAY_OPERATORS: ReadonlySet<string> = new Set(['@>', '<@', '&&']);
+const ARRAY_OPERATORS: ReadonlySet<string> = new Set(['=', '<>', '@>', '<@', '&&']);
 
 /** The uses whose value takes the type the other operand is cast to. */
 const TYPED_BY_OPERAND: ReadonlySet<ParameterRole> = new Set(['equality', 'range', 'lower', 'upper']);
+
+/** The functions and keywords that give the current timestamp. */
+const INSTANT_FUNCTIONS: ReadonlySet<string> = new Set([
+  'now',
+  'transaction_timestamp',
+  'statement_timestamp',
+  'clock_timestamp',
+]);
+const INSTANT_KEYWORDS: ReadonlySet<string> = new Set([
+  'SVFOP_CURRENT_TIMESTAMP',
+  'SVFOP_CURRENT_TIMESTAMP_N',
+  'SVFOP_LOCALTIMESTAMP',
+  'SVFOP_LOCALTIMESTAMP_N',
+]);
+
+/** The bit of `WindowDef.frameOptions` that marks a RANGE frame. */
+const FRAMEOPTION_RANGE = 0x00_00_02;
 
 /** The functions the grammar wraps a LIKE or SIMILAR TO pattern in: the pattern, then the escape character. */
 const PATTERN_WRAPPERS: ReadonlySet<string> = new Set(['like_escape', 'similar_to_escape']);
@@ -107,6 +126,18 @@ function arrayIn(node: AstNode | undefined): AstNode | undefined {
     return arrayIn(node.node('arg'));
   }
   return node?.is('A_ArrayExpr') ? node : undefined;
+}
+
+function isCurrentInstant(node: AstNode | undefined): boolean {
+  if (node?.is('SQLValueFunction')) {
+    return INSTANT_KEYWORDS.has(node.string('op') ?? '');
+  }
+  if (!node?.is('FuncCall')) {
+    return false;
+  }
+  const names = node.strings('funcname');
+  const builtIn = names.length === 1 || names[0] === 'pg_catalog';
+  return builtIn && INSTANT_FUNCTIONS.has(names.at(-1) ?? '');
 }
 
 /** The type a TypeCast names. */
@@ -175,6 +206,10 @@ export class ParameterUses {
       this.caseExpr(node, level);
     } else if (node.is('CoalesceExpr')) {
       this.branches(node.nodes('args'), level, 'other');
+    } else if (node.is('MinMaxExpr')) {
+      this.branches(node.nodes('args'), level, 'number');
+    } else if (node.is('WindowDef')) {
+      this.windowFrame(node, level);
     } else if (node.is('SelectStmt')) {
       this.selectClauses(node, level);
     } else if (node.is('JoinExpr')) {
@@ -200,8 +235,18 @@ export class ParameterUses {
   private selectClauses(select: AstNode, level: Level): void {
     this.record(select.node('limitCount'), 'limit', level);
     this.record(select.node('limitOffset'), 'offset', level);
-    const sorted = select.nodes('sortClause').map((sortItem) => sortItem.node('node'));
-    this.recordAll([...select.nodes('groupClause'), ...select.nodes('distinctClause'), ...sorted], 'key', level);
+    this.recordAll([...select.nodes('groupClause'), ...select.nodes('distinctClause')], 'key', level);
+  }
+
+  /** A RANGE offset is a distance in the ORDER BY column; ROWS and GROUPS offsets are counts. */
+  private windowFrame(window: AstNode, level: Level): void {
+    const order = window.nodes('orderClause');
+    // oxlint-disable-next-line no-bitwise -- frameOptions is a bit set
+    const isRange = ((window.number('frameOptions') ?? 0) & FRAMEOPTION_RANGE) !== 0;
+    const column = isRange && order.length === 1 ? order[0]?.node('node') : undefined;
+    for (const offset of [window.node('startOffset'), window.node('endOffset')]) {
+      this.record(offset, column ? 'shift' : 'number', level, column);
+    }
   }
 
   private comparison(node: AstNode, level: Level): void {
@@ -242,15 +287,28 @@ export class ParameterUses {
     right: AstNode | undefined,
     level: Level
   ): void {
+    const name = names.at(-1) ?? '';
     const leftArray = arrayIn(left);
     const array = leftArray ?? arrayIn(right);
-    if (array && ARRAY_OPERATORS.has(names.at(-1) ?? '')) {
+    if (array && ARRAY_OPERATORS.has(name)) {
       for (const element of array.nodes('elements')) {
         this.record(element, 'element', level, leftArray ? right : left);
       }
+      this.record(leftArray ? right : left, 'array', level);
       return;
     }
-    this.pair(left, right, level, useOfOperator(names));
+    if ((name === '+' || name === '-') && isCurrentInstant(left)) {
+      this.record(right, 'duration', level);
+    } else if (name === '+' && isCurrentInstant(right)) {
+      this.record(left, 'duration', level);
+    } else if (name === '-' && isCurrentInstant(right)) {
+      this.record(left, 'instant', level);
+    } else if (name === '-' && parameterIn(left) && right?.is('ColumnRef')) {
+      // What a column is subtracted from is a value like the column's.
+      this.record(left, 'equality', level, right);
+    } else {
+      this.pair(left, right, level, useOfOperator(names));
+    }
   }
 
   /** Records the bounds of a BETWEEN, and the value they bound when that is the parameter. */
@@ -276,6 +334,12 @@ export class ParameterUses {
     const inner = levelsOf(subselect, level).level;
     for (const [index, item] of items.entries()) {
       this.record(item, use, inner, targets[index]);
+    }
+    for (const row of subselect.nodes('valuesLists')) {
+      const values = row.is('List') ? row.nodes('items') : [];
+      for (const [index, value] of values.entries()) {
+        this.record(value, use, level, items[index]);
+      }
     }
   }
 

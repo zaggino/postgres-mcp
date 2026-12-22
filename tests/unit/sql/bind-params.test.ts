@@ -34,10 +34,22 @@ function columnStatsDriver(
   );
 }
 
-const INT8 = { type_schema: 'pg_catalog', type_name: 'int8' };
-const FLOAT8 = { type_schema: 'pg_catalog', type_name: 'float8' };
-const TEXT = { type_schema: 'pg_catalog', type_name: 'text' };
-const TIMESTAMP = { type_schema: 'pg_catalog', type_name: 'timestamp' };
+/** The columns of a profile row that describe the type. */
+function typeRow(name: string, schema = 'pg_catalog'): Row {
+  return {
+    type_schema: schema,
+    type_name: name,
+    is_string: name === 'text' || name === 'citext',
+    is_enum: name === 'mood',
+    is_range: name === 'int4range',
+    element_type: name === '_int4' ? 'int4' : null,
+  };
+}
+
+const INT8 = typeRow('int8');
+const FLOAT8 = typeRow('float8');
+const TEXT = typeRow('text');
+const TIMESTAMP = typeRow('timestamp');
 const NO_VALUES = { common_vals: null, common_freqs: null, histogram_bounds: null };
 
 test('a pg_stats integer beyond 2^53 is bound with every digit and cast to its type', async () => {
@@ -107,8 +119,7 @@ test('a BETWEEN on $1 and $2 does not rewrite the prefix of $10', async () => {
 test('a numeric column is bound to its middle histogram bound in a range and its first common value in an equality', async () => {
   const bind = bindParams(
     statsDriver({
-      type_schema: 'pg_catalog',
-      type_name: 'numeric',
+      ...typeRow('numeric'),
       common_vals: '{99.99,49.99}',
       common_freqs: [0.5, 0.3],
       histogram_bounds: '{10,50,100,500}',
@@ -158,10 +169,7 @@ test('a timestamp column is bound from its histogram, a range to the middle of i
 
 test('a boolean column is bound to its first common value', async () => {
   const bind = bindParams(
-    columnStatsDriver(
-      { t: ['active'] },
-      { 't.active': { ...NO_VALUES, type_schema: 'pg_catalog', type_name: 'bool', common_vals: '{f,t}' } }
-    )
+    columnStatsDriver({ t: ['active'] }, { 't.active': { ...NO_VALUES, ...typeRow('bool'), common_vals: '{f,t}' } })
   );
 
   await expect(bind.replaceParameters('SELECT 1 FROM t WHERE active = $1')).resolves.toBe(
@@ -290,8 +298,7 @@ test('a BETWEEN column written in upper case is resolved to its statistics', asy
 test('an int2 BETWEEN bound is clamped to the type range', async () => {
   const bind = bindParams(
     statsDriver({
-      type_schema: 'pg_catalog',
-      type_name: 'int2',
+      ...typeRow('int2'),
       common_vals: '{32767}',
       common_freqs: [0.5],
       histogram_bounds: null,
@@ -317,8 +324,7 @@ test('a statistics value containing a placeholder is not rescanned', async () =>
 test('an interval column gets an interval value, typed from its statistics when it has them', async () => {
   const bind = bindParams(
     statsDriver({
-      type_schema: 'pg_catalog',
-      type_name: 'interval',
+      ...typeRow('interval'),
       common_vals: '{"1 day","3 days"}',
       common_freqs: [0.6, 0.4],
       histogram_bounds: null,
@@ -331,7 +337,7 @@ test('an interval column gets an interval value, typed from its statistics when 
 });
 
 test('a BETWEEN column qualified by the relname of a schema-qualified table is bound from its statistics', async () => {
-  const row = { type_schema: 'pg_catalog', type_name: 'int8', common_vals: '{1000}', common_freqs: [0.5] };
+  const row = { ...typeRow('int8'), common_vals: '{1000}', common_freqs: [0.5] };
   const bind = bindParams(
     catalogExecutor({ 's.t': ['n'] }, () => [{ ...row, histogram_bounds: null }], {
       canonical: { 's.t': 's.t' },
@@ -346,7 +352,7 @@ test('a BETWEEN column qualified by the relname of a schema-qualified table is b
 
 /** The statistics row of a column of a `pg_catalog` type, with no values unless given. */
 function statsRow(type: string, values: Row = {}): Row {
-  return { ...NO_VALUES, type_schema: 'pg_catalog', type_name: type, ...values };
+  return { ...NO_VALUES, ...typeRow(type), ...values };
 }
 
 test('text that is no parameter stays as written', async () => {
@@ -389,6 +395,11 @@ test.each([
     'a parameter left of the column',
     'SELECT 1 FROM t WHERE $1 <> n',
     `SELECT 1 FROM t WHERE '7'::"pg_catalog"."int4" <> n`,
+  ],
+  [
+    'a parameter with a cast of its own',
+    'SELECT 1 FROM t WHERE n = $1::int',
+    `SELECT 1 FROM t WHERE n = '7'::"pg_catalog"."int4"::int`,
   ],
   [
     'the array of ANY',
@@ -467,6 +478,8 @@ test.each([
     'DELETE FROM t WHERE candidate_id = $1',
     "DELETE FROM t WHERE candidate_id = '44'",
   ],
+  ['an inserted value', 'INSERT INTO t (a) VALUES ($1)', "INSERT INTO t (a) VALUES ('sample_value')"],
+  ['a span taken from the current time', 'SELECT now() - $1', "SELECT now() - '1 day'::interval"],
   ['a cast', 'SELECT $1::date', "SELECT '2023-01-01'::date"],
   ['an array cast', 'SELECT $1::int[]', 'SELECT NULL::int[]'],
   ['LIMIT and OFFSET', 'SELECT 1 LIMIT $1 OFFSET $2', 'SELECT 1 LIMIT 100 OFFSET 0'],
@@ -476,7 +489,7 @@ test.each([
 });
 
 test('a typed literal of an enum is written as a plain string from the statistics of its column', async () => {
-  const mood = { ...NO_VALUES, type_schema: 'public', type_name: 'mood', common_vals: '{happy}', common_freqs: [0.5] };
+  const mood = { ...NO_VALUES, ...typeRow('mood', 'public'), common_vals: '{happy}', common_freqs: [0.5] };
   const bind = bindParams(columnStatsDriver({ t: ['feeling'] }, { 't.feeling': mood }));
 
   await expect(bind.replaceParameters('SELECT 1 FROM t WHERE feeling = mood $1')).resolves.toBe(
@@ -485,7 +498,7 @@ test('a typed literal of an enum is written as a plain string from the statistic
 });
 
 test('a value of a type outside pg_catalog has no cast, which restricted mode would refuse', async () => {
-  const mood = { ...NO_VALUES, type_schema: 'public', type_name: 'mood', common_vals: '{happy}', common_freqs: [0.5] };
+  const mood = { ...NO_VALUES, ...typeRow('mood', 'public'), common_vals: '{happy}', common_freqs: [0.5] };
   const bind = bindParams(columnStatsDriver({ t: ['feeling'] }, { 't.feeling': mood }));
 
   await expect(bind.replaceParameters('SELECT 1 FROM t WHERE feeling = $1 OR feeling = ANY($2)')).resolves.toBe(
@@ -494,7 +507,7 @@ test('a value of a type outside pg_catalog has no cast, which restricted mode wo
 });
 
 test('a parameter compared with the elements of an array column gets a value of the element type', async () => {
-  const tags = { ...NO_VALUES, type_schema: 'pg_catalog', type_name: '_int4' };
+  const tags = { ...NO_VALUES, ...typeRow('_int4') };
   const bind = bindParams(columnStatsDriver({ t: ['tags'] }, { 't.tags': tags }));
 
   await expect(bind.replaceParameters('SELECT 1 FROM t WHERE $1 = ANY(tags)')).resolves.toBe(
@@ -503,7 +516,7 @@ test('a parameter compared with the elements of an array column gets a value of 
 });
 
 test('an enum column without statistics binds ANY to an empty array', async () => {
-  const mood = { ...NO_VALUES, type_schema: 'public', type_name: 'mood' };
+  const mood = { ...NO_VALUES, ...typeRow('mood', 'public') };
   const bind = bindParams(columnStatsDriver({ t: ['feeling'] }, { 't.feeling': mood }));
 
   await expect(bind.replaceParameters('SELECT 1 FROM t WHERE feeling = ANY($1)')).resolves.toBe(
@@ -511,11 +524,21 @@ test('an enum column without statistics binds ANY to an empty array', async () =
   );
 });
 
-test('an equality on a unique text column does not put a row value from its histogram into the query', async () => {
-  const email = statsRow('text', { histogram_bounds: '{a@example.com,b@example.com,c@example.com}' });
-  const bind = bindParams(columnStatsDriver({ t: ['email'] }, { 't.email': email }));
+test.each([
+  ['text', 'pg_catalog', 'c = $1', `c = 'sample_value'::"pg_catalog"."text"`],
+  ['text', 'pg_catalog', 'c > $1', `c > 'sample_value'::"pg_catalog"."text"`],
+  ['text', 'pg_catalog', 'c BETWEEN $1 AND $2', `c BETWEEN 'm'::"pg_catalog"."text" AND 'n'::"pg_catalog"."text"`],
+  ['citext', 'public', 'c = $1', "c = 'sample_value'"],
+  ['bytea', 'pg_catalog', 'c > $1', `c > ''::"pg_catalog"."bytea"`],
+])('a %s column (schema %s) with only a histogram gets no row value in %s', async (type, schema, condition, bound) => {
+  const row = {
+    ...NO_VALUES,
+    ...typeRow(type, schema),
+    histogram_bounds: '{a@example.com,b@example.com,c@example.com}',
+  };
+  const bind = bindParams(columnStatsDriver({ t: ['c'] }, { 't.c': row }));
 
-  await expect(bind.replaceParameters('SELECT 1 FROM t WHERE email = $1')).resolves.toBe(
-    `SELECT 1 FROM t WHERE email = 'sample_value'::"pg_catalog"."text"`
+  await expect(bind.replaceParameters(`SELECT 1 FROM t WHERE ${condition}`)).resolves.toBe(
+    `SELECT 1 FROM t WHERE ${bound}`
   );
 });

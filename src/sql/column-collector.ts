@@ -3,7 +3,7 @@ import type { ParameterUse } from './parameter-uses.ts';
 import { parameterUse, ParameterUses } from './parameter-uses.ts';
 import type { AstNode } from './pg-ast.ts';
 import type { Level } from './query-scope.ts';
-import { isCteReference, levelsOf, referenceAt, scopeOf, targetAt, withScope } from './query-scope.ts';
+import { fromItemLevel, isCteReference, levelsOf, referenceAt, scopeOf, targetAt, withScope } from './query-scope.ts';
 
 /**
  * What a statement does with a column, strongest first. `equality`: a WHERE, JOIN or HAVING condition compares it for
@@ -171,7 +171,7 @@ class ColumnWalk {
   private select(select: AstNode, outer: Level): void {
     const { level, beside } = levelsOf(select, outer);
     const fromItems = select.nodes('fromClause');
-    const walk = (nodes: readonly (AstNode | undefined)[], role: ColumnRole): void => {
+    const walkAt = (nodes: readonly (AstNode | undefined)[], role: ColumnRole): void => {
       this.walkAll(stepsAt(level, nodes, role));
     };
 
@@ -183,7 +183,7 @@ class ColumnWalk {
       if (name && expression) {
         aliases.set(name, expression);
       }
-      walk([expression], 'used');
+      walkAt([expression], 'used');
     }
     // ORDER BY and DISTINCT ON read a single name as the output column of that name first, and an integer as the
     // output column at that position: its expression counts.
@@ -192,18 +192,18 @@ class ColumnWalk {
       const named = name === undefined ? undefined : aliases.get(name);
       return named ?? targetAt(targets, position(node)) ?? node;
     };
-    walk([select.node('whereClause')], 'filter');
+    walkAt([select.node('whereClause')], 'filter');
     for (const [index, item] of fromItems.entries()) {
       this.fromItem(item, level, beside, fromItems.slice(0, index));
     }
-    walk(select.nodes('groupClause'), 'used');
-    walk(select.nodes('distinctClause').map(outputFirst), 'used');
-    walk(select.nodes('windowClause'), 'used');
-    walk([select.node('havingClause')], 'filter');
-    walk(
-      select.nodes('sortClause').map((sortItem) => outputFirst(sortItem.node('node'))),
-      'sort'
-    );
+    walkAt(select.nodes('groupClause'), 'used');
+    walkAt(select.nodes('distinctClause').map(outputFirst), 'used');
+    walkAt(select.nodes('windowClause'), 'used');
+    walkAt([select.node('havingClause')], 'filter');
+    for (const sortItem of select.nodes('sortClause')) {
+      this.parameters.claim(sortItem, level);
+      walkAt([outputFirst(sortItem.node('node'))], 'sort');
+    }
 
     // The WITH clause sees the CTEs around it (the walk adds its own per CTE body).
     const nested = [...select.nodes('valuesLists'), select.node('limitOffset'), select.node('limitCount')];
@@ -214,8 +214,7 @@ class ColumnWalk {
 
   /**
    * A FROM item of `level`, after the FROM items `before` it. The ON condition of a join is a filter; the joined items
-   * are not. As in Postgres, a subquery not marked LATERAL sees the levels around this one but none of
-   * its sibling FROM items, and a LATERAL one sees the FROM items before it.
+   * are not.
    */
   private fromItem(item: AstNode, level: Level, beside: Level, before: readonly AstNode[]): void {
     if (item.is('JoinExpr')) {
@@ -229,12 +228,9 @@ class ColumnWalk {
         this.fromItem(right, level, beside, left ? [...before, left] : before);
       }
       this.walkAll(stepsAt(level, [item.node('quals')], 'filter'));
-    } else if (item.is('RangeSubselect') && item.fields.lateral !== true) {
-      this.walk({ node: item, level: beside, role: 'used' });
     } else {
-      // A function in FROM sees the items before it whether or not it is marked LATERAL.
-      const lateral: Level = { scopes: [...beside.scopes, scopeOf(before, beside)], ctes: level.ctes };
-      this.walk({ node: item, level: lateral, role: 'used' });
+      const itemLevel = fromItemLevel(item, beside, () => scopeOf(before, beside));
+      this.walk({ node: item, level: itemLevel, role: 'used' });
     }
   }
 

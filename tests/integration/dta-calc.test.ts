@@ -1438,6 +1438,14 @@ describeWithPostgres('database tuning advisor', (postgres) => {
         'SELECT note FROM dta_bind WHERE int_array @> ARRAY[$1]',
         'SELECT note FROM dta_bind WHERE created::date = $1',
         'SELECT note FROM dta_bind WHERE created >= $1 AND created < $1 + interval $2',
+        'SELECT note FROM dta_bind WHERE created > now() - $1',
+        'SELECT note FROM dta_bind WHERE $1 - created < interval $2',
+        'SELECT note FROM dta_bind WHERE now() - created > $1::interval',
+        "SELECT note FROM dta_bind WHERE $1 - now() < interval '1 day'",
+        'SELECT avg(int_col) OVER (ORDER BY created ROWS BETWEEN $1 PRECEDING AND CURRENT ROW) FROM dta_bind',
+        'SELECT note FROM dta_bind WHERE int_array = ARRAY[$1, $2]',
+        'SELECT note FROM dta_bind WHERE GREATEST(int_col - $1, $2) > 0',
+        'SELECT note FROM dta_bind WHERE int_col IN (VALUES ($1))',
       ];
 
       for (const driver of [sqlDriver, restrictedDriver(sqlDriver)]) {
@@ -1473,8 +1481,10 @@ describeWithPostgres('database tuning advisor', (postgres) => {
       sqlDriver,
       `DROP TABLE IF EXISTS dta_values;
        DROP DOMAIN IF EXISTS dta_quantity;
+       DROP DOMAIN IF EXISTS dta_amount;
        DROP TYPE IF EXISTS dta_color;
-       CREATE DOMAIN dta_quantity AS integer CHECK (VALUE >= 0);
+       CREATE DOMAIN dta_amount AS integer CHECK (VALUE >= 0);
+       CREATE DOMAIN dta_quantity AS dta_amount;
        CREATE TYPE dta_color AS ENUM ('red', 'green', 'blue');
        CREATE TABLE dta_values (uuid_col uuid UNIQUE, quantity dta_quantity, color dta_color);
        INSERT INTO dta_values
@@ -1505,6 +1515,7 @@ describeWithPostgres('database tuning advisor', (postgres) => {
         sqlDriver,
         `DROP TABLE IF EXISTS dta_values;
          DROP DOMAIN IF EXISTS dta_quantity;
+         DROP DOMAIN IF EXISTS dta_amount;
          DROP TYPE IF EXISTS dta_color`
       );
     }

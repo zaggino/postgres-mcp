@@ -18,6 +18,18 @@ afterEach(() => {
   vi.unstubAllEnvs();
 });
 
+/** Runs `main` over stdio with one database and `flags`, and connects a client to the server it builds. */
+async function startWith(...flags: string[]) {
+  vi.stubEnv('MCP_APP_DATABASE_URI', 'postgresql://user:password@localhost/db');
+  const transports = stubTransports();
+  started.push(await main(['--database=app', ...flags], transports));
+  const factory = transports.stdio.mock.calls[0]?.[0];
+  if (!factory) {
+    throw new Error('stdio was not called');
+  }
+  return await connectClient(factory());
+}
+
 describe(getSqlDriver, () => {
   it.each([
     [AccessMode.UNRESTRICTED, SqlDriver],
@@ -31,19 +43,19 @@ describe(getSqlDriver, () => {
 
 describe('command line access mode', () => {
   it('--access-mode=restricted serves the read-only execute_sql tool', async () => {
-    vi.stubEnv('MCP_APP_DATABASE_URI', 'postgresql://user:password@localhost/db');
-    const transports = stubTransports();
+    const client = await startWith('--access-mode=restricted');
 
-    started.push(await main(['--database=app', '--access-mode=restricted'], transports));
-
-    const factory = transports.stdio.mock.calls[0]?.[0];
-    if (!factory) {
-      throw new Error('stdio was not called');
-    }
-    const client = await connectClient(factory());
     const { tools } = await client.listTools();
     const executeSql = tools.find((tool) => tool.name === 'execute_sql');
     expect(executeSql?.description).toBe('Execute a read-only SQL query');
     expect(executeSql?.annotations?.readOnlyHint).toBe(true);
+  });
+});
+
+describe('command line statement timeout', () => {
+  it('--statement-timeout=45 is the timeout the server instructions state', async () => {
+    const client = await startWith('--statement-timeout=45');
+
+    expect(client.getInstructions()).toContain('Postgres cancels each statement after 45 s');
   });
 });

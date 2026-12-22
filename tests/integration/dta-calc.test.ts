@@ -1353,6 +1353,30 @@ describeWithPostgres('database tuning advisor', (postgres) => {
     }
   });
 
+  test('leads an index with the more selective of two tied filter columns, unrestricted and restricted', async () => {
+    await queryRows(
+      sqlDriver,
+      `DROP TABLE IF EXISTS dta_selective;
+       CREATE TABLE dta_selective (a_rate integer, b_code integer, note text);
+       INSERT INTO dta_selective SELECT i % 100, i % 2000, 'note ' || i FROM generate_series(1, 20000) AS i`
+    );
+    try {
+      // VACUUM sets the visibility map, which an index-only scan needs.
+      await sqlDriver.executeTable('VACUUM ANALYZE dta_selective', { autocommit: true });
+      const queries = ['SELECT a_rate, b_code FROM dta_selective WHERE a_rate < 50 AND b_code < 20'];
+
+      for (const driver of [sqlDriver, restrictedDriver(sqlDriver)]) {
+        await queryRows(sqlDriver, 'SELECT hypopg_reset()');
+        const dta = new DatabaseTuningAdvisor(driver, { budgetMb: 100, maxRuntimeSeconds: 120, maxIndexWidth: 3 });
+        const session = await dta.analyzeWorkload({ queryList: queries, minCalls: 1, minAvgTimeMs: 0 });
+
+        expect(session.recommendations.map((rec) => rec.index.columns)).toEqual([['b_code', 'a_rate']]);
+      }
+    } finally {
+      await queryRows(sqlDriver, 'DROP TABLE IF EXISTS dta_selective');
+    }
+  });
+
   test('recommends indexes for a role without USAGE on another schema that has indexes', async () => {
     await queryRows(
       sqlDriver,

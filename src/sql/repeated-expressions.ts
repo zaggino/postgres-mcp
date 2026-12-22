@@ -1,198 +1,108 @@
 import type { JsonObject } from '../json.ts';
 import { isJsonObject } from '../json.ts';
-import type { CandidateScope, CatalogColumns, ColumnReference } from './catalog-columns.ts';
-import { visitNodes } from './column-collector.ts';
-import { builtInName } from './expressions.ts';
+import type { CatalogColumns } from './catalog-columns.ts';
+import type { Column, Placed } from './column-placement.ts';
+import { placeNodes } from './column-placement.ts';
+import { builtInNameOf } from './expressions.ts';
 import { AstNode } from './pg-ast.ts';
-import type { Place } from './query-scope.ts';
-import { namedExpressions, placesAt } from './query-scope.ts';
+import { namedExpressions } from './query-scope.ts';
 
 /** `location`, and the bounds of a list, which say where a node is written rather than what it is. */
 const LOCATION_FIELD = /location$|list_(?:start|end)$/u;
 
-/** A column as it is compared: the level it reads, its FROM item there, and its name. */
-interface Column {
-  readonly depth: number;
-  readonly item: number | undefined;
-  readonly name: string;
-}
-
-/** By the `fields` of a node: the column a ColumnRef reads, and the number of query levels a node is written in. */
-interface Placed {
-  readonly columns: ReadonlyMap<object, Column>;
-  readonly depths: ReadonlyMap<object, number>;
-}
-
-/**
- * The place each ColumnRef reads, of those `placesAt` gives: the innermost whose level has a table with the column, as
- * the catalog says. It is the innermost of all when the catalog cannot say: a level that may get the column from
- * something else, or has a table the catalog does not know, hides the levels around it.
- */
-async function readPlaces(
-  columns: readonly (readonly Place[])[],
-  catalog: CatalogColumns
-): Promise<readonly (Place | undefined)[]> {
-  /** By innermost level, then by column name: one reference for each place. */
-  const asked = new Map<CandidateScope, Map<string, readonly ColumnReference[]>>();
-  const references = columns.map((places) => {
-    const [first] = places;
-    if (!first || places.length === 1) {
-      return [];
-    }
-    const byName = asked.get(first.tables) ?? new Map<string, readonly ColumnReference[]>();
-    asked.set(first.tables, byName);
-    const found = byName.get(first.name) ?? places.map(({ name, tables }) => ({ column: name, scopes: [tables] }));
-    byName.set(first.name, found);
-    return found;
-  });
-  const all = [...asked.values()].flatMap((byName) => [...byName.values()].flat());
-  const owners = await catalog.resolve(all);
-  const known = await catalog.tables(
-    all.flatMap((reference) => ('scopes' in reference ? reference.scopes : [])).flatMap(({ tables }) => tables)
-  );
-  return columns.map((places, column) => {
-    // Nothing was asked about a column that only one level can have.
-    for (const [index, reference] of (references[column] ?? []).entries()) {
-      const place = places[index];
-      if (!place || (owners.get(reference)?.length ?? 0) > 0) {
-        return place;
-      }
-      if (place.tables.opaque || !place.tables.tables.every((table) => known.has(table))) {
-        break;
-      }
-    }
-    return places[0];
-  });
-}
-
-/**
- * Places the columns of `stmt`. A column without a qualifier in a FROM of several items has the alias of the join that
- * covers them all, else the item the qualifiers written before that name at that level agree on, or none. A star, and a
- * column that no FROM of the statement places, are absent.
- */
-async function placeNodes(stmt: AstNode, catalog: CatalogColumns): Promise<Placed> {
-  const fields: JsonObject[] = [];
-  const candidates: (readonly Place[])[] = [];
-  const depths = new Map<object, number>();
-  visitNodes(stmt, (node, level) => {
-    depths.set(node.fields, level.scopes.length);
-    if (node.is('ColumnRef')) {
-      fields.push(node.fields);
-      candidates.push(placesAt(node, level));
-    }
-  });
-  const places = await readPlaces(candidates, catalog);
-  /** By level, then by column name: the positions of the FROM items that have the column. */
-  const items = new Map<object, Map<string, Set<number>>>();
-  for (const place of places) {
-    if (place?.item !== undefined) {
-      const byName = items.get(place.level) ?? new Map<string, Set<number>>();
-      items.set(place.level, byName);
-      byName.set(place.name, (byName.get(place.name) ?? new Set()).add(place.item));
-    }
-  }
-  const columns = new Map<object, Column>();
-  for (const [index, ref] of fields.entries()) {
-    const place = places[index];
-    if (place) {
-      const { depth, level, item, name } = place;
-      const [only, ...others] = items.get(level)?.get(name) ?? [];
-      columns.set(ref, { depth, item: item ?? (others.length === 0 ? only : undefined), name });
-    }
-  }
-  return { columns, depths };
-}
-
 /**
  * Numbers parse trees so that two get one number when they differ only in locations, in their parameters, in a
- * `pg_catalog` before a function or type name, and in how they spell a column that `placeNodes` reads as one. A tree
- * that holds a subquery numbers the levels opened inside it from the tree, so that a copy written in a deeper level
- * gets the same number. The text a number stands for names the numbers of the children, not their subtrees, so
- * numbering a long chain of operators stays linear.
+ * `pg_catalog` before a function or type name, and in what is written before the name of a placed column. The text a
+ * number stands for names the numbers of the children, not their subtrees, so numbering a long chain of operators stays
+ * linear.
  */
-class Fingerprints {
+class Shapes {
   private readonly ids = new Map<string, number>();
-  /** The numbers of trees that hold no subquery. */
   private readonly known = new Map<object, number>();
-  /** By the number of levels around a tree that holds a subquery: the numbers of it and of the trees under it. */
-  private readonly knownFrom = new Map<number, Map<object, number>>();
-  private readonly selects = new Map<object, number>();
-  private readonly placed: Placed;
+  private readonly columns: Placed['columns'];
 
-  constructor(placed: Placed) {
-    this.placed = placed;
+  constructor(columns: Placed['columns']) {
+    this.columns = columns;
   }
 
   of(node: AstNode): number {
-    const base = this.subqueries(node.fields) > 0 ? this.placed.depths.get(node.fields) : undefined;
-    return this.tree({ [node.type]: node.fields }, base);
+    return this.tree({ [node.type]: node.fields });
   }
 
-  /** The number of SelectStmts under `tree`, which the copies of an expression share. */
-  subqueries(tree: object): number {
-    let count = this.selects.get(tree);
-    if (count === undefined) {
-      count = 0;
-      for (const [key, value] of Object.entries(tree)) {
-        if (Array.isArray(value) || isJsonObject(value)) {
-          count += this.subqueries(value) + (key === 'SelectStmt' ? 1 : 0);
-        }
-      }
-      this.selects.set(tree, count);
-    }
-    return count;
-  }
-
-  private tree(tree: object, base: number | undefined): number {
-    const known = base === undefined ? this.known : this.knownAt(base);
-    let id = known.get(tree);
+  private tree(tree: object): number {
+    let id = this.known.get(tree);
     if (id === undefined) {
-      const column = this.placed.columns.get(tree);
-      const text = column ? columnText(column, base) : this.textOf(tree, base);
+      const column = this.columns.get(tree);
+      const text = column ? `column ${JSON.stringify(column.name)}` : this.textOf(tree);
       id = this.ids.get(text) ?? this.ids.size;
       this.ids.set(text, id);
-      known.set(tree, id);
+      this.known.set(tree, id);
     }
     return id;
   }
 
-  private knownAt(base: number): Map<object, number> {
-    const known = this.knownFrom.get(base) ?? new Map<object, number>();
-    this.knownFrom.set(base, known);
-    return known;
-  }
-
   /** Loops, because the callbacks of `map` would add stack frames at every level of a deep tree. */
-  private textOf(tree: object, base: number | undefined): string {
+  private textOf(tree: object): string {
     const parts: string[] = [];
     if (Array.isArray(tree)) {
       for (const item of tree) {
-        parts.push(this.part(item, base));
+        parts.push(this.part(item));
       }
       return `[${parts.join(',')}]`;
     }
     for (const [key, value] of Object.entries(tree)) {
       if (key === 'ParamRef') {
         parts.push(key);
-      } else if (key === 'funcname' || key === 'names') {
-        const owner = AstNode.from({ [key === 'names' ? 'TypeName' : 'FuncCall']: tree });
-        parts.push(`${key}:${this.part((owner && builtInName(owner, key)) ?? value, base)}`);
+      } else if ((key === 'funcname' || key === 'names') && Array.isArray(value)) {
+        const names = value.flatMap((item) => AstNode.from(item)?.string('sval') ?? []);
+        parts.push(`${key}:${this.part(builtInNameOf(names) ?? value)}`);
       } else if (!LOCATION_FIELD.test(key)) {
-        parts.push(`${key}:${this.part(value, base)}`);
+        parts.push(`${key}:${this.part(value)}`);
       }
     }
     return parts.join(',');
   }
 
-  private part(value: unknown, base: number | undefined): string {
-    return Array.isArray(value) || isJsonObject(value) ? `#${this.tree(value, base)}` : JSON.stringify(value);
+  private part(value: unknown): string {
+    return Array.isArray(value) || isJsonObject(value) ? `#${this.tree(value)}` : JSON.stringify(value);
   }
 }
 
-/** `base` is the number of levels around the numbered tree; a level from there on is one opened inside it. */
-function columnText({ depth, item, name }: Column, base: number | undefined): string {
-  const inside = base !== undefined && depth >= base;
-  return `column ${JSON.stringify([inside, inside ? depth - base : depth, item, name])}`;
+/** The placed columns and the parameter locations under a node, each in the order of its fields. */
+interface Leaves {
+  readonly columns: Column[];
+  readonly locations: number[];
+}
+
+function noLeaves(): Leaves {
+  return { columns: [], locations: [] };
+}
+
+function leavesOf(node: AstNode, placed: Placed['columns'], found = noLeaves()): Leaves {
+  const column = placed.get(node.fields);
+  if (column) {
+    found.columns.push(column);
+  } else if (node.is('ParamRef')) {
+    found.locations.push(node.number('location') ?? 0);
+  } else {
+    for (const child of node.children()) {
+      leavesOf(child, placed, found);
+    }
+  }
+  return found;
+}
+
+/**
+ * What tells apart the columns of two expressions of one shape. A level opened inside the expression counts from it, so
+ * that a copy written in a deeper level matches.
+ */
+function columnsKey({ columns }: Leaves, levels: number | undefined): string {
+  return JSON.stringify(
+    columns.map(({ depth, item, name }) => {
+      const inside = levels !== undefined && depth >= levels;
+      return [inside, inside ? depth - levels : depth, item, name];
+    })
+  );
 }
 
 /** Groups of locations: linking two joins their groups. */
@@ -223,18 +133,6 @@ class Links {
   }
 }
 
-/** Adds the locations of the parameters under `node` to `found`, in the order of its fields. */
-function parameterLocations(node: AstNode, found: number[] = []): number[] {
-  if (node.is('ParamRef')) {
-    found.push(node.number('location') ?? 0);
-  } else {
-    for (const child of node.children()) {
-      parameterLocations(child, found);
-    }
-  }
-  return found;
-}
-
 function isParameter(node: AstNode | undefined): boolean {
   return node?.is('TypeCast') ? isParameter(node.node('arg')) : node?.is('ParamRef') === true;
 }
@@ -252,7 +150,7 @@ function groupingItems(items: readonly AstNode[]): AstNode[] {
 
 /** A parameter on its own takes its type from no expression, and it would equal every other parameter. */
 function isKey(node: AstNode): boolean {
-  return !isParameter(node) && parameterLocations(node).length > 0;
+  return !isParameter(node) && leavesOf(node, new Map()).locations.length > 0;
 }
 
 function sortedExpressions(sorts: readonly AstNode[]): AstNode[] {
@@ -285,8 +183,8 @@ function clausesOf(select: AstNode): AstNode[] {
   ];
 }
 
-/** Keys by the number of subqueries each holds, then by fingerprint, to the locations of their parameters. */
-type Keys = Map<number, Map<number, readonly number[]>>;
+/** Keys by shape, then by columns, to the locations of their parameters. */
+type Keys = Map<number, Map<string, readonly number[]>>;
 
 /**
  * From the location of a parameter to the location of its first copy, for the parameters of the expressions a query
@@ -295,16 +193,21 @@ type Keys = Map<number, Map<number, readonly number[]>>;
  * copies need one number. A parameter that is a first copy, or that has no copy, is absent.
  */
 export async function repeatedParameters(stmt: AstNode, catalog: CatalogColumns): Promise<ReadonlyMap<number, number>> {
-  const fingerprints = new Fingerprints(await placeNodes(stmt, catalog));
+  const { columns, depths } = await placeNodes(stmt, catalog);
+  const shapes = new Shapes(columns);
   const links = new Links();
   /** Links the parameters of `node`, one by one, with those of the key it repeats; false when it repeats none. */
   const linkRepeat = (keys: Keys, node: AstNode): boolean => {
-    // Numbering a tree that holds subqueries reads all of it again for its depth, so only a possible copy is numbered.
-    const locations = keys.get(fingerprints.subqueries(node.fields))?.get(fingerprints.of(node));
+    const sameShape = keys.get(shapes.of(node));
+    if (!sameShape) {
+      return false;
+    }
+    const leaves = leavesOf(node, columns);
+    const locations = sameShape.get(columnsKey(leaves, depths.get(node.fields)));
     if (!locations) {
       return false;
     }
-    for (const [index, location] of parameterLocations(node).entries()) {
+    for (const [index, location] of leaves.locations.entries()) {
       links.add(locations[index] ?? location, location);
     }
     return true;
@@ -313,9 +216,10 @@ export async function repeatedParameters(stmt: AstNode, catalog: CatalogColumns)
   const addKeys = (found: Keys, keys: readonly AstNode[]): void => {
     for (const key of keys) {
       if (!linkRepeat(found, key)) {
-        const count = fingerprints.subqueries(key.fields);
-        const same = found.get(count) ?? new Map<number, readonly number[]>();
-        found.set(count, same.set(fingerprints.of(key), parameterLocations(key)));
+        const shape = shapes.of(key);
+        const leaves = leavesOf(key, columns);
+        const sameShape = found.get(shape) ?? new Map<string, readonly number[]>();
+        found.set(shape, sameShape.set(columnsKey(leaves, depths.get(key.fields)), leaves.locations));
       }
     }
   };
@@ -329,7 +233,7 @@ export async function repeatedParameters(stmt: AstNode, catalog: CatalogColumns)
     if (node.is('SelectStmt')) {
       const keys = keysOf(node);
       if (keys.length > 0) {
-        const found: Keys = new Map([...repeatable].map(([count, same]) => [count, new Map(same)]));
+        const found: Keys = new Map([...repeatable].map(([shape, same]) => [shape, new Map(same)]));
         addKeys(found, keys);
         inClauses = found;
         for (const clause of clausesOf(node)) {

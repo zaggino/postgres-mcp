@@ -73,6 +73,9 @@ interface Position {
 /** A guessed number as bound, bare or quoted and without a cast; `44` inside a column's value does not count. */
 const GUESSED_NUMBER = /(?<![\d{-])'?44'?(?![\d}:'-])/u;
 
+/** Postgres cannot type the parameter added to `max(day)`, so this is the one guess a mixed position may hold. */
+const DAY_ADDEND_GUESS = /max\(day\) \+ '?44'?/u;
+
 /** Conditions with a parameter that Postgres cannot type by itself; `?` marks a parameter. */
 const UNTYPEABLE: readonly string[] = [
   '? IS NULL',
@@ -139,8 +142,7 @@ function mixedPositions(): Position[] {
   const addends = addendGroups().flatMap((group) =>
     TYPEABLE.map((companion) => ({
       ...beside(group.join(' AND '), companion),
-      // Postgres cannot type the parameter added to `max(day)`.
-      unguessed: group.every((addend) => !addend.startsWith('max(day)')),
+      unguessed: true,
     }))
   );
   return [...single, ...addends];
@@ -212,9 +214,12 @@ function repeatingQueries({ from, first, copy }: Copies, having: string, where: 
 function subqueryCopies({ from, qualifier, first, copy }: Copies): string[] {
   // A bare column of the copy is the outer one only when the subquery reads a table without it.
   const inner = qualifier ? 'bind_shapes AS i' : 'bind_types';
+  const grouped = `SELECT count(*) FROM ${from} GROUP BY ${first} HAVING EXISTS`;
   return [
     `SELECT (SELECT ${copy}) FROM ${from} GROUP BY ${first}`,
-    `SELECT count(*) FROM ${from} GROUP BY ${first} HAVING EXISTS (SELECT 1 FROM ${inner} WHERE ${copy} IS NOT NULL)`,
+    `${grouped} (SELECT 1 FROM ${inner} WHERE ${copy} IS NOT NULL)`,
+    `${grouped} (SELECT 1 FROM (SELECT c_text FROM bind_types) AS d WHERE ${copy} IS NOT NULL)`,
+    `WITH c AS (SELECT 1 AS x) ${grouped} (SELECT 1 FROM c WHERE ${copy} IS NOT NULL)`,
   ];
 }
 
@@ -286,7 +291,7 @@ async function explainFailures(mode: string, driver: SqlExecutor, positions: rea
       // Two copies with guessed values pass EXPLAIN, because the guesses are equal.
       if (
         (inferred && bound.split('::"pg_catalog".').length !== query.split('$').length) ||
-        (unguessed && GUESSED_NUMBER.test(bound))
+        (unguessed && GUESSED_NUMBER.test(bound.replace(DAY_ADDEND_GUESS, '')))
       ) {
         failures.push(`${mode} ${label}: guessed a value in ${bound}`);
       }

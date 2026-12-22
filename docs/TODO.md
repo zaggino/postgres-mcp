@@ -110,3 +110,7 @@ The walk in `src/sql/column-collector.ts` has no scope for the target table of a
 ## 2026-12-22 · Minor · Refactor · A type on its own is read as a column with no statistics
 
 `PROFILE_QUERY` in `src/sql/column-profile.ts` takes either a type oid or a column, by which of its placeholders are NULL, and `ColumnProfiles.ofType` returns a `ColumnProfile` whose statistics are always null. Split it: add `atttypid` to the columns `src/sql/catalog-columns.ts` reads, look a type up by oid alone as a `TypeProfile`, and make `ColumnProfile` that plus the `pg_stats` row. The compiler then shows that no statistics reach the value of an inferred type. It costs one more cached query per distinct type.
+
+## 2026-12-22 · Minor · Bug · Rare mixed or repeated expressions still leave untyped parameters guessed
+
+`inferTypes` (`src/sql/type-inference.ts`) finds no common stand-in when one query adds unknowns to a number column, a date and an interval (`max(n) + $1`, `max(day) + $2`, `age(x) + $3`), since a date refuses NULL, an interval refuses a number and a number refuses an interval. `repeatedParameters` (`src/sql/repeated-expressions.ts`) does not link a copy with an outer column inside a subquery that reads a function, nor one whose column is qualified with the alias of `JOIN ... USING (...) AS x`, which `scopeOf` (`src/sql/query-scope.ts`) does not read.

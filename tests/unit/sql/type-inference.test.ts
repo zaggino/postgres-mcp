@@ -175,11 +175,66 @@ test.each([
   await expect(askedText(sql, { s: ['created', 'n', 'k'], u: ['k'] })).resolves.toBe(asked);
 });
 
-/** A query over `s` that selects and groups by `round(n, $i)` inside `levels` subqueries over `u`, each written `uses` times. */
-function nestedCopies(levels: number, uses: number): { readonly written: string; readonly linked: string } {
-  let expression = 'round(n, ?)';
+/** `head`, then an outer column grouped by and copied into the subquery `inner`, with the two parameter numbers. */
+function outerCopy(head: string, inner: string, copy: '$1' | '$2'): string {
+  return `${head} GROUP BY to_char(created, $1) HAVING EXISTS (SELECT 1 ${inner} WHERE to_char(created, ${copy}) IS NOT NULL)`;
+}
+
+test.each([
+  ['a derived table', 'SELECT count(*) FROM (SELECT created FROM s) AS d', 'FROM u'],
+  ['a CTE', 'WITH c AS (SELECT created FROM s) SELECT count(*) FROM c', 'FROM u'],
+  ['two tables the catalog does not know', 'SELECT count(*) FROM x, y', 'FROM u'],
+  [
+    'a column of the outer query, past a derived table that does not list it',
+    'SELECT count(*) FROM s',
+    'FROM (SELECT k FROM u) AS d',
+  ],
+  [
+    'a column of the outer query, past a CTE that does not list it',
+    'WITH c AS (SELECT 1 AS x) SELECT count(*) FROM s',
+    'FROM c',
+  ],
+  [
+    'a column of the outer query, past column aliases that rename it',
+    'SELECT count(*) FROM s',
+    'FROM (SELECT 1 AS created) AS d(x)',
+  ],
+])('an outer column copied into a subquery shares the number: %s', async (_what, head, inner) => {
+  await expect(askedText(outerCopy(head, inner, '$2'), { s: ['created'], u: ['k'] })).resolves.toBe(
+    outerCopy(head, inner, '$1')
+  );
+});
+
+test('`s.t` reaches the outer table past an inner item with the alias `t`', async () => {
+  const sql = (copy: string) =>
+    `SELECT to_char(created, $1) FROM s GROUP BY 1 HAVING EXISTS (SELECT 1 FROM u AS s WHERE to_char(public.s.created, ${copy}) IS NOT NULL)`;
+
+  await expect(askedText(sql('$2'), { s: ['created'], u: ['k'] })).resolves.toBe(sql('$1'));
+});
+
+test.each([
+  ['casts to types of different schemas', 'SELECT round(n, $1)::text FROM s GROUP BY round(n, $2)::other.text'],
+  [
+    'columns of two join aliases',
+    'SELECT to_char(j.x, $1) FROM (a JOIN b ON true) AS j, (c JOIN d ON true) AS k GROUP BY to_char(k.x, $2)',
+  ],
+  [
+    'an outer column and one that unknown tables of the subquery may have',
+    'SELECT to_char(created, $1) FROM s GROUP BY 1 HAVING EXISTS (SELECT 1 FROM x, y WHERE to_char(created, $2) IS NOT NULL)',
+  ],
+  [
+    'an outer column and one that the SEARCH clause of a CTE adds',
+    'WITH RECURSIVE c AS (SELECT 1 AS x UNION ALL SELECT x + 1 FROM c) SEARCH DEPTH FIRST BY x SET created SELECT to_char(created, $1) FROM s GROUP BY 1 HAVING EXISTS (SELECT 1 FROM c WHERE to_char(created, $2) IS NOT NULL)',
+  ],
+])('%s keep their own parameter numbers', async (_what, sql) => {
+  await expect(askedText(sql, { s: ['created', 'n'] })).resolves.toBe(sql);
+});
+
+/** A query over `s` that selects and groups by `calls` of `round(n, $i)` inside `levels` subqueries over `u`. */
+function nestedCopies(levels: number, calls: number): { readonly written: string; readonly linked: string } {
+  let expression = `ARRAY[${Array.from<string>({ length: calls }).fill('round(n, ?)').join(', ')}]`;
   for (let level = 0; level < levels; level += 1) {
-    expression = `(SELECT ${Array.from<string>({ length: uses }).fill(expression).join(' + ')} FROM u)`;
+    expression = `(SELECT ${expression} FROM u)`;
   }
   const parameters = expression.split('?').length - 1;
   const numbered = (first: number): string =>
@@ -193,11 +248,9 @@ function nestedCopies(levels: number, uses: number): { readonly written: string;
   };
 }
 
-test.each([
-  ['200 nested subqueries', 200, 1],
-  ['a subquery used twice at each of 12 levels', 12, 2],
-])('a GROUP BY with %s is bound instead of blocking the server', async (_what, levels, uses) => {
-  const { written, linked } = nestedCopies(levels, uses);
+// Deep and wide, so that numbering a tree again at each node of it times out.
+test('a GROUP BY with 200 nested subqueries around 4000 calls is bound instead of blocking the server', async () => {
+  const { written, linked } = nestedCopies(200, 4000);
 
   await expect(askedText(written, { s: ['n'], u: ['k'] })).resolves.toBe(linked);
 });

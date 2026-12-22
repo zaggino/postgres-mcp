@@ -414,6 +414,10 @@ function compared(use: ComparisonUse): UseRule {
   );
 }
 
+const SHIFT_VALUE: UseRule = typed(
+  underCast((profile) => (shiftsByInterval(profile) ? SAMPLE_INTERVAL : SAMPLE_NUMBER))
+);
+
 const USE_VALUES: Readonly<Record<ParameterUseKind, UseRule>> = {
   equality: typed(compared('equality')),
   range: typed(compared('range')),
@@ -427,7 +431,8 @@ const USE_VALUES: Readonly<Record<ParameterUseKind, UseRule>> = {
   array: ownValue((profile, parameter) => (profile ? arrayValue(profile, parameter) : literal(EMPTY_ARRAY))),
   path: ownValue(() => literal(EMPTY_ARRAY)),
   pattern: ownValue(() => SAMPLE_PATTERN),
-  shift: typed(underCast((profile) => (shiftsByInterval(profile) ? SAMPLE_INTERVAL : SAMPLE_NUMBER))),
+  shift: SHIFT_VALUE,
+  pairedShift: SHIFT_VALUE,
   // Postgres has no integer offset for a date frame.
   distance: typed(
     underCast((profile) => (profile && differsByInterval(profile.typeName) ? SAMPLE_INTERVAL : SAMPLE_NUMBER))

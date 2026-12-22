@@ -14,21 +14,24 @@ type Unit = readonly Occurrence[];
 
 type Outcome = { readonly oids: readonly number[] } | { readonly refusal: string };
 
+const INTERVAL = "'1 day'::interval";
+
+/** What a stand-in writes for an addend: its value, or a text. */
+type Written = 'value' | 'NULL' | typeof INTERVAL;
+
 /** An operand of `+`, `-` or a RANGE offset, beside which a NULL can leave the operator ambiguous. */
-function isAddend({ parameter }: Occurrence): boolean {
-  return parameter.use === 'shift' || parameter.use === 'distance';
+function isAddend({ parameter: { use } }: Occurrence): boolean {
+  return use === 'shift' || use === 'pairedShift' || use === 'distance';
 }
 
-/**
- * Writes an addend beside another parameter as its value, any other addend as `addend` and the rest as NULL. Such a pair
- * takes no NULL, which Postgres finds ambiguous, while another addend of the query may take no number.
- */
-function keepingPairs(addend: string): Replacement {
+/** Writes an addend beside another parameter as `paired`, any other addend as `other` and the rest as NULL. */
+function standInWriting([paired, other]: readonly [Written, Written]): Replacement {
   return (occurrence) => {
-    if (occurrence.parameter.besideParameter) {
-      return occurrence.value;
+    if (!isAddend(occurrence)) {
+      return 'NULL';
     }
-    return isAddend(occurrence) ? addend : 'NULL';
+    const written = occurrence.parameter.use === 'pairedShift' ? paired : other;
+    return written === 'value' ? occurrence.value : written;
   };
 }
 
@@ -95,18 +98,19 @@ export async function inferTypes(
   /** A way to write the unasked occurrences with which Postgres accepts the statement. */
   const findStandIn = async (): Promise<Replacement | undefined> => {
     const unasked = units.flat();
-    // With a pair, NULL everywhere is never accepted, and `keepingPairs('NULL')` covers the NULL for every other one.
-    const standIns: Replacement[] = unasked.some(({ parameter }) => parameter.besideParameter)
-      ? [keepingPairs('NULL'), keepingPairs("'1 day'::interval")]
-      : [() => 'NULL'];
+    // A NULL leaves a pair of parameters ambiguous, so a pair keeps its values while another addend of the query may
+    // take no number. With a pair, NULL everywhere is never accepted.
+    const written: (readonly [Written, Written])[] = unasked.some(({ parameter }) => parameter.use === 'pairedShift')
+      ? [
+          ['value', 'NULL'],
+          ['value', INTERVAL],
+        ]
+      : [['NULL', 'NULL']];
     if (unasked.some(isAddend)) {
-      standIns.push(
-        (occurrence) => (isAddend(occurrence) ? occurrence.value : 'NULL'),
-        // A NULL leaves `date + NULL` ambiguous and a guessed number cannot be added to an interval.
-        (occurrence) => (isAddend(occurrence) ? "'1 day'::interval" : 'NULL')
-      );
+      // A NULL leaves `date + NULL` ambiguous and a guessed number cannot be added to an interval.
+      written.push(['value', 'value'], [INTERVAL, INTERVAL]);
     }
-    for (const standIn of standIns) {
+    for (const standIn of written.map(standInWriting)) {
       if (await ask([], standIn)) {
         return standIn;
       }

@@ -42,6 +42,8 @@ export type ParameterUseKind =
   | 'element'
   /** Added or subtracted. */
   | 'shift'
+  /** Added to or subtracted from another parameter, neither with a cast. */
+  | 'pairedShift'
   /** The offset of a RANGE frame, a distance in the ORDER BY column. */
   | 'distance'
   /** Has an interval or the current timestamp added or subtracted, or is converted by `AT TIME ZONE`. */
@@ -94,8 +96,6 @@ export interface ParameterUse {
   readonly cast?: SqlType;
   /** Set when the innermost cast around the parameter is the typed-literal form (`interval $1`). */
   readonly typedLiteral?: boolean;
-  /** Set on an operand of `+` or `-` whose other operand is a parameter without a cast. */
-  readonly besideParameter?: boolean;
 }
 
 /** The parameter an operand is. */
@@ -117,7 +117,6 @@ interface Side {
 interface FoundParameter extends Operand {
   readonly use: ParameterUseKind;
   readonly column: ComparedColumn | undefined;
-  readonly besideParameter?: boolean;
 }
 
 const COMPARISON_USES: ReadonlyMap<string, ParameterUseKind> = new Map([
@@ -221,6 +220,9 @@ function operandUses(
   if (name !== '+' && name !== '-') {
     return [use, use];
   }
+  if (isUncastParameter(left) && isUncastParameter(right)) {
+    return ['pairedShift', 'pairedShift'];
+  }
   // What a column is subtracted from is a value like the column's.
   const fromColumn = name === '-' && parameterIn(left) !== undefined && right?.is('ColumnRef') === true;
   let leftUse: ParameterUseKind = fromColumn ? 'equality' : 'shift';
@@ -263,6 +265,11 @@ function parameterIn(node: AstNode | undefined): Operand | undefined {
   return node?.is('ParamRef') ? { location: node.number('location') ?? 0, cast: undefined } : undefined;
 }
 
+function isUncastParameter(node: AstNode | undefined): boolean {
+  const parameter = parameterIn(node);
+  return parameter !== undefined && parameter.cast === undefined;
+}
+
 /** The two operands of a `-`, except a parameter an instant is taken from, which is an instant itself. */
 function differenceIn(node: AstNode | undefined): readonly [AstNode, AstNode] | undefined {
   if (!node?.is('A_Expr') || node.string('kind') !== 'AEXPR_OP' || node.strings('name').at(-1) !== '-') {
@@ -284,10 +291,7 @@ function uncastString(node: AstNode | undefined): AstNode | undefined {
 
 /** Whether no value branch has a type: each is NULL or a parameter without a cast. */
 function allUntyped(branches: readonly AstNode[]): boolean {
-  return branches.every((node) => {
-    const parameter = parameterIn(node);
-    return isNull(node) || (parameter !== undefined && parameter.cast === undefined);
-  });
+  return branches.every((node) => isNull(node) || isUncastParameter(node));
 }
 
 /**
@@ -566,13 +570,7 @@ export class ParameterUses {
     }
     // A column cast to a string still gives its values, written as text.
     const column = columnIn(other) ?? columnIn(uncastString(other));
-    const neighbour = operand.use === 'shift' ? parameterIn(other) : undefined;
-    this.add(
-      parameter,
-      { ...operand, besideParameter: neighbour !== undefined && neighbour.cast === undefined },
-      column && this.comparedColumn(column, level),
-      typeOf(other)
-    );
+    this.add(parameter, operand, column && this.comparedColumn(column, level), typeOf(other));
   }
 
   private comparedColumn(column: AstNode, level: Level): ComparedColumn | undefined {
@@ -594,7 +592,7 @@ export class ParameterUses {
    */
   private add(
     parameter: Operand | undefined,
-    { use, elementCast, besideParameter }: Pick<Side, 'use' | 'elementCast'> & Pick<FoundParameter, 'besideParameter'>,
+    { use, elementCast }: Pick<Side, 'use' | 'elementCast'>,
     compared: ComparedColumn | undefined,
     cast: ParameterUse['cast']
   ): void {
@@ -607,7 +605,6 @@ export class ParameterUses {
       ...(parameter.typedLiteral && { typedLiteral: true }),
       use,
       column: compared,
-      ...(besideParameter && { besideParameter }),
     });
   }
 }
@@ -631,7 +628,7 @@ function placedColumn(
 
 /** A found parameter as reported, its column carrying the table it is placed in. */
 export function parameterUse(
-  { location, use, column, cast, typedLiteral, besideParameter }: FoundParameter,
+  { location, use, column, cast, typedLiteral }: FoundParameter,
   owners: ReadonlyMap<ColumnReference, readonly string[]>
 ): ParameterUse {
   const placed = column && placedColumn(column, owners);
@@ -643,6 +640,5 @@ export function parameterUse(
     ...(placed && { column: placed }),
     ...(type && { cast: type }),
     ...(typedLiteral && { typedLiteral }),
-    ...(besideParameter && { besideParameter }),
   };
 }

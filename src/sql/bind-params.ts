@@ -73,7 +73,7 @@ export class SqlBindParams {
     if (untyped.length === 0) {
       return values;
     }
-    const copies = repeatedParameters(stmt);
+    const copies = await repeatedParameters(stmt, this.catalogColumns);
     // Each occurrence has its own number, since one `$n` can stand where two types are needed. The copies of a
     // parameter in a repeated expression share one.
     const units = [

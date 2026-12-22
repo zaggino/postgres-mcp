@@ -210,17 +210,16 @@ function repeatingQueries({ from, first, copy }: Copies, having: string, where: 
 
 /** Queries that write the copy in a subquery, which Postgres accepts from 19. */
 function subqueryCopies({ from, qualifier, first, copy }: Copies): string[] {
+  // A bare column of the copy is the outer one only when the subquery reads a table without it.
+  const inner = qualifier ? 'bind_shapes AS i' : 'bind_types';
   return [
     `SELECT (SELECT ${copy}) FROM ${from} GROUP BY ${first}`,
-    // The FROM of this subquery would take a bare column.
-    ...(qualifier
-      ? [
-          `SELECT count(*) FROM ${from} GROUP BY ${first}
-             HAVING EXISTS (SELECT 1 FROM bind_shapes AS i WHERE ${copy} IS NOT NULL)`,
-        ]
-      : []),
+    `SELECT count(*) FROM ${from} GROUP BY ${first} HAVING EXISTS (SELECT 1 FROM ${inner} WHERE ${copy} IS NOT NULL)`,
   ];
 }
+
+/** A repeated subquery copied into deeper ones, which Postgres accepts from 19. */
+const NESTED_COPY = '(SELECT max(c_text) FROM bind_types WHERE length(c_text) > round(n, ?))';
 
 /** Aggregates whose ORDER BY has to repeat an argument of theirs, parameter numbers included. */
 const DISTINCT_AGGREGATES: readonly string[] = [
@@ -234,6 +233,7 @@ function repeatedPositions(major: number): Position[] {
       ...repeatingQueries(copies, '', ''),
       ...(major >= 19 ? subqueryCopies(copies) : []),
     ]),
+    ...(major >= 19 ? [`SELECT (SELECT ${NESTED_COPY}) FROM bind_shapes GROUP BY ${NESTED_COPY}`] : []),
     ...DISTINCT_AGGREGATES.map((aggregate) => `SELECT ${aggregate} FROM bind_shapes`),
   ];
   const mixed = spelledCopies().flatMap((copies) =>

@@ -64,8 +64,8 @@ test.each([
 });
 
 /** The text Postgres is asked about for the types of the parameters of `query`. */
-async function askedText(query: string): Promise<string | undefined> {
-  const executor = catalogExecutor({}, () => [], { parameterTypes: () => Promise.resolve([]) });
+async function askedText(query: string, catalog: Record<string, string[]> = {}): Promise<string | undefined> {
+  const executor = catalogExecutor(catalog, () => [], { parameterTypes: () => Promise.resolve([]) });
   await bindParams(executor).replaceParameters(query);
   return executor.parameterTypes.mock.calls[0]?.[0];
 }
@@ -148,6 +148,58 @@ test.each([
   ],
 ])('%s', async (_what, sql, asked) => {
   await expect(askedText(sql)).resolves.toBe(asked);
+});
+
+test.each([
+  [
+    'an unqualified outer column in a subquery with its own FROM shares the number',
+    'SELECT count(*) FROM s GROUP BY to_char(created, $1) HAVING EXISTS (SELECT 1 FROM u WHERE to_char(created, $2) IS NOT NULL)',
+    'SELECT count(*) FROM s GROUP BY to_char(created, $1) HAVING EXISTS (SELECT 1 FROM u WHERE to_char(created, $1) IS NOT NULL)',
+  ],
+  [
+    'a repeated subquery copied into deeper ones shares the number',
+    'SELECT (SELECT (SELECT max(k) FROM u WHERE length(k) > round(n, $1))) FROM s GROUP BY (SELECT max(k) FROM u WHERE length(k) > round(n, $2))',
+    'SELECT (SELECT (SELECT max(k) FROM u WHERE length(k) > round(n, $1))) FROM s GROUP BY (SELECT max(k) FROM u WHERE length(k) > round(n, $1))',
+  ],
+  [
+    'a column that the subquery and the outer query both have belongs to the subquery',
+    'SELECT round(k, $1) FROM s GROUP BY 1 HAVING EXISTS (SELECT 1 FROM u WHERE round(k, $2) > 0)',
+    'SELECT round(k, $1) FROM s GROUP BY 1 HAVING EXISTS (SELECT 1 FROM u WHERE round(k, $2) > 0)',
+  ],
+  [
+    'a column that a derived table of the subquery may have is not taken for the outer one',
+    'SELECT round(n, $1) FROM s GROUP BY 1 HAVING EXISTS (SELECT 1 FROM (SELECT 1 AS n) AS d WHERE round(n, $2) > 0)',
+    'SELECT round(n, $1) FROM s GROUP BY 1 HAVING EXISTS (SELECT 1 FROM (SELECT 1 AS n) AS d WHERE round(n, $2) > 0)',
+  ],
+])('%s', async (_what, sql, asked) => {
+  await expect(askedText(sql, { s: ['created', 'n', 'k'], u: ['k'] })).resolves.toBe(asked);
+});
+
+/** A query over `s` that selects and groups by `round(n, $i)` inside `levels` subqueries over `u`, each written `uses` times. */
+function nestedCopies(levels: number, uses: number): { readonly written: string; readonly linked: string } {
+  let expression = 'round(n, ?)';
+  for (let level = 0; level < levels; level += 1) {
+    expression = `(SELECT ${Array.from<string>({ length: uses }).fill(expression).join(' + ')} FROM u)`;
+  }
+  const parameters = expression.split('?').length - 1;
+  const numbered = (first: number): string =>
+    expression
+      .split('?')
+      .map((part, index) => (index === 0 ? part : `$${first + index - 1}${part}`))
+      .join('');
+  return {
+    written: `SELECT ${numbered(1)} FROM s GROUP BY ${numbered(parameters + 1)}`,
+    linked: `SELECT ${numbered(1)} FROM s GROUP BY ${numbered(1)}`,
+  };
+}
+
+test.each([
+  ['200 nested subqueries', 200, 1],
+  ['a subquery used twice at each of 12 levels', 12, 2],
+])('a GROUP BY with %s is bound instead of blocking the server', async (_what, levels, uses) => {
+  const { written, linked } = nestedCopies(levels, uses);
+
+  await expect(askedText(written, { s: ['n'], u: ['k'] })).resolves.toBe(linked);
 });
 
 test('a GROUP BY item that is only a parameter links no parameters', async () => {

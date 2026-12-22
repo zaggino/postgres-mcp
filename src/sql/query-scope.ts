@@ -440,10 +440,21 @@ export interface Place {
    * or the `item` of a join alias.
    */
   readonly item: number | undefined;
+  /** The tables of that level, for the catalog to say whether one has the column. */
+  readonly tables: CandidateScope;
+}
+
+const candidateScopes = new WeakMap<Scope, CandidateScope>();
+
+/** The place of the column `name` in the FROM of `scope`, which has one object of `tables` for all its columns. */
+function placeIn(scope: Scope, depth: number, name: string, item: number | undefined): Place {
+  const tables = candidateScopes.get(scope) ?? candidateScope(scope);
+  candidateScopes.set(scope, tables);
+  return { name, depth, level: scope.sources[0] ?? scope, item, tables };
 }
 
 /**
- * `sourceNamed` for `placeAt`, which also reads a join alias, and `s.t` as a FROM item `t` that writes no schema when no
+ * `sourceNamed` for `placesAt`, which also reads a join alias, and `s.t` as a FROM item `t` that writes no schema when no
  * FROM item is written `s.t`. Postgres refuses the latter unless `t` resolves into `s`.
  */
 function itemNamed(
@@ -462,25 +473,29 @@ function itemNamed(
 }
 
 /**
- * The place a ColumnRef reads, by its syntax alone: a column without a qualifier belongs to the innermost level with a
- * FROM. Undefined for a star, and for a column no level can have.
+ * The places a ColumnRef can read, by its syntax: the one its qualifier names, or for a column without a qualifier one
+ * in each level with a FROM, innermost first. None for a star, and for a column no level can have.
  */
-export function placeAt(node: AstNode, { scopes }: Level): Place | undefined {
+export function placesAt(node: AstNode, { scopes }: Level): readonly Place[] {
   const column = columnName(node);
   if (!column) {
-    return undefined;
+    return [];
   }
   const { name, qualifier } = column;
   if (qualifier.length > 0) {
     const named = itemNamed(scopes, qualifier);
-    const level = named && scopes[named.depth]?.sources[0];
-    return level && { name, depth: named.depth, level, item: named.item };
+    const scope = named && scopes[named.depth];
+    return scope ? [placeIn(scope, named.depth, name, named.item)] : [];
   }
-  const depth = scopes.findLastIndex(({ sources }) => sources.length > 0);
-  const { sources = [], joins = [] } = scopes[depth] ?? {};
-  const [level, ...others] = sources;
-  const covering = joins.find(({ start, end }) => start === 0 && end === sources.length);
-  return level && { name, depth, level, item: covering?.item ?? (others.length === 0 ? 0 : undefined) };
+  const places: Place[] = [];
+  for (const [depth, scope] of [...scopes.entries()].toReversed()) {
+    const { sources, joins } = scope;
+    if (sources.length > 0) {
+      const covering = joins.find(({ start, end }) => start === 0 && end === sources.length);
+      places.push(placeIn(scope, depth, name, covering?.item ?? (sources.length === 1 ? 0 : undefined)));
+    }
+  }
+  return places;
 }
 
 /** The reference of a ColumnRef to a table; none for a star or a column of a derived table. */

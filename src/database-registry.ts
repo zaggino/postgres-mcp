@@ -1,4 +1,5 @@
 import { errorMessage, UsageError } from './errors.ts';
+import { IdleTimer } from './idle-timer.ts';
 import { logLine } from './log.ts';
 import * as cell from './sql/cells.ts';
 import type { AccessMode, SqlDriverFactoryOptions } from './sql/driver-factory.ts';
@@ -105,21 +106,13 @@ function globToRegExp(glob: string): RegExp {
   return new RegExp(`^${pattern}$`, 'su');
 }
 
-/**
- * The longest idle time a timer can hold (setTimeout accepts at most 2^31 - 1 ms; larger values would fire at once).
- * It bounds both `IdlePool` here and the HTTP session timer in `src/transports/sessions.ts`.
- */
-export const MAX_IDLE_MINUTES = Math.floor((2 ** 31 - 1) / 60_000);
-
 /** A lazily created pool that closes after it has been idle with no call in flight. */
 class IdlePool {
   readonly #uri: string;
   readonly #poolFactory: PoolFactory;
-  readonly #idleMs: number;
+  /** Held by each call in flight. */
+  readonly #idle: IdleTimer;
   #conn: DbConnPool | null = null;
-  #inFlight = 0;
-  #timer: NodeJS.Timeout | null = null;
-  #deadline: number | null = null;
   /** Set by `retire` while calls are in flight; called when the last one finishes. */
   #onDrained: ((value: undefined) => void) | null = null;
   #lastError: string | null = null;
@@ -127,7 +120,9 @@ class IdlePool {
   constructor(uri: string, poolFactory: PoolFactory, idleMinutes: number) {
     this.#uri = uri;
     this.#poolFactory = poolFactory;
-    this.#idleMs = idleMinutes * 60_000;
+    this.#idle = new IdleTimer(idleMinutes, () => {
+      void this.#closeQuietly();
+    });
   }
 
   get uri(): string {
@@ -146,30 +141,27 @@ class IdlePool {
   }
 
   get secondsLeft(): number | null {
-    return this.#deadline === null ? null : Math.max(0, Math.ceil((this.#deadline - Date.now()) / 1000));
+    return this.#idle.secondsLeft;
   }
 
   async use<T>(fn: (conn: DbConnPool) => Promise<T>): Promise<T> {
     this.#conn ??= new DbConnPool(this.#uri, this.#poolFactory, this.#lastError);
     const conn = this.#conn;
-    this.#inFlight += 1;
-    this.#clearTimer();
+    this.#idle.hold();
     try {
       return await fn(conn);
     } finally {
-      this.#inFlight -= 1;
-      if (this.#inFlight === 0) {
-        if (this.#onDrained) {
-          this.#onDrained(undefined);
-        } else {
-          this.#armTimer();
-        }
+      this.#idle.release();
+      if (this.#onDrained && !this.#idle.busy) {
+        // A retired pool closes at once, so the timer `release` started must not stay pending.
+        this.#idle.clear();
+        this.#onDrained(undefined);
       }
     }
   }
 
   async close(): Promise<void> {
-    this.#clearTimer();
+    this.#idle.clear();
     await this.#detach()?.close();
   }
 
@@ -179,8 +171,8 @@ class IdlePool {
    * the pool out first, as the registry does by removing it from `#pools`.
    */
   async retire(): Promise<void> {
-    this.#clearTimer();
-    if (this.#inFlight > 0) {
+    this.#idle.clear();
+    if (this.#idle.busy) {
       const { promise, resolve } = Promise.withResolvers<undefined>();
       this.#onDrained = resolve;
       await promise;
@@ -205,28 +197,6 @@ class IdlePool {
     } catch (error) {
       logLine(`Error closing idle connection pool: ${errorMessage(error)}`);
     }
-  }
-
-  #clearTimer(): void {
-    if (this.#timer) {
-      clearTimeout(this.#timer);
-    }
-    this.#timer = null;
-    this.#deadline = null;
-  }
-
-  #armTimer(): void {
-    if (this.#idleMs <= 0) {
-      return;
-    }
-    this.#deadline = Date.now() + this.#idleMs;
-    const timer = setTimeout(() => {
-      this.#timer = null;
-      this.#deadline = null;
-      void this.#closeQuietly();
-    }, this.#idleMs);
-    timer.unref();
-    this.#timer = timer;
   }
 }
 

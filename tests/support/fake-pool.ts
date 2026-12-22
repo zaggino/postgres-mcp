@@ -56,6 +56,8 @@ export interface FakePoolOptions {
   hypopgFunctions?: { nspname: string; proname: string }[];
   /** Makes the hypopg call of the session reset fail. */
   failReset?: boolean;
+  /** Holds every session reset until it resolves. */
+  resetGate?: Promise<unknown>;
 }
 
 /** The reset's hypopg call as `resetSession` (`src/sql/session.ts`) renders it; change the two together. */
@@ -107,6 +109,9 @@ export function createFakePool(handler: QueryHandler = () => [noRowsResult], opt
     const isReset =
       recorded.text === DISCARD_ALL || recorded.text === HYPOPG_RESET_FUNCTIONS || HYPOPG_CALL.test(recorded.text);
     (isReset ? resets : queries).push(recorded);
+    if (recorded.text === DISCARD_ALL) {
+      await options.resetGate;
+    }
     return resetAnswer(recorded.text) ?? (await handler(recorded));
   };
   const pool: PoolLike = {

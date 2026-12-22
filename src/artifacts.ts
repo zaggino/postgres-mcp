@@ -272,18 +272,11 @@ export function diffPlanTrees(beforeTree: PlanNode, afterTree: PlanNode): string
 }
 
 export class ExplainPlanArtifact {
-  value: string;
   planTree: PlanNode;
   planningTime: number | null;
   executionTime: number | null;
 
-  constructor(
-    value: string,
-    planTree: PlanNode,
-    planningTime: number | null = null,
-    executionTime: number | null = null
-  ) {
-    this.value = value;
+  constructor(planTree: PlanNode, planningTime: number | null = null, executionTime: number | null = null) {
     this.planTree = planTree;
     this.planningTime = planningTime;
     this.executionTime = executionTime;
@@ -320,7 +313,6 @@ export class ExplainPlanArtifact {
     const executionTime = planData['Execution Time'];
 
     return new ExplainPlanArtifact(
-      JSON.stringify(planData, null, 2),
       planTree,
       typeof planningTime === 'number' ? planningTime : null,
       typeof executionTime === 'number' ? executionTime : null

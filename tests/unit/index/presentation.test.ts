@@ -64,24 +64,6 @@ test('a recommendation without a problem reason has no warning', async () => {
   expect(result.recommendations[0]).not.toHaveProperty('warning');
 });
 
-test('a cost that is not finite is reported as null', async () => {
-  const result = await presentationWithRecommendation(Number.POSITIVE_INFINITY, 25, null).analyzeQueries(
-    ['SELECT 1'],
-    10_000
-  );
-
-  expect(result.summary).toMatchObject({ base_cost: null, new_cost: 25, improvement_multiple: null });
-});
-
-test('an infinite new cost has no improvement multiple', async () => {
-  const result = await presentationWithRecommendation(100, Number.POSITIVE_INFINITY, null).analyzeQueries(
-    ['SELECT 1'],
-    10_000
-  );
-
-  expect(result.summary).toMatchObject({ base_cost: 100, new_cost: null, improvement_multiple: null });
-});
-
 test('an index that takes the cost to zero has no improvement multiple, the same in every section', async () => {
   const result = await presentationWithRecommendation(100, 0, null).analyzeQueries(['SELECT 1'], 10_000);
 

@@ -98,22 +98,6 @@ async function cleanupTestTables(sqlDriver: SqlDriver): Promise<void> {
 const RELATION_NOT_EXIST = /relation.*not exist/u;
 const HYPOPG_INDEX = /using <\d+>btree_/u;
 
-function parsePlan(result: ExplainPlanArtifact): Record<string, unknown> {
-  const parsed: unknown = JSON.parse(result.value);
-  if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
-    throw new Error('Expected the plan to be a JSON object');
-  }
-  return Object.fromEntries(Object.entries(parsed));
-}
-
-function planOf(planData: Record<string, unknown>): Record<string, unknown> {
-  const plan = planData.Plan;
-  if (typeof plan !== 'object' || plan === null || Array.isArray(plan)) {
-    throw new Error('Expected a Plan object');
-  }
-  return Object.fromEntries(Object.entries(plan));
-}
-
 describeWithPostgres('explain plan with a real database', (postgres) => {
   let sqlDriver: SqlDriver;
 
@@ -139,12 +123,9 @@ describeWithPostgres('explain plan with a real database', (postgres) => {
     if (!(result instanceof ExplainPlanArtifact)) {
       return;
     }
-    const planData = parsePlan(result);
-    expect(planData).toHaveProperty('Plan');
-    expect(planOf(planData)).toHaveProperty('Node Type');
     // PostgreSQL may choose different scan types depending on statistics;
     // for small tables, a sequential scan may win over an index scan.
-    expect(['Index Scan', 'Index Only Scan', 'Seq Scan']).toContain(planOf(planData)['Node Type']);
+    expect(['Index Scan', 'Index Only Scan', 'Seq Scan']).toContain(result.planTree.nodeType);
   });
 
   test('explains a query with analyze against a real database', async () => {
@@ -156,12 +137,10 @@ describeWithPostgres('explain plan with a real database', (postgres) => {
     if (!(result instanceof ExplainPlanArtifact)) {
       return;
     }
-    const planData = parsePlan(result);
-    expect(planData).toHaveProperty('Plan');
     // Check for analyze-specific fields
-    expect(planData).toHaveProperty('Execution Time');
-    expect(planOf(planData)).toHaveProperty('Actual Rows');
-    expect(planOf(planData)).toHaveProperty('Actual Total Time');
+    expect(result.executionTime).toBeTypeOf('number');
+    expect(result.planTree.actualRows).toBeTypeOf('number');
+    expect(result.planTree.actualTotalTime).toBeTypeOf('number');
   });
 
   test('explains a join query', async () => {
@@ -178,10 +157,8 @@ describeWithPostgres('explain plan with a real database', (postgres) => {
     if (!(result instanceof ExplainPlanArtifact)) {
       return;
     }
-    const planData = parsePlan(result);
-    expect(planData).toHaveProperty('Plan');
     // Verify this is a join plan
-    expect(planOf(planData)).toHaveProperty('Plans');
+    expect(result.planTree.children).not.toHaveLength(0);
   });
 
   test('explains a query with bind variables', async () => {
@@ -190,10 +167,6 @@ describeWithPostgres('explain plan with a real database', (postgres) => {
     const result = await tool.explain('SELECT * FROM test_customers WHERE id = $1');
 
     expect(result).toBeInstanceOf(ExplainPlanArtifact);
-    if (!(result instanceof ExplainPlanArtifact)) {
-      return;
-    }
-    expect(parsePlan(result)).toBeTypeOf('object');
   });
 
   test('explains a query with LIKE expressions', async () => {
@@ -205,10 +178,8 @@ describeWithPostgres('explain plan with a real database', (postgres) => {
     if (!(result instanceof ExplainPlanArtifact)) {
       return;
     }
-    const planData = parsePlan(result);
-    expect(planData).toHaveProperty('Plan');
     // This should be a sequential scan since there's no index on name
-    expect(planOf(planData)['Node Type']).toBe('Seq Scan');
+    expect(result.planTree.nodeType).toBe('Seq Scan');
   });
 
   test('explains a query with both LIKE and bind variables', async () => {
@@ -217,10 +188,6 @@ describeWithPostgres('explain plan with a real database', (postgres) => {
     const result = await tool.explain('SELECT * FROM test_customers WHERE name LIKE $1');
 
     expect(result).toBeInstanceOf(ExplainPlanArtifact);
-    if (!(result instanceof ExplainPlanArtifact)) {
-      return;
-    }
-    expect(parsePlan(result)).toBeTypeOf('object');
   });
 
   test('returns an error result for an invalid query', async () => {
@@ -229,7 +196,7 @@ describeWithPostgres('explain plan with a real database', (postgres) => {
     const result = await tool.explain('SELECT * FROM nonexistent_table');
 
     expect(result).toBeInstanceOf(ErrorResult);
-    expect(result.value.toLowerCase()).toMatch(RELATION_NOT_EXIST);
+    expect(result.toText().toLowerCase()).toMatch(RELATION_NOT_EXIST);
   });
 
   /** The driver of a read-only tool in unrestricted mode, as the registry builds it. */

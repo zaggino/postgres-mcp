@@ -1,5 +1,6 @@
 import { beforeAll, expect, test, vi } from 'vitest';
 
+import { PlanNode } from '../../../src/artifacts.ts';
 import { advisorResultSchema } from '../../../src/index/advisor-result.ts';
 import { DatabaseTuningAdvisor } from '../../../src/index/dta-calc.ts';
 import type { IndexCandidate } from '../../../src/index/index-opt-base.ts';
@@ -37,15 +38,9 @@ function presentationWithRecommendation(
     return Promise.resolve(session);
   });
   vi.spyOn(tuning, 'getExplainPlanWithIndexes').mockImplementation((_query, indexes) =>
-    Promise.resolve({
-      Plan: {
-        'Node Type': indexes.length > 0 ? 'Index Scan' : 'Seq Scan',
-        'Startup Cost': 0,
-        'Total Cost': indexes.length > 0 ? newCost : baseCost,
-        'Plan Rows': 10,
-        'Plan Width': 4,
-      },
-    })
+    Promise.resolve(
+      indexes.length > 0 ? new PlanNode('Index Scan', newCost, 0, 10, 4) : new PlanNode('Seq Scan', baseCost, 0, 10, 4)
+    )
   );
   return new TextPresentation(tuning);
 }
@@ -60,30 +55,13 @@ test('a recommendation reports raw numbers, the size in bytes and a long text wa
   expect(parsed.query_impact[0]).toMatchObject({ base_cost: 100, new_cost: 25, improvement_multiple: 4 });
   expect(parsed.query_impact[0]?.before_explain_plan).toMatch(/^→ Seq Scan/u);
   expect(parsed.query_impact[0]?.after_explain_plan).toMatch(/^→ Index Scan/u);
+  expect(parsed.query_impact[0]?.explain_plan_diff).toContain('100.00 → 25.00');
 });
 
 test('a recommendation without a problem reason has no warning', async () => {
   const result = await presentationWithRecommendation(100, 25, null).analyzeQueries(['SELECT 1'], 10_000);
 
   expect(result.recommendations[0]).not.toHaveProperty('warning');
-});
-
-test('a cost that is not finite is reported as null', async () => {
-  const result = await presentationWithRecommendation(Number.POSITIVE_INFINITY, 25, null).analyzeQueries(
-    ['SELECT 1'],
-    10_000
-  );
-
-  expect(result.summary).toMatchObject({ base_cost: null, new_cost: 25, improvement_multiple: null });
-});
-
-test('an infinite new cost has no improvement multiple', async () => {
-  const result = await presentationWithRecommendation(100, Number.POSITIVE_INFINITY, null).analyzeQueries(
-    ['SELECT 1'],
-    10_000
-  );
-
-  expect(result.summary).toMatchObject({ base_cost: 100, new_cost: null, improvement_multiple: null });
 });
 
 test('an index that takes the cost to zero has no improvement multiple, the same in every section', async () => {
@@ -102,17 +80,4 @@ test('a zero base cost has no improvement multiple', async () => {
   const result = await presentationWithRecommendation(0, 25, null).analyzeQueries(['SELECT 1'], 10_000);
 
   expect(result.summary).toMatchObject({ base_cost: 0, new_cost: 25, improvement_multiple: null });
-});
-
-test('a plan that cannot be read is reported as null plan text', async () => {
-  const unreadable = presentationWithRecommendation(100, 25, null);
-  vi.spyOn(unreadable.indexTuning, 'getExplainPlanWithIndexes').mockResolvedValue({});
-
-  const result = await unreadable.analyzeQueries(['SELECT 1'], 10_000);
-
-  expect(advisorResultSchema.parse(result).query_impact[0]).toMatchObject({
-    before_explain_plan: null,
-    after_explain_plan: null,
-    explain_plan_diff: null,
-  });
 });

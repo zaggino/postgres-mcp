@@ -314,23 +314,13 @@ describe(SafeSqlDriver, () => {
     ).resolves.toBe(true);
   });
 
-  it('blocks SELECT FOR UPDATE statements', async () => {
+  it('blocks SELECT with a locking clause', async () => {
     await expect(
-      isBlocked(`
-    SELECT id, name
-    FROM users
-    FOR UPDATE
-    `)
-    ).resolves.toBe(true);
-  });
-
-  it('blocks SELECT with explicit locking clauses', async () => {
-    await expect(
-      isBlocked(`
-    SELECT id, name
-    FROM users
-    FOR SHARE NOWAIT
-    `)
+      blockedWith(
+        'Locking clause on select is prohibited',
+        'SELECT id, name FROM users FOR UPDATE',
+        'SELECT id, name FROM users FOR SHARE NOWAIT'
+      )
     ).resolves.toBe(true);
   });
 
@@ -357,10 +347,11 @@ describe(SafeSqlDriver, () => {
 
   it('blocks EXPLAIN ANALYZE', async () => {
     await expect(
-      isBlocked(`
-    EXPLAIN ANALYZE
-    SELECT id, name FROM users
-    `)
+      blockedWith(
+        'EXPLAIN ANALYZE is not supported',
+        'EXPLAIN ANALYZE SELECT id, name FROM users',
+        'EXPLAIN (FORMAT JSON, ANALYZE) SELECT id, name FROM users'
+      )
     ).resolves.toBe(true);
   });
 
@@ -517,7 +508,11 @@ describe(SafeSqlDriver, () => {
       )
     ).resolves.toBe(true);
     await expect(
-      blockedWith('takes one constant CREATE INDEX', "SELECT hypopg_create_index('CREATE INDEX i ON t (' || 'a)')")
+      blockedWith(
+        'takes one constant CREATE INDEX',
+        "SELECT hypopg_create_index('CREATE INDEX i ON t (' || 'a)')",
+        "SELECT hypopg_create_index('CREATE INDEX i ON t (a)', 'x')"
+      )
     ).resolves.toBe(true);
   });
 
@@ -610,6 +605,16 @@ describe(SafeSqlDriver, () => {
         `SELECT name FROM users WHERE name ${operator} 'jo%hn'`,
         `SELECT name FROM users WHERE name ${operator} '%jo%hn%'`,
         `SELECT name FROM users WHERE name ${operator} '%john%'`
+      )
+    ).resolves.toBe(true);
+  });
+
+  it('blocks a LIKE or ILIKE pattern that is not a constant', async () => {
+    await expect(
+      blockedWith(
+        'LIKE pattern must be a constant string',
+        'SELECT name FROM users WHERE name LIKE email',
+        'SELECT name FROM users WHERE name ILIKE lower(email)'
       )
     ).resolves.toBe(true);
   });

@@ -1,6 +1,7 @@
 import type { ServerResponse } from 'node:http';
 
 import { errorMessage } from '../errors.ts';
+import { IdleTimer } from '../idle-timer.ts';
 import { log } from '../log.ts';
 
 export const DEFAULT_MAX_SESSIONS = 100;
@@ -10,9 +11,8 @@ export const DEFAULT_SESSION_IDLE_MINUTES = 30;
 export type HeldResponse = Pick<ServerResponse, 'closed' | 'once'>;
 
 interface SessionEntry<T> {
-  /** Requests being served for the session; its idle timer does not run meanwhile. */
-  inFlight: number;
-  timer: NodeJS.Timeout | undefined;
+  /** Held once for each request being served for the session. */
+  idle: IdleTimer;
   transport: T;
 }
 
@@ -24,10 +24,8 @@ function closeTransport(id: string, transport: { close: () => Promise<void> }): 
 }
 
 /**
- * The open sessions of an HTTP transport: the session cap and one idle timer
- * per session. A session is closed after `sessionIdleMinutes` with no request in
- * flight; the timer restarts when the last in-flight request ends. Timers never
- * keep the process alive.
+ * The open sessions of an HTTP transport: the session cap and one `IdleTimer` per session, held by each request in
+ * flight, which closes the session after `sessionIdleMinutes`.
  */
 export class SessionStore<T extends { close: () => Promise<void> }> {
   readonly #entries = new Map<string, SessionEntry<T>>();
@@ -45,16 +43,20 @@ export class SessionStore<T extends { close: () => Promise<void> }> {
 
   /** Starts tracking a session, held until `res` closes; after that it is closed if it stays idle. */
   add(id: string, transport: T, res: HeldResponse): void {
-    const entry: SessionEntry<T> = { transport, inFlight: 0, timer: undefined };
+    const idle = new IdleTimer(this.#idleMinutes, () => {
+      log('INFO', `Closing session ${id} after ${this.#idleMinutes} idle minute(s)`);
+      this.close(id, transport);
+    });
+    const entry: SessionEntry<T> = { transport, idle };
     this.#entries.set(id, entry);
-    this.#hold(id, entry, res);
+    this.#hold(entry, res);
   }
 
   /** The session's transport, held until `res` closes; undefined for an unknown id. */
   acquire(id: string, res: HeldResponse): T | undefined {
     const entry = this.#entries.get(id);
     if (entry) {
-      this.#hold(id, entry, res);
+      this.#hold(entry, res);
     }
     return entry?.transport;
   }
@@ -63,34 +65,22 @@ export class SessionStore<T extends { close: () => Promise<void> }> {
    * Keeps the session's idle timer stopped until the response closes. A response that closed already (the client
    * left while its body was read) ends the hold at once, or its session would never become idle.
    */
-  #hold(id: string, entry: SessionEntry<T>, res: HeldResponse): void {
-    entry.inFlight += 1;
-    clearTimeout(entry.timer);
-    entry.timer = undefined;
+  #hold({ idle }: SessionEntry<T>, res: HeldResponse): void {
+    idle.hold();
+    const release = () => {
+      idle.release();
+    };
     if (res.closed) {
-      this.#end(id);
+      release();
       return;
     }
-    res.once('close', () => {
-      this.#end(id);
-    });
-  }
-
-  /** A request for the session finished; with none left, the idle timer starts afresh. */
-  #end(id: string): void {
-    const entry = this.#entries.get(id);
-    if (entry) {
-      entry.inFlight -= 1;
-      if (entry.inFlight === 0) {
-        this.#startTimer(id, entry);
-      }
-    }
+    res.once('close', release);
   }
 
   remove(id: string): void {
     const entry = this.#entries.get(id);
     if (entry) {
-      clearTimeout(entry.timer);
+      entry.idle.stop();
       this.#entries.delete(id);
     }
   }
@@ -107,17 +97,5 @@ export class SessionStore<T extends { close: () => Promise<void> }> {
       this.remove(id);
     }
     await Promise.all(entries.map(([id, { transport }]) => closeTransport(id, transport)));
-  }
-
-  #startTimer(id: string, entry: SessionEntry<T>): void {
-    const idleMs = this.#idleMinutes * 60_000;
-    if (idleMs <= 0) {
-      return;
-    }
-    entry.timer = setTimeout(() => {
-      log('INFO', `Closing session ${id} after ${this.#idleMinutes} idle minute(s)`);
-      this.close(id, entry.transport);
-    }, idleMs);
-    entry.timer.unref();
   }
 }

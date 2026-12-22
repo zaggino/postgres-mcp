@@ -1,7 +1,7 @@
 import { parseArgs } from 'node:util';
 
-import { MAX_IDLE_MINUTES } from './database-registry.ts';
 import { errorMessage } from './errors.ts';
+import { MAX_IDLE_MINUTES } from './idle-timer.ts';
 import { logLine } from './log.ts';
 import type { AccessMode } from './sql/driver-factory.ts';
 import {

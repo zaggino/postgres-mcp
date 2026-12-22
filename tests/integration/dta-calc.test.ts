@@ -7,9 +7,11 @@ import { afterEach, beforeEach, expect, test } from 'vitest';
 import { DatabaseTuningAdvisor } from '../../src/index/dta-calc.ts';
 import type { WorkloadQuery as AdvisorWorkloadQuery } from '../../src/index/index-opt-base.ts';
 import { IndexTuningResult } from '../../src/index/index-opt-base.ts';
-import { SqlBindParams } from '../../src/sql/bind-params.ts';
 import { CatalogColumns } from '../../src/sql/catalog-columns.ts';
 import * as cell from '../../src/sql/cells.ts';
+import { collectColumns } from '../../src/sql/column-collector.ts';
+import { AstNode, parseSql } from '../../src/sql/pg-ast.ts';
+import type { SqlExecutor } from '../../src/sql/safe-sql.ts';
 import { queryRows } from '../../src/sql/safe-sql.ts';
 import { SqlDriver } from '../../src/sql/sql-driver.ts';
 import { describeWithPostgres } from '../support/postgres.ts';
@@ -25,6 +27,17 @@ async function runRepeatedly(sqlDriver: SqlDriver, query: string, times: number)
   for (let i = 0; i < times; i += 1) {
     await queryRows(sqlDriver, query);
   }
+}
+
+/** The columns each table of a statement is read for, sorted by name. */
+async function usedColumns(driver: SqlExecutor, sql: string): Promise<Record<string, string[]>> {
+  const { stmts } = await parseSql(sql);
+  const stmt = AstNode.from(stmts[0]?.stmt);
+  if (!stmt) {
+    throw new Error(`Cannot parse: ${sql}`);
+  }
+  const { columns } = await collectColumns(stmt, new CatalogColumns(driver));
+  return Object.fromEntries([...columns].map(([table, roles]) => [table, [...roles.keys()].sort()]));
 }
 
 /** Set up test tables with sample data. */
@@ -1252,8 +1265,8 @@ describeWithPostgres('database tuning advisor', (postgres) => {
       const expected = { cc_users: ['id', 'name'], cc_orders: ['total', 'user_id'] };
 
       for (const driver of [sqlDriver, restrictedDriver(sqlDriver)]) {
-        const columns = await new SqlBindParams(driver, new CatalogColumns(driver)).extractColumns(sql);
-        expect(Object.fromEntries([...columns].map(([table, cols]) => [table, [...cols].sort()]))).toEqual(expected);
+        const columns = await usedColumns(driver, sql);
+        expect(columns).toEqual(expected);
       }
     } finally {
       await queryRows(sqlDriver, 'DROP TABLE IF EXISTS cc_orders; DROP TABLE IF EXISTS cc_users');
@@ -1271,8 +1284,8 @@ describeWithPostgres('database tuning advisor', (postgres) => {
       const sql = 'SELECT dta_q.items.z FROM dta_q.items WHERE dta_q.items.y = 5 AND id = 1';
 
       for (const driver of [sqlDriver, restrictedDriver(sqlDriver)]) {
-        const columns = await new SqlBindParams(driver, new CatalogColumns(driver)).extractColumns(sql);
-        expect(Object.fromEntries([...columns].map(([table, cols]) => [table, [...cols].sort()]))).toEqual({
+        const columns = await usedColumns(driver, sql);
+        expect(columns).toEqual({
           'dta_q.items': ['id', 'y', 'z'],
         });
       }

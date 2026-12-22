@@ -208,7 +208,7 @@ export function compareRoles(a: ColumnRole, b: ColumnRole): number {
 
 /**
  * What the statement does with a parameter. `lower` and `upper` are the bounds of a BETWEEN, `array` is the list of an
- * `ANY` or `ALL`, and `other` covers every use that says nothing more about the value.
+ * `ANY` or `ALL`, `element` is compared with the elements of an array column, and `other` covers every use that says nothing more about the value.
  */
 export type ParameterRole =
   | 'equality'
@@ -217,6 +217,7 @@ export type ParameterRole =
   | 'upper'
   | 'pattern'
   | 'array'
+  | 'element'
   | 'arithmetic'
   | 'limit'
   | 'offset'
@@ -229,7 +230,7 @@ export interface ParameterUse {
   readonly use: ParameterRole;
   /** The column the parameter is compared with or assigned to; `table` is set when the column can be placed. */
   readonly column?: { readonly name: string; readonly table?: string };
-  /** The innermost cast around the parameter; `literal` marks the typed-literal form (`interval $1`). */
+  /** The innermost cast around the parameter, an array type ending in `[]`; `literal` marks the typed-literal form (`interval $1`). */
   readonly cast?: { readonly type: string; readonly literal: boolean };
 }
 
@@ -269,8 +270,7 @@ interface FoundParameter {
 export async function collectColumns(stmt: AstNode, catalog: CatalogColumns): Promise<ColumnUsage> {
   const walk = new ColumnWalk();
   walk.statement(stmt);
-  // Qualified references go first. `SqlBindParams` gives a bare table name to the first table of that name, so the
-  // order of the tables matters.
+  // Qualified references go first. The order of the tables is the order of the advisor's candidates.
   const found = walk.found.toSorted((a, b) => Number('scopes' in a) - Number('scopes' in b));
   const parameters = [...walk.parameters.values()].toSorted((a, b) => a.location - b.location);
   // Resolved in the same call, after the column references, which alone make up `columns`.
@@ -381,6 +381,14 @@ const PAIRED_KIND_USES: ReadonlyMap<string, ParameterRole> = new Map([
 
 /** The functions the grammar wraps a LIKE or SIMILAR TO pattern in; the pattern is the first argument. */
 const PATTERN_WRAPPERS: ReadonlySet<string> = new Set(['like_escape', 'similar_to_escape']);
+
+/** The `ARRAY[...]` an operand is, possibly under casts. */
+function arrayIn(node: AstNode | undefined): AstNode | undefined {
+  if (node?.is('TypeCast')) {
+    return arrayIn(node.node('arg'));
+  }
+  return node?.is('A_ArrayExpr') ? node : undefined;
+}
 
 /** The ParamRef an operand is, possibly under casts or the function around a pattern. */
 function parameterIn(node: AstNode | undefined): AstNode | undefined {
@@ -637,8 +645,10 @@ class ColumnWalk {
 
   private cast(node: AstNode): void {
     const argument = node.node('arg');
-    const type = node.node('typeName')?.strings('names').at(-1);
-    if (argument?.is('ParamRef') && type !== undefined) {
+    const typeName = node.node('typeName');
+    const element = typeName?.strings('names').at(-1);
+    if (argument?.is('ParamRef') && element !== undefined) {
+      const type = typeName && typeName.nodes('arrayBounds').length > 0 ? `${element}[]` : element;
       // The typed-literal form is the only cast the parser gives no location.
       const literal = node.number('location') === -1;
       this.casts.set(argument.number('location') ?? 0, { type: type.toLowerCase(), literal });
@@ -659,7 +669,16 @@ class ColumnWalk {
     } else if (kind.includes('BETWEEN')) {
       this.between(left, items);
     } else if (kind === 'AEXPR_OP_ANY' || kind === 'AEXPR_OP_ALL') {
-      this.note(right, 'array', left);
+      const array = arrayIn(right);
+      if (array) {
+        const use = COMPARISON_USES.get(node.strings('name').at(-1) ?? '') ?? 'other';
+        for (const element of array.nodes('elements')) {
+          this.pair(left, element, use);
+        }
+      } else {
+        this.note(right, 'array', left);
+        this.note(left, 'element', right);
+      }
     } else {
       const use = PAIRED_KIND_USES.get(kind);
       if (use) {

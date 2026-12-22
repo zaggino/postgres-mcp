@@ -71,35 +71,9 @@ async function queryWeight(query: string): Promise<QueryWeight> {
   return { query, stmt: await parseStatement(query), weight: 1 };
 }
 
-function toRecord(columns: ReadonlyMap<string, ReadonlySet<string>>): Record<string, string[]> {
-  return Object.fromEntries([...columns].map(([table, cols]) => [table, [...cols].sort()]));
-}
-
 function tableColumns(indexes: readonly IndexCandidate[]) {
   return indexes.map((idx) => [idx.index.table, [...idx.index.columns]]);
 }
-
-test('extract columns of a query without table columns is empty', async () => {
-  const dta = createAdvisor();
-  const columns = await dta.sqlBindParams.extractColumns('SELECT 1');
-  expect(toRecord(columns)).toEqual({});
-});
-
-test('extract columns of invalid SQL is empty', async () => {
-  const dta = createAdvisor();
-  const columns = await dta.sqlBindParams.extractColumns('INVALID SQL');
-  expect(toRecord(columns)).toEqual({});
-});
-
-test('extract columns of a subquery collects the outer and inner tables', async () => {
-  const dta = createAdvisor();
-  const query = "SELECT * FROM users WHERE id IN (SELECT user_id FROM orders WHERE status = 'pending')";
-  const columns = await dta.sqlBindParams.extractColumns(query);
-  expect(toRecord(columns)).toEqual({
-    users: ['id'],
-    orders: ['status', 'user_id'],
-  });
-});
 
 test('an index recommendation exposes its table, columns and definition', () => {
   const idx = indexCandidate('users', ['name', 'email']);
@@ -125,26 +99,6 @@ test('index recommendations with the same table and columns have equal definitio
 
   expect(idx1.index).toEqual(idx2.index);
   expect(idx1.index).not.toEqual(idx3.index);
-});
-
-test('extract columns from a simple query', async () => {
-  const dta = createAdvisor();
-  const columns = await dta.sqlBindParams.extractColumns("SELECT * FROM users WHERE name = 'Alice' ORDER BY age");
-  expect(toRecord(columns)).toEqual({ users: ['age', 'name'] });
-});
-
-test('extract columns from a query with JOINs', async () => {
-  const dta = createAdvisor();
-  const columns = await dta.sqlBindParams.extractColumns(`
-    SELECT u.name, o.order_date
-    FROM users u
-    JOIN orders o ON u.id = o.user_id
-    WHERE o.status = 'pending'
-    `);
-  expect(toRecord(columns)).toEqual({
-    users: ['id', 'name'],
-    orders: ['order_date', 'status', 'user_id'],
-  });
 });
 
 test('generate candidates creates single-column candidates', async () => {
@@ -342,16 +296,12 @@ test('a recommended index on a long text column keeps its long text reason throu
   ]);
 });
 
-test('analyze workload rejects on a failing database and tolerates invalid SQL', async () => {
+test('analyze workload rejects on a failing database', async () => {
   const driver = createDriver();
   driver.executeResultSet.mockRejectedValue(new Error('HypoPG not available'));
   const dta = createAdvisor(driver);
 
   await expect(dta.analyzeWorkload({ minCalls: 50, minAvgTimeMs: 5 })).rejects.toThrow('HypoPG not available');
-
-  driver.executeResultSet.mockResolvedValue({ columns: [], rows: [] });
-  const columns = await dta.sqlBindParams.extractColumns('INVALID SQL');
-  expect(toRecord(columns)).toEqual({});
 });
 
 test('index exists compares table, type and columns of existing definitions', () => {
@@ -629,14 +579,6 @@ test('basic workload analysis recommends indexes for the queried columns', async
   expect(session.recommendations.some((r) => r.index.table === 'orders' && r.index.columns.includes('user_id'))).toBe(
     true
   );
-});
-
-test('extract columns returns the columns of the tables a query filters on', async () => {
-  const bind = createAdvisor().sqlBindParams;
-
-  const result = await bind.extractColumns('SELECT * FROM users WHERE name = $1 AND status = $2');
-
-  expect(toRecord(result)).toEqual({ users: ['name', 'status'] });
 });
 
 test('greedy enumeration stops at the minimum time improvement', async () => {

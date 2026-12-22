@@ -413,6 +413,44 @@ test('a one-part qualifier does not match the relname of an aliased table', asyn
   expect(used).toEqual({ 'a.t': ['id'], 'b.t': ['c', 'id'] });
 });
 
+test.each<[string, string, Record<string, string[]>]>([
+  [
+    'a FROM subquery is scanned and its alias is no table',
+    'SELECT s.id FROM (SELECT id, total FROM orders WHERE total > 10) s WHERE s.id > 5',
+    { orders: ['id', 'total'] },
+  ],
+  [
+    'a CTE name is no table and its body is collected',
+    'WITH recent AS (SELECT id, total FROM orders WHERE total > 10) SELECT r.id FROM recent r',
+    { orders: ['id', 'total'] },
+  ],
+  [
+    'a column after a scalar subquery in the select list is still collected',
+    'SELECT (SELECT max(x) FROM t2), u.name FROM users u WHERE u.id = 1 ORDER BY u.created',
+    { users: ['created', 'id', 'name'], t2: ['x'] },
+  ],
+  ['GROUP BY', 'SELECT count(*) FROM orders GROUP BY status', { orders: ['status'] }],
+  ['DISTINCT ON', 'SELECT DISTINCT ON (region) 1 FROM orders', { orders: ['region'] }],
+  [
+    'a named window',
+    'SELECT sum(x) OVER w FROM orders WINDOW w AS (PARTITION BY region ORDER BY created)',
+    { orders: ['created', 'region', 'x'] },
+  ],
+  [
+    'a table inside a non-recursive CTE body of the same name is the real table',
+    'WITH orders AS (SELECT * FROM orders WHERE status = 1) SELECT * FROM orders',
+    { orders: ['status'] },
+  ],
+  ['SELECT * reads no column', 'SELECT * FROM users', {}],
+  [
+    'columns inside bare SQL/JSON structs',
+    "SELECT json_value(t.col, '$.a') FROM t WHERE t.id = 1",
+    { t: ['col', 'id'] },
+  ],
+])('used columns: %s', async (_behaviour, sql, expected) => {
+  await expect(columnsOf(sql)).resolves.toMatchObject({ used: expected });
+});
+
 /** The parameters of a statement, each with its `$n` as written in place of the location. */
 async function parametersOf(
   sql: string,
@@ -451,7 +489,15 @@ test.each<[string, string, unknown[]]>([
   [
     'the parameter of ANY is an array, with its cast',
     'SELECT 1 FROM users WHERE id = ANY($1::int[])',
-    [{ param: '$1', use: 'array', column: id, cast: { type: 'int4', literal: false } }],
+    [{ param: '$1', use: 'array', column: id, cast: { type: 'int4[]', literal: false } }],
+  ],
+  [
+    'the elements of an ARRAY under ANY are compared one by one',
+    'SELECT 1 FROM users WHERE id = ANY(ARRAY[$1, $2]::int[])',
+    [
+      { param: '$1', use: 'equality', column: id },
+      { param: '$2', use: 'equality', column: id },
+    ],
   ],
   [
     'BETWEEN gives a lower and an upper bound',

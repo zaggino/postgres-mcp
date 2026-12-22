@@ -2,8 +2,7 @@ import { expect, test } from 'vitest';
 
 import { SqlBindParams } from '../../../src/sql/bind-params.ts';
 import { CatalogColumns } from '../../../src/sql/catalog-columns.ts';
-import { TableAliasVisitor } from '../../../src/sql/column-collector.ts';
-import { AstNode, parseSql } from '../../../src/sql/pg-ast.ts';
+import { parseSql } from '../../../src/sql/pg-ast.ts';
 import type { SqlExecutor } from '../../../src/sql/safe-sql.ts';
 import type { Row } from '../../../src/sql/sql-driver.ts';
 import { catalogExecutor } from '../../support/catalog.ts';
@@ -14,143 +13,6 @@ const noDatabase: SqlExecutor = fakeExecutor(() => []);
 function bindParams(executor: SqlExecutor): SqlBindParams {
   return new SqlBindParams(executor, new CatalogColumns(executor));
 }
-
-/** The columns the catalog has for the tables the analysis tests query. */
-const ANALYSIS_CATALOG = {
-  users: ['id', 'name', 'age', 'created', 'status'],
-  orders: ['id', 'total', 'status', 'amount', 'region', 'created', 'x', 'order_date', 'user_id'],
-  t: ['id', 'col'],
-  t1: ['id'],
-  t2: ['x', 'y'],
-};
-
-interface Analysis {
-  aliases: Record<string, string>;
-  columns: Record<string, string[]>;
-  tables: string[];
-}
-
-async function analyse(sql: string): Promise<Analysis> {
-  const { stmts } = await parseSql(sql);
-  const stmt = AstNode.from(stmts[0]?.stmt);
-  const aliasVisitor = new TableAliasVisitor();
-  aliasVisitor.visit(stmt?.nodes('fromClause'));
-  const columns = await bindParams(catalogExecutor(ANALYSIS_CATALOG)).extractColumns(sql);
-  return {
-    tables: [...aliasVisitor.tables].sort(),
-    aliases: Object.fromEntries(aliasVisitor.aliases),
-    columns: Object.fromEntries([...columns].map(([table, cols]) => [table, [...cols].sort()])),
-  };
-}
-
-/** The columns of a statement, compared exactly. */
-async function columnsOf(sql: string): Promise<Record<string, string[]>> {
-  return (await analyse(sql)).columns;
-}
-
-test('a single table with WHERE and ORDER BY collects both columns', async () => {
-  await expect(analyse("SELECT * FROM users WHERE name = 'Alice' ORDER BY age")).resolves.toEqual({
-    tables: ['users'],
-    aliases: {},
-    columns: { users: ['age', 'name'] },
-  });
-});
-
-test('a JOIN resolves aliases for select, ON and WHERE columns', async () => {
-  await expect(
-    analyse(`
-      SELECT u.name, o.order_date
-      FROM users u
-      JOIN orders o ON u.id = o.user_id
-      WHERE o.status = 'pending'
-    `)
-  ).resolves.toEqual({
-    tables: ['orders', 'users'],
-    aliases: { u: 'users', o: 'orders' },
-    columns: {
-      users: ['id', 'name'],
-      orders: ['order_date', 'status', 'user_id'],
-    },
-  });
-});
-
-test('a subquery in FROM is scanned and its alias is no table', async () => {
-  await expect(
-    analyse('SELECT s.id FROM (SELECT id, total FROM orders WHERE total > 10) s WHERE s.id > 5')
-  ).resolves.toEqual({
-    tables: ['orders'],
-    aliases: {},
-    columns: { orders: ['id', 'total'] },
-  });
-});
-
-test('a CTE name is no table and its body is collected', async () => {
-  await expect(
-    columnsOf('WITH recent AS (SELECT id, total FROM orders WHERE total > 10) SELECT r.id FROM recent r')
-  ).resolves.toEqual({ orders: ['id', 'total'] });
-});
-
-test('a column after a scalar subquery in the select list is still collected', async () => {
-  await expect(
-    columnsOf('SELECT (SELECT max(x) FROM t2), u.name FROM users u WHERE u.id = 1 ORDER BY u.created')
-  ).resolves.toEqual({ users: ['created', 'id', 'name'], t2: ['x'] });
-});
-
-test('GROUP BY, DISTINCT ON and a named window collect their columns', async () => {
-  await expect(columnsOf('SELECT count(*) FROM orders GROUP BY status')).resolves.toEqual({ orders: ['status'] });
-  await expect(columnsOf('SELECT DISTINCT ON (region) 1 FROM orders')).resolves.toEqual({ orders: ['region'] });
-  await expect(
-    columnsOf('SELECT sum(x) OVER w FROM orders WINDOW w AS (PARTITION BY region ORDER BY created)')
-  ).resolves.toEqual({ orders: ['created', 'region', 'x'] });
-});
-
-test('IN (SELECT ...) collects the subquery column under the subquery table', async () => {
-  await expect(columnsOf('SELECT id FROM t1 WHERE id IN (SELECT y FROM t2)')).resolves.toEqual({
-    t1: ['id'],
-    t2: ['y'],
-  });
-});
-
-test('a correlated reference is credited to the enclosing query table, not to a table named by its alias', async () => {
-  await expect(
-    columnsOf('SELECT o.a FROM orders o WHERE EXISTS (SELECT 1 FROM items i WHERE i.oid = o.id)')
-  ).resolves.toEqual({ orders: ['a', 'id'], items: ['oid'] });
-});
-
-test('a table inside a non-recursive CTE body of the same name is the real table', async () => {
-  await expect(
-    columnsOf('WITH orders AS (SELECT * FROM orders WHERE status = 1) SELECT * FROM orders')
-  ).resolves.toEqual({ orders: ['status'] });
-});
-
-test('GROUP BY, HAVING and an ORDER BY on a select alias collect the underlying column', async () => {
-  await expect(
-    analyse(
-      `SELECT status AS st, count(*) AS n FROM orders
-       WHERE amount > 5 GROUP BY status HAVING count(*) > 1 ORDER BY st`
-    )
-  ).resolves.toEqual({
-    tables: ['orders'],
-    aliases: {},
-    columns: { orders: ['amount', 'status'] },
-  });
-});
-
-test('SELECT * collects no columns', async () => {
-  await expect(analyse('SELECT * FROM users')).resolves.toEqual({
-    tables: ['users'],
-    aliases: {},
-    columns: {},
-  });
-});
-
-test('$n placeholders are ignored and the compared columns are collected', async () => {
-  await expect(analyse('SELECT id FROM users WHERE id = $1 AND status = $2')).resolves.toEqual({
-    tables: ['users'],
-    aliases: {},
-    columns: { users: ['id', 'status'] },
-  });
-});
 
 /** Every column the stats tests bind, in the one table `t`; every other query answers with the stats `row`. */
 const STATS_CATALOG = { t: ['id', 'price', 'n', 'name', 'größe', 'age', 'span'] };
@@ -167,18 +29,10 @@ function columnStatsDriver(
   return catalogExecutor(catalog, (query) =>
     Object.entries(stats).flatMap(([key, row]) => {
       const [table, column] = key.split('.');
-      return query.includes(`s.tablename = '${table}' AND s.attname = '${column}'`) ? [row] : [];
+      return query.includes(`col.table_name = '${table}' AND col.column_name = '${column}'`) ? [row] : [];
     })
   );
 }
-
-test('columns inside bare SQL/JSON structs are collected', async () => {
-  await expect(analyse("SELECT json_value(t.col, '$.a') FROM t WHERE t.id = 1")).resolves.toEqual({
-    tables: ['t'],
-    aliases: {},
-    columns: { t: ['col', 'id'] },
-  });
-});
 
 const INT8 = { type_schema: 'pg_catalog', type_name: 'int8' };
 const FLOAT8 = { type_schema: 'pg_catalog', type_name: 'float8' };
@@ -247,7 +101,7 @@ test('a BETWEEN on $1 and $2 does not rewrite the prefix of $10', async () => {
 
   const result = await bind.replaceParameters('SELECT * FROM t WHERE a BETWEEN $1 AND $2 AND b = $10');
 
-  expect(result).toBe('SELECT * FROM t WHERE a BETWEEN 10 AND 100 AND b = 44');
+  expect(result).toBe("SELECT * FROM t WHERE a BETWEEN '10' AND '100' AND b = '44'");
 });
 
 test('a numeric column is bound to its middle histogram bound in a range and its first common value in an equality', async () => {
@@ -335,22 +189,22 @@ test('each parameter of a join is bound from the statistics of its own column', 
     AND o.order_date > '2023-01-15'`);
 });
 
-test('a statement whose columns are not collected gets values guessed from the column names', async () => {
+test('a statement outside a SELECT gets values guessed from the column names', async () => {
   const bind = bindParams(noDatabase);
 
   await expect(bind.replaceParameters('DELETE FROM users WHERE id = $1')).resolves.toBe(
-    'DELETE FROM users WHERE id = 46'
+    "DELETE FROM users WHERE id = '44'"
   );
   await expect(
     bind.replaceParameters(
       'DELETE FROM users WHERE status = $1 AND created_at > $2 AND name LIKE $3 AND age BETWEEN $4 AND $5'
     )
   ).resolves.toBe(
-    "DELETE FROM users WHERE status = 'active' AND created_at > '2023-01-01' AND name like '%' AND age BETWEEN 10 AND 100"
+    "DELETE FROM users WHERE status = 'active' AND created_at > '2023-01-01' AND name LIKE '%sample%' AND age BETWEEN '10' AND '100'"
   );
 });
 
-test('a column name with regex metacharacters is bound from its statistics', async () => {
+test('a quoted column name is bound from its statistics', async () => {
   const bind = bindParams(
     columnStatsDriver({ t: ['a+b'] }, { 't.a+b': { ...NO_VALUES, ...TEXT, common_vals: '{x}', common_freqs: [0.5] } })
   );
@@ -380,7 +234,7 @@ test('a parameter compared with no plain column gets a generic value, not one fr
   const bind = bindParams(statsDriver({ ...INT8, common_vals: '{1000}', common_freqs: [0.5], histogram_bounds: null }));
 
   await expect(bind.replaceParameters('SELECT id FROM t WHERE lower(name) = $1')).resolves.toBe(
-    'SELECT id FROM t WHERE lower(name) = 44'
+    "SELECT id FROM t WHERE lower(name) = '44'"
   );
 });
 
@@ -462,7 +316,7 @@ test('BETWEEN and AND keep the case and spacing they were written in', async () 
 
   const result = await bind.replaceParameters('SELECT * FROM t WHERE a BETWEEN  $1\n  AND $2');
 
-  expect(result).toBe('SELECT * FROM t WHERE a BETWEEN  10\n  AND 100');
+  expect(result).toBe("SELECT * FROM t WHERE a BETWEEN  '10'\n  AND '100'");
 });
 
 test('a BETWEEN column qualified by the relname of a schema-qualified table is bound from its statistics', async () => {
@@ -476,5 +330,120 @@ test('a BETWEEN column qualified by the relname of a schema-qualified table is b
 
   await expect(bind.replaceParameters('SELECT 1 FROM s.t WHERE t.n BETWEEN $1 AND $2')).resolves.toBe(
     `SELECT 1 FROM s.t WHERE t.n BETWEEN '950'::"pg_catalog"."int8" AND '1050'::"pg_catalog"."int8"`
+  );
+});
+
+/** The statistics row of a column of a `pg_catalog` type, with no values unless given. */
+function statsRow(type: string, values: Row = {}): Row {
+  return { ...NO_VALUES, type_schema: 'pg_catalog', type_name: type, ...values };
+}
+
+test('text that is no parameter stays as written', async () => {
+  const bind = bindParams(noDatabase);
+
+  await expect(
+    bind.replaceParameters("SELECT 'costs $2', now() - interval '7 days' FROM t WHERE a = $1 -- not $3")
+  ).resolves.toBe("SELECT 'costs $2', now() - interval '7 days' FROM t WHERE a = '44' -- not $3");
+});
+
+test('a parameter after non-ASCII text is replaced where it stands', async () => {
+  const bind = bindParams(noDatabase);
+
+  await expect(bind.replaceParameters("SELECT 'žluťoučký 🐎' FROM t WHERE a = $1 AND b = 1")).resolves.toBe(
+    "SELECT 'žluťoučký 🐎' FROM t WHERE a = '44' AND b = 1"
+  );
+});
+
+test('every occurrence of a repeated parameter and every statement is bound', async () => {
+  const bind = bindParams(noDatabase);
+
+  await expect(
+    bind.replaceParameters('SELECT 1 FROM t WHERE a = $1 OR b = $1; SELECT 1 FROM t WHERE status = $2')
+  ).resolves.toBe("SELECT 1 FROM t WHERE a = '44' OR b = '44'; SELECT 1 FROM t WHERE status = 'active'");
+});
+
+test('a query that does not parse is returned unchanged', async () => {
+  const bind = bindParams(noDatabase);
+
+  await expect(bind.replaceParameters('SELEC * FROM t WHERE a = $1')).resolves.toBe('SELEC * FROM t WHERE a = $1');
+});
+
+test.each([
+  [
+    'IN items',
+    'SELECT 1 FROM t WHERE n IN ($1, $2)',
+    `SELECT 1 FROM t WHERE n IN ('7'::"pg_catalog"."int4", '7'::"pg_catalog"."int4")`,
+  ],
+  [
+    'a parameter left of the column',
+    'SELECT 1 FROM t WHERE $1 <> n',
+    `SELECT 1 FROM t WHERE '7'::"pg_catalog"."int4" <> n`,
+  ],
+  [
+    'the array of ANY',
+    'SELECT 1 FROM t WHERE n = ANY($1)',
+    `SELECT 1 FROM t WHERE n = ANY(ARRAY['7'::"pg_catalog"."int4"]::"pg_catalog"."int4"[])`,
+  ],
+])('%s get the value of the compared column from its statistics', async (_behaviour, sql, expected) => {
+  const bind = bindParams(
+    columnStatsDriver({ t: ['n'] }, { 't.n': statsRow('int4', { common_vals: '{7}', common_freqs: [0.5] }) })
+  );
+
+  await expect(bind.replaceParameters(sql)).resolves.toBe(expected);
+});
+
+test('a column of another type is bound from its histogram', async () => {
+  const bind = bindParams(
+    columnStatsDriver(
+      { t: ['u'] },
+      { 't.u': statsRow('uuid', { histogram_bounds: '{a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11}' }) }
+    )
+  );
+
+  await expect(bind.replaceParameters('SELECT 1 FROM t WHERE u = $1')).resolves.toBe(
+    `SELECT 1 FROM t WHERE u = 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11'::"pg_catalog"."uuid"`
+  );
+});
+
+test.each([
+  ['text', 'c = $1', "c = 'sample_value'"],
+  ['time', 'c = $1', "c = '12:00:00'"],
+  ['time', 'c BETWEEN $1 AND $2', "c BETWEEN '12:00:00' AND '12:00:00'"],
+  ['uuid', 'c = $1', `c = '00000000-0000-0000-0000-000000000000'::"pg_catalog"."uuid"`],
+  ['mood', 'c = $1', 'c = NULL::"pg_catalog"."mood"'],
+  ['date', 'c + $1 > now()', "c + '1 day'::interval > now()"],
+])('a %s column without statistics gets a valid value in %s', async (type, condition, bound) => {
+  const bind = bindParams(columnStatsDriver({ t: ['c'] }, { 't.c': statsRow(type) }));
+
+  await expect(bind.replaceParameters(`SELECT 1 FROM t WHERE ${condition}`)).resolves.toBe(
+    `SELECT 1 FROM t WHERE ${bound}`
+  );
+});
+
+test.each([
+  ['a typed literal', 'SELECT now() - interval $1', "SELECT now() - interval '2 days'"],
+  ['a cast', 'SELECT $1::date', "SELECT '2023-01-01'::date"],
+  ['an array cast', 'SELECT $1::int[]', 'SELECT NULL::int[]'],
+  ['LIMIT and OFFSET', 'SELECT 1 LIMIT $1 OFFSET $2', 'SELECT 1 LIMIT 100 OFFSET 0'],
+  ['ANY without a column', 'SELECT 1 WHERE 1 = ANY($1)', "SELECT 1 WHERE 1 = ANY('{}')"],
+])('%s is bound by its place in the query', async (_behaviour, sql, expected) => {
+  await expect(bindParams(noDatabase).replaceParameters(sql)).resolves.toBe(expected);
+});
+
+test('a typed literal of an enum is written as a plain string from the statistics of its column', async () => {
+  const mood = { ...NO_VALUES, type_schema: 'public', type_name: 'mood', common_vals: '{happy}', common_freqs: [0.5] };
+  const bind = bindParams(columnStatsDriver({ t: ['feeling'] }, { 't.feeling': mood }));
+
+  await expect(bind.replaceParameters('SELECT 1 FROM t WHERE feeling = mood $1')).resolves.toBe(
+    "SELECT 1 FROM t WHERE feeling = mood 'happy'"
+  );
+});
+
+test('a parameter compared with the elements of an array column gets a value of the element type', async () => {
+  const tags = { ...NO_VALUES, type_schema: 'pg_catalog', type_name: '_int4' };
+  const bind = bindParams(columnStatsDriver({ t: ['tags'] }, { 't.tags': tags }));
+
+  await expect(bind.replaceParameters('SELECT 1 FROM t WHERE $1 = ANY(tags)')).resolves.toBe(
+    "SELECT 1 FROM t WHERE '41' = ANY(tags)"
   );
 });

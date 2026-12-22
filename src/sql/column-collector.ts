@@ -56,8 +56,9 @@ export async function collectColumns(stmt: AstNode, catalog: CatalogColumns): Pr
 
 /** The parameters of a statement, one entry per location in ascending order, their columns placed by the catalog. */
 export async function collectParameters(stmt: AstNode, catalog: CatalogColumns): Promise<ParameterUse[]> {
-  const walk = walked(stmt);
-  const parameters = [...walk.parameters.found.values()].toSorted((a, b) => a.location - b.location);
+  const uses = new ParameterUses();
+  walked(stmt, uses);
+  const parameters = [...uses.found.values()].toSorted((a, b) => a.location - b.location);
   const owners = await catalog.resolve(parameters.flatMap((parameter) => parameter.column?.references ?? []));
   return parameters.map((parameter) => parameterUse(parameter, owners));
 }
@@ -67,9 +68,9 @@ export function tablesRead(stmt: AstNode): ReadonlySet<string> {
   return walked(stmt).tables;
 }
 
-/** The walk over a whole statement. */
-function walked(stmt: AstNode): ColumnWalk {
-  const walk = new ColumnWalk();
+/** The walk over a whole statement. It records the uses of the parameters when given `parameters`. */
+function walked(stmt: AstNode, parameters?: ParameterUses): ColumnWalk {
+  const walk = new ColumnWalk(parameters);
   walk.statement(stmt);
   return walk;
 }
@@ -100,14 +101,18 @@ function comparesForEquality(node: AstNode): boolean {
  * (`comparesForEquality`) is an equality. A target-list alias or position is resolved only in its own level's
  * ORDER BY and DISTINCT ON, as Postgres does; everywhere else a single name is an input column.
  *
- * Each node reached is offered to `ParameterUses`, which records every ParamRef once.
+ * Each node reached is offered to the `ParameterUses` given, which records every ParamRef once.
  */
 class ColumnWalk {
   readonly found: Found[] = [];
   readonly tables = new Set<string>();
-  readonly parameters = new ParameterUses();
+  private readonly parameters: ParameterUses | undefined;
   /** The `fields` of the SelectStmts walked. */
   private readonly selects = new Set<JsonObject>();
+
+  constructor(parameters: ParameterUses | undefined) {
+    this.parameters = parameters;
+  }
 
   /** Walks a statement; one that is no SelectStmt contributes the SelectStmts inside it. */
   statement(stmt: AstNode): void {
@@ -128,7 +133,7 @@ class ColumnWalk {
 
   /** Walks a node, walking each SelectStmt reached as a query level inside `level`. */
   private walk(node: AstNode, level: Level, role: ColumnRole | undefined): void {
-    this.parameters.claim(node, level);
+    this.parameters?.claim(node, level);
     if (node.is('SelectStmt')) {
       this.select(node, level);
     } else if (node.is('ColumnRef')) {
@@ -172,22 +177,22 @@ class ColumnWalk {
     // The ON condition of a join is a filter; the joined items are not.
     for (const step of from) {
       if ('join' in step) {
-        this.parameters.claim(step.join, level);
+        this.parameters?.claim(step.join, level);
         this.walkAll([step.join.node('quals')], level, 'filter');
       } else {
         this.walk(step.item, step.level, 'used');
       }
     }
     this.walkAll(select.nodes('groupClause'), level, 'used');
-    const named = namedExpressions(targets);
-    this.walkAll(select.nodes('distinctClause').map(named), level, 'used');
+    this.walkAll(namedExpressions(targets, select.nodes('distinctClause')), level, 'used');
     this.walkAll(select.nodes('windowClause'), level, 'used');
     this.walkAll([select.node('havingClause')], level, 'filter');
-    for (const sortItem of select.nodes('sortClause')) {
-      this.parameters.claim(sortItem, level);
-      const sorted = sortItem.node('node');
-      this.walkAll([sorted && named(sorted)], level, 'sort');
+    const sortItems = select.nodes('sortClause');
+    for (const sortItem of sortItems) {
+      this.parameters?.claim(sortItem, level);
     }
+    const sorted = sortItems.flatMap((sortItem) => sortItem.node('node') ?? []);
+    this.walkAll(namedExpressions(targets, sorted), level, 'sort');
 
     const nested = [...select.nodes('valuesLists'), select.node('limitOffset'), select.node('limitCount')];
     this.walkAll(nested, beside, undefined);

@@ -85,9 +85,7 @@ function keysOf(select: AstNode): AstNode[] {
   ];
   // GROUP BY prefers an input column to an output column of that name. Reading the output column first there only links
   // more expressions that are equal anyway.
-  const named = items.map(namedExpressions(select.nodes('targetList')));
-  // Many items can name one expression, and scanning it for each would take the product of their numbers.
-  return [...new Map(named.map((node) => [node.fields, node])).values()].filter(isKey);
+  return namedExpressions(select.nodes('targetList'), items).filter(isKey);
 }
 
 /** The nodes of the clauses of a SelectStmt that can repeat a key, without those of the queries inside them. */

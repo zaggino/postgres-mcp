@@ -146,3 +146,7 @@ Three tests in `tests/integration/dta-calc.test.ts` are about `SqlBindParams` (`
 ## 2026-12-22 · Minor · Bug · A parameter whose type only its context gives is bound to a value Postgres rejects
 
 `parameterValue` (`src/sql/param-values.ts`) cannot tell the type of a function argument or of a value compared with a scalar subquery, so it guesses, and Postgres rejects the bound query when the guess has the wrong type. The index advisor then leaves the query out (`skipped_queries`), and `explain_query` fails where it binds values (PostgreSQL 15, or a `LIKE`).
+
+## 2026-12-22 · Major · Security · A read-only tool can write in unrestricted mode through a second statement
+
+`explainStatement` (`src/explain/explain-plan.ts`) puts `EXPLAIN` in front of the text it is given, which covers only the first statement, and nothing checks that there is only one. In unrestricted mode, `explain_query` and the two advisor tools therefore run the rest: `SELECT a FROM t; COMMIT; DELETE FROM t` ends the READ ONLY transaction and the `DELETE` is kept, although the tools are annotated `readOnlyHint`, which a client may use to skip its approval prompt. Restricted mode refuses the `COMMIT`. Remedy: parse the text and refuse more than one statement, and decide what to do with SQL the parser cannot read.

@@ -1614,7 +1614,7 @@ describeWithPostgres('database tuning advisor', (postgres) => {
         expect(session.recommendations.map((rec) => [rec.index.table, rec.index.columns])).toEqual([
           ['orders', ['user_id']],
         ]);
-        expect(session.skippedQueries.map(({ query }) => query).sort()).toEqual([...bad].sort());
+        expect(session.skippedQueries.map(({ query }) => query)).toEqual(bad);
       }
     } finally {
       await cleanupTestTables(sqlDriver);

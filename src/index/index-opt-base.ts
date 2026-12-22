@@ -60,6 +60,19 @@ export interface SkippedQuery {
   readonly error: unknown;
 }
 
+/**
+ * SQLSTATEs of a statement error that says nothing about the query: lack of resources (53), a cancel or a timeout the
+ * server did not set itself (57014), a system error (58) and a lock timeout (55P03).
+ */
+const TRANSIENT_SQLSTATE = /^(?:53|57|58|55P03$)/u;
+
+/** Whether an EXPLAIN failed because of its query: Postgres rejected it or restricted mode refused it. */
+function isAboutQuery(error: unknown): boolean {
+  return (
+    error instanceof QueryValidationError || (isStatementError(error) && !TRANSIENT_SQLSTATE.test(error.code ?? ''))
+  );
+}
+
 /** The chosen indexes and the cost of the workload with them. */
 export interface IndexConfiguration {
   readonly indexes: Set<IndexCandidate>;
@@ -204,12 +217,12 @@ export abstract class IndexTuningBase {
     }
 
     const { skippedQueries } = session;
-    const parsedWorkload = await this.validateAndParseWorkload(session.workload, skippedQueries);
-
-    const queryWeights = await this.explainableQueries(
-      this.convertWorkloadToQueryWeights(parsedWorkload),
-      skippedQueries
-    );
+    const queryWeights: QueryWeight[] = [];
+    // One query at a time, which keeps the skipped queries in the order of the workload.
+    for (const entry of session.workload) {
+      const parsed = await this.validateAndParseWorkload([entry], skippedQueries);
+      queryWeights.push(...(await this.explainableQueries(this.convertWorkloadToQueryWeights(parsed), skippedQueries)));
+    }
 
     if (queryWeights.length === 0) {
       const [firstSkipped] = skippedQueries;
@@ -291,7 +304,7 @@ export abstract class IndexTuningBase {
         await this.getExplainPlanWithIndexes(queryWeight.query, []);
         explainable.push(queryWeight);
       } catch (error) {
-        if (!(isStatementError(error) || error instanceof QueryValidationError)) {
+        if (!isAboutQuery(error)) {
           throw error;
         }
         skipped.push({ query: queryWeight.query, error });

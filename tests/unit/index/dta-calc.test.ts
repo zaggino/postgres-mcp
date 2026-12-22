@@ -375,14 +375,12 @@ test.each([
     }
     return [];
   });
-  const dta = createAdvisor(driver);
-  const generateCandidates = vi.spyOn(dta, 'generateCandidates');
 
-  const session = await dta.analyzeWorkload({ queryList: [badQuery, goodQuery] });
+  const session = await createAdvisor(driver).analyzeWorkload({ queryList: [badQuery, goodQuery] });
 
   expect(session.recommendations.map((r) => [r.index.table, r.index.columns])).toEqual([['users', ['name']]]);
   expect(session.skippedQueries.map(({ query }) => query)).toEqual([badQuery]);
-  expect(generateCandidates.mock.calls[0]?.[0].map(({ query }) => query)).toEqual([goodQuery]);
+  expect(session.recommendations[0]?.queries).toEqual([goodQuery]);
 });
 
 test('analyze workload rejects on a failing database', async () => {

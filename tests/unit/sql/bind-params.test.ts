@@ -410,7 +410,7 @@ test.each([
   ['time', 'c = $1', "c = '12:00:00'"],
   ['time', 'c BETWEEN $1 AND $2', "c BETWEEN '12:00:00' AND '12:00:00'"],
   ['uuid', 'c = $1', `c = '00000000-0000-0000-0000-000000000000'::"pg_catalog"."uuid"`],
-  ['mood', 'c = $1', 'c = NULL::"pg_catalog"."mood"'],
+  ['tsvector', 'c = $1', 'c = NULL::"pg_catalog"."tsvector"'],
   ['date', 'c + $1 > now()', "c + '1 day'::interval > now()"],
 ])('a %s column without statistics gets a valid value in %s', async (type, condition, bound) => {
   const bind = bindParams(columnStatsDriver({ t: ['c'] }, { 't.c': statsRow(type) }));
@@ -436,6 +436,15 @@ test('a typed literal of an enum is written as a plain string from the statistic
 
   await expect(bind.replaceParameters('SELECT 1 FROM t WHERE feeling = mood $1')).resolves.toBe(
     "SELECT 1 FROM t WHERE feeling = mood 'happy'"
+  );
+});
+
+test('a value of a type outside pg_catalog has no cast, which restricted mode would refuse', async () => {
+  const mood = { ...NO_VALUES, type_schema: 'public', type_name: 'mood', common_vals: '{happy}', common_freqs: [0.5] };
+  const bind = bindParams(columnStatsDriver({ t: ['feeling'] }, { 't.feeling': mood }));
+
+  await expect(bind.replaceParameters('SELECT 1 FROM t WHERE feeling = $1 OR feeling = ANY($2)')).resolves.toBe(
+    `SELECT 1 FROM t WHERE feeling = 'happy' OR feeling = ANY('{"happy"}')`
   );
 });
 

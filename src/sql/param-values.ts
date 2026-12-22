@@ -27,9 +27,17 @@ function includesAny(text: string, needles: readonly string[]): boolean {
   return needles.some((needle) => text.includes(needle));
 }
 
-/** A statistics value as a literal cast to the column's type, so its spelling cannot change the operator chosen. */
+/**
+ * The SQL with a cast to `type`, so its spelling cannot change the operator chosen. Restricted mode refuses a type
+ * outside `pg_catalog`, so for one the SQL stays an untyped literal, which Postgres reads as the other operand's type.
+ */
+function withType(sql: Sql, type: Identifier): Sql {
+  return type.parts[0] === 'pg_catalog' ? `${sql}::${type.toSql()}` : sql;
+}
+
+/** A statistics value as a literal of the column's type. */
 function typedLiteral(value: string, type: Identifier): Sql {
-  return `${literal(value)}::${type.toSql()}`;
+  return withType(literal(value), type);
 }
 
 function isStatList(value: unknown): value is (string | null)[] {
@@ -189,7 +197,7 @@ function sampleOf(stats: ColumnStats): string | undefined {
 /** A value of a type without a kind of its own: from the statistics, else the type's constant, else NULL. */
 function otherValue(stats: ColumnStats): Sql {
   const value = sampleOf(stats) ?? OTHER_CONSTANTS.get(typeNameOf(stats));
-  return value === undefined ? `NULL::${stats.type.toSql()}` : typedLiteral(value, stats.type);
+  return value === undefined ? withType('NULL', stats.type) : typedLiteral(value, stats.type);
 }
 
 /** Very conservative defaults as a last resort. */
@@ -323,6 +331,16 @@ function comparisonValue(stats: ColumnStats, isRange: boolean): Sql {
   }
 }
 
+/** An array of one value of the column's type, to compare the column with. */
+function arrayValue(stats: ColumnStats): Sql {
+  if (stats.type.parts[0] === 'pg_catalog') {
+    return `ARRAY[${comparisonValue(stats, false)}]::${stats.type.toSql()}[]`;
+  }
+  // `ARRAY[...]` without a cast is a text[], so the untyped form is an array literal.
+  const sample = sampleOf(stats);
+  return literal(sample === undefined ? [] : [sample]);
+}
+
 /** A quoted constant the type accepts, or undefined for a type that has no safe one (an array type included). */
 function typeConstant(type: string): Sql | undefined {
   switch (columnKind(type)) {
@@ -403,7 +421,7 @@ const USE_VALUES: Readonly<Record<ParameterRole, UseValue>> = {
     }
     return stats ? castValue(typeNameOf(stats).replace(/^_/u, '')) : "'44'";
   },
-  array: (_parameter, stats) => (stats ? `ARRAY[${comparisonValue(stats, false)}]::${stats.type.toSql()}[]` : "'{}'"),
+  array: (_parameter, stats) => (stats ? arrayValue(stats) : "'{}'"),
   pattern: (_parameter, stats) => (stats ? "'%test%'" : "'%sample%'"),
   // The column is the other operand, so a cast on the parameter says more about its type.
   arithmetic: ({ cast }, stats) => {

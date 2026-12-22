@@ -1394,4 +1394,48 @@ describeWithPostgres('database tuning advisor', (postgres) => {
       );
     }
   });
+
+  test('recommends an index for bound parameters of several column types, unrestricted and restricted', async () => {
+    await queryRows(
+      sqlDriver,
+      `DROP TABLE IF EXISTS dta_bind;
+       DROP TABLE IF EXISTS dta_bind_notes;
+       DROP TYPE IF EXISTS dta_mood;
+       CREATE TYPE dta_mood AS ENUM ('happy', 'sad', 'calm');
+       CREATE TABLE dta_bind (id serial, int_col integer, uuid_col uuid, enum_col dta_mood, note text);
+       INSERT INTO dta_bind (int_col, uuid_col, enum_col, note)
+         SELECT i % 1000, gen_random_uuid(), (ARRAY['happy', 'sad', 'calm'])[1 + i % 3]::dta_mood, 'note ' || i
+         FROM generate_series(1, 10000) AS i;
+       CREATE TABLE dta_bind_notes (id serial, text_col text) WITH (autovacuum_enabled = false);
+       INSERT INTO dta_bind_notes (text_col) SELECT 'text ' || i FROM generate_series(1, 1000) AS i;
+       ANALYZE dta_bind`
+    );
+    try {
+      const queries = [
+        'SELECT note FROM dta_bind WHERE int_col IN ($1, $2)',
+        'SELECT note FROM dta_bind WHERE uuid_col = $1',
+        'SELECT note FROM dta_bind WHERE enum_col = $1',
+        'SELECT note FROM dta_bind WHERE enum_col = ANY($1)',
+        'SELECT note FROM dta_bind WHERE int_col = ANY($1)',
+        'SELECT note FROM dta_bind WHERE int_col = ANY(ARRAY[$1, $2])',
+        'SELECT id FROM dta_bind_notes WHERE text_col = $1',
+      ];
+
+      for (const driver of [sqlDriver, restrictedDriver(sqlDriver)]) {
+        await queryRows(sqlDriver, 'SELECT hypopg_reset()');
+        const dta = new DatabaseTuningAdvisor(driver, { budgetMb: 100, maxRuntimeSeconds: 120, maxIndexWidth: 3 });
+        const session = await dta.analyzeWorkload({ queryList: queries, minCalls: 1, minAvgTimeMs: 0 });
+
+        expect(session.recommendations.map((rec) => [rec.index.table, rec.index.columns])).toContainEqual([
+          'dta_bind',
+          ['int_col'],
+        ]);
+      }
+    } finally {
+      await queryRows(
+        sqlDriver,
+        'DROP TABLE IF EXISTS dta_bind; DROP TABLE IF EXISTS dta_bind_notes; DROP TYPE IF EXISTS dta_mood'
+      );
+    }
+  });
 });

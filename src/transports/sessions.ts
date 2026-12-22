@@ -1,6 +1,7 @@
 import type { ServerResponse } from 'node:http';
 
 import { errorMessage } from '../errors.ts';
+import { IdleTimer } from '../idle-timer.ts';
 import { log } from '../log.ts';
 
 export const DEFAULT_MAX_SESSIONS = 100;
@@ -10,9 +11,8 @@ export const DEFAULT_SESSION_IDLE_MINUTES = 30;
 export type HeldResponse = Pick<ServerResponse, 'closed' | 'once'>;
 
 interface SessionEntry<T> {
-  /** Requests being served for the session; its idle timer does not run meanwhile. */
-  inFlight: number;
-  timer: NodeJS.Timeout | undefined;
+  /** Held once for each request being served for the session. */
+  idle: IdleTimer;
   transport: T;
 }
 
@@ -45,7 +45,11 @@ export class SessionStore<T extends { close: () => Promise<void> }> {
 
   /** Starts tracking a session, held until `res` closes; after that it is closed if it stays idle. */
   add(id: string, transport: T, res: HeldResponse): void {
-    const entry: SessionEntry<T> = { transport, inFlight: 0, timer: undefined };
+    const idle = new IdleTimer(this.#idleMinutes, () => {
+      log('INFO', `Closing session ${id} after ${this.#idleMinutes} idle minute(s)`);
+      this.close(id, transport);
+    });
+    const entry: SessionEntry<T> = { transport, idle };
     this.#entries.set(id, entry);
     this.#hold(id, entry, res);
   }
@@ -64,33 +68,22 @@ export class SessionStore<T extends { close: () => Promise<void> }> {
    * left while its body was read) ends the hold at once, or its session would never become idle.
    */
   #hold(id: string, entry: SessionEntry<T>, res: HeldResponse): void {
-    entry.inFlight += 1;
-    clearTimeout(entry.timer);
-    entry.timer = undefined;
+    entry.idle.hold();
+    // Looked up again because releasing the timer of a removed session would start it again.
+    const release = () => {
+      this.#entries.get(id)?.idle.release();
+    };
     if (res.closed) {
-      this.#end(id);
+      release();
       return;
     }
-    res.once('close', () => {
-      this.#end(id);
-    });
-  }
-
-  /** A request for the session finished; with none left, the idle timer starts afresh. */
-  #end(id: string): void {
-    const entry = this.#entries.get(id);
-    if (entry) {
-      entry.inFlight -= 1;
-      if (entry.inFlight === 0) {
-        this.#startTimer(id, entry);
-      }
-    }
+    res.once('close', release);
   }
 
   remove(id: string): void {
     const entry = this.#entries.get(id);
     if (entry) {
-      clearTimeout(entry.timer);
+      entry.idle.clear();
       this.#entries.delete(id);
     }
   }
@@ -107,17 +100,5 @@ export class SessionStore<T extends { close: () => Promise<void> }> {
       this.remove(id);
     }
     await Promise.all(entries.map(([id, { transport }]) => closeTransport(id, transport)));
-  }
-
-  #startTimer(id: string, entry: SessionEntry<T>): void {
-    const idleMs = this.#idleMinutes * 60_000;
-    if (idleMs <= 0) {
-      return;
-    }
-    entry.timer = setTimeout(() => {
-      log('INFO', `Closing session ${id} after ${this.#idleMinutes} idle minute(s)`);
-      this.close(id, entry.transport);
-    }, idleMs);
-    entry.timer.unref();
   }
 }

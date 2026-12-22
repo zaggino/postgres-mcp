@@ -7,10 +7,12 @@ import type { IndexConfiguration, IndexCandidate, QueryWeight } from '../../../s
 import { IndexTuningBase, indexCandidate } from '../../../src/index/index-opt-base.ts';
 import { CellError } from '../../../src/sql/cells.ts';
 import { AstNode, loadParser, parseSql } from '../../../src/sql/pg-ast.ts';
+import { QueryValidationError } from '../../../src/sql/query-validator.ts';
 import type { SqlExecutor } from '../../../src/sql/safe-sql.ts';
 import type { Row } from '../../../src/sql/sql-driver.ts';
 import { catalogExecutor, catalogRows, isCatalogQuery } from '../../support/catalog.ts';
 import { fakeExecutor, sentQueries } from '../../support/fake-executor.ts';
+import { databaseError } from '../../support/fake-pool.ts';
 
 const PLAN_CHANGE_PATTERN = /sequential scans replaced|new index scans/u;
 const MB = 1024 * 1024;
@@ -328,6 +330,61 @@ test('a recommended index on a long text column keeps its long text reason throu
   ]);
 });
 
+test.each([
+  [
+    'Postgres rejects',
+    'SELECT * FROM orders WHERE status = 1',
+    databaseError('operator does not exist: text = integer', '42883'),
+  ],
+  [
+    'restricted mode refuses',
+    'SELECT * FROM orders WHERE status = f(1)',
+    new QueryValidationError('Function f is not allowed'),
+  ],
+  ['the parser cannot read', 'SELEC * FROM orders', null],
+])('analyze workload leaves out a query %s and analyzes the others', async (_reason, badQuery, failure) => {
+  const goodQuery = "SELECT * FROM users WHERE name = 'x'";
+  const driver = createDriver((query) => {
+    if (failure && query.includes(badQuery)) {
+      throw failure;
+    }
+    if (query.includes('pg_extension')) {
+      return rows({ extversion: '1.4.0' });
+    }
+    if (query.includes('EXPLAIN')) {
+      return rows({ 'QUERY PLAN': [{ Plan: { 'Total Cost': query.includes('COSTS TRUE') ? 80 : 100 } }] });
+    }
+    if (query.includes('pg_catalog.unnest')) {
+      return ['users', 'orders'].map((table) => ({
+        table_name: table,
+        column_name: table === 'users' ? 'name' : 'status',
+        data_type: 'integer',
+        character_maximum_length: null,
+        avg_width: 4,
+        potential_long_text: false,
+      }));
+    }
+    if (query.includes('pg_stats')) {
+      return rows({ total_width: 10, total_distinct: 100 });
+    }
+    if (query.includes('pg_total_relation_size')) {
+      return rows({ rel_size: 100_000 });
+    }
+    if (query.includes('pg_stat_user_tables')) {
+      return rows({ last_analyze: '2023-01-01 00:00:00+00' });
+    }
+    return [];
+  });
+  const dta = createAdvisor(driver);
+  const generateCandidates = vi.spyOn(dta, 'generateCandidates');
+
+  const session = await dta.analyzeWorkload({ queryList: [badQuery, goodQuery] });
+
+  expect(session.recommendations.map((r) => [r.index.table, r.index.columns])).toEqual([['users', ['name']]]);
+  expect(session.skippedQueries.map(({ query }) => query)).toEqual([badQuery]);
+  expect(generateCandidates.mock.calls[0]?.[0].map(({ query }) => query)).toEqual([goodQuery]);
+});
+
 test('analyze workload rejects on a failing database', async () => {
   const driver = createDriver();
   driver.executeResultSet.mockRejectedValue(new Error('HypoPG not available'));
@@ -556,6 +613,9 @@ test('basic workload analysis recommends indexes for the queried columns', async
             avg_exec_time: 5,
           }
         ),
+        // EXPLAIN without indexes
+        rows({ 'QUERY PLAN': [{ Plan: { 'Total Cost': 100 } }] }), // users.name
+        rows({ 'QUERY PLAN': [{ Plan: { 'Total Cost': 150 } }] }), // orders.user_id
         // information_schema.columns
         rows(
           {
@@ -575,9 +635,6 @@ test('basic workload analysis recommends indexes for the queried columns', async
             potential_long_text: false,
           }
         ),
-        // EXPLAIN without indexes
-        rows({ 'QUERY PLAN': [{ Plan: { 'Total Cost': 100 } }] }), // users.name
-        rows({ 'QUERY PLAN': [{ Plan: { 'Total Cost': 150 } }] }), // orders.user_id
         rows({ rel_size: 10_000 }), // users table size
         rows({ rel_size: 10_000 }), // orders table size
         // pg_stats for size (users.name, orders.user_id)

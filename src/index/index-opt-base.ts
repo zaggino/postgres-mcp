@@ -10,10 +10,12 @@ import * as cell from '../sql/cells.ts';
 import { tablesRead } from '../sql/column-collector.ts';
 import { readPgStatStatements, requireHypopg } from '../sql/extension-utils.ts';
 import { IndexDefinition } from '../sql/index-definition.ts';
-import { AstNode, parseSql } from '../sql/pg-ast.ts';
+import { AstNode, parseSql, SqlParseError } from '../sql/pg-ast.ts';
+import { QueryValidationError } from '../sql/query-validator.ts';
 import type { SqlExecutor } from '../sql/safe-sql.ts';
 import { SafeSqlDriver, queryRows } from '../sql/safe-sql.ts';
 import type { Row } from '../sql/sql-driver.ts';
+import { isStatementError } from '../sql/sql-driver.ts';
 
 export const MAX_NUM_INDEX_TUNING_QUERIES = 10;
 
@@ -50,6 +52,12 @@ export interface QueryWeight {
   readonly query: string;
   readonly stmt: AstNode;
   readonly weight: number;
+}
+
+/** A workload query left out of the analysis because it cannot be explained, and the error that says why. */
+export interface SkippedQuery {
+  readonly query: string;
+  readonly error: unknown;
 }
 
 /** The chosen indexes and the cost of the workload with them. */
@@ -98,6 +106,7 @@ export class IndexTuningResult {
   workloadSource = 'n/a';
   workload: WorkloadQuery[] | null = null;
   recommendations: IndexRecommendationAnalysis[] = [];
+  readonly skippedQueries: SkippedQuery[] = [];
 
   constructor(budgetMb: number) {
     this.budgetMb = budgetMb;
@@ -194,11 +203,19 @@ export abstract class IndexTuningBase {
       return session;
     }
 
-    const parsedWorkload = await this.validateAndParseWorkload(session.workload);
+    const { skippedQueries } = session;
+    const parsedWorkload = await this.validateAndParseWorkload(session.workload, skippedQueries);
 
-    const queryWeights = this.convertWorkloadToQueryWeights(parsedWorkload);
+    const queryWeights = await this.explainableQueries(
+      this.convertWorkloadToQueryWeights(parsedWorkload),
+      skippedQueries
+    );
 
     if (queryWeights.length === 0) {
+      const [firstSkipped] = skippedQueries;
+      if (firstSkipped) {
+        throw firstSkipped.error;
+      }
       return session;
     }
 
@@ -226,8 +243,11 @@ export abstract class IndexTuningBase {
     }
   }
 
-  /** Validate the workload to ensure it is analyzable. */
-  async validateAndParseWorkload(workload: readonly WorkloadQuery[]): Promise<ParsedWorkloadQuery[]> {
+  /** Validate the workload to ensure it is analyzable; a query the parser cannot read is added to `skipped`. */
+  async validateAndParseWorkload(
+    workload: readonly WorkloadQuery[],
+    skipped: SkippedQuery[] = []
+  ): Promise<ParsedWorkloadQuery[]> {
     const validated: ParsedWorkloadQuery[] = [];
     for (const entry of workload) {
       if (entry.query === '') {
@@ -236,7 +256,16 @@ export abstract class IndexTuningBase {
       // Replace parameter placeholders with dummy values
       const queryText = await this.sqlBindParams.replaceParameters(entry.query.trim());
 
-      const { stmts } = await parseSql(queryText);
+      let stmts;
+      try {
+        ({ stmts } = await parseSql(queryText));
+      } catch (error) {
+        if (!(error instanceof SqlParseError)) {
+          throw error;
+        }
+        skipped.push({ query: queryText, error });
+        continue;
+      }
       const stmt = AstNode.from(stmts[0]?.stmt);
       if (!(stmt && this.isAnalyzableStmt(stmt))) {
         continue;
@@ -245,6 +274,30 @@ export abstract class IndexTuningBase {
       validated.push({ ...entry, query: queryText, stmt });
     }
     return validated;
+  }
+
+  /**
+   * The queries that can be explained without hypothetical indexes. One that Postgres rejects or restricted mode
+   * refuses is added to `skipped`; any other failure is not about the query, so it ends the analysis.
+   */
+  private async explainableQueries(
+    queryWeights: readonly QueryWeight[],
+    skipped: SkippedQuery[]
+  ): Promise<QueryWeight[]> {
+    const explainable: QueryWeight[] = [];
+    for (const queryWeight of queryWeights) {
+      try {
+        // The plan is cached, so costing the workload without indexes does not explain the query again.
+        await this.getExplainPlanWithIndexes(queryWeight.query, []);
+        explainable.push(queryWeight);
+      } catch (error) {
+        if (!(isStatementError(error) || error instanceof QueryValidationError)) {
+          throw error;
+        }
+        skipped.push({ query: queryWeight.query, error });
+      }
+    }
+    return explainable;
   }
 
   convertWorkloadToQueryWeights(workload: readonly ParsedWorkloadQuery[]): QueryWeight[] {

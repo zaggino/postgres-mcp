@@ -305,3 +305,53 @@ test('analyze_query_indexes returns a recommendation as structuredContent and th
   });
   expect(fromText).toEqual(structuredContent);
 });
+
+/** `withRecommendableIndex`, but the EXPLAIN of a query on the table `missing` fails with `failure`. */
+function withFailingExplain(failure: Error): QueryHandler {
+  const fallback = withRecommendableIndex();
+  return (query) => {
+    if (query.text.includes('EXPLAIN') && query.text.includes('FROM missing')) {
+      throw failure;
+    }
+    return fallback(query);
+  };
+}
+
+const MISSING_TABLE = databaseError('relation "missing" does not exist', '42P01');
+
+test('analyze_query_indexes reports a query Postgres rejects in skipped_queries next to the recommendations', async () => {
+  const { result } = await callTool(
+    'analyze_query_indexes',
+    { queries: ['SELECT * FROM missing WHERE a = 1', "SELECT * FROM users WHERE name = 'x'"] },
+    withFailingExplain(MISSING_TABLE)
+  );
+
+  expect(result.isError).toBeUndefined();
+  expect(result.structuredContent).toMatchObject({
+    summary: { total_recommendations: 1 },
+    skipped_queries: [{ query: 'SELECT * FROM missing WHERE a = 1', error: 'relation "missing" does not exist' }],
+  });
+});
+
+test('analyze_query_indexes fails with the first error when no query can be explained', async () => {
+  const { result } = await callTool(
+    'analyze_query_indexes',
+    { queries: ['SELEC 1', 'SELECT * FROM missing WHERE a = 1'] },
+    withFailingExplain(MISSING_TABLE)
+  );
+
+  expect(result).toEqual({
+    content: [{ type: 'text', text: 'Error: syntax error at or near "SELEC"' }],
+    isError: true,
+  });
+});
+
+test('analyze_query_indexes fails when the connection is lost during the EXPLAIN of one query', async () => {
+  const { result } = await callTool(
+    'analyze_query_indexes',
+    { queries: ["SELECT * FROM users WHERE name = 'x'", 'SELECT * FROM missing WHERE a = 1'] },
+    withFailingExplain(new Error('socket hang up'))
+  );
+
+  expect(result).toEqual({ content: [{ type: 'text', text: 'Error: socket hang up' }], isError: true });
+});

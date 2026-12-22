@@ -36,6 +36,11 @@ const queryImpactSchema = z.object({
   explain_plan_diff: planText.describe('Plain-text summary of the plan changes; null when a plan cannot be read'),
 });
 
+const skippedQuerySchema = z.object({
+  query: z.string(),
+  error: z.string().describe('Why the query cannot be explained'),
+});
+
 /** The structured result of analyze_workload_indexes and analyze_query_indexes, declared as their outputSchema. */
 export const advisorResultSchema = z.object({
   summary: z.object({
@@ -45,6 +50,10 @@ export const advisorResultSchema = z.object({
   }),
   recommendations: z.array(recommendationSchema),
   query_impact: z.array(queryImpactSchema),
+  skipped_queries: z
+    .array(skippedQuerySchema)
+    .optional()
+    .describe('Queries left out of the analysis; present only when there are any'),
 });
 
 export type AdvisorResult = z.infer<typeof advisorResultSchema>;

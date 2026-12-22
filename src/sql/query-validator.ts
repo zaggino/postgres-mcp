@@ -2,7 +2,7 @@ import { errorMessage } from '../errors.ts';
 import type { JsonObject } from '../json.ts';
 import { isJsonObject } from '../json.ts';
 import { ALLOWED_FUNCTIONS, ALLOWED_NODE_TYPES, ALLOWED_STMT_TYPES } from './allowlists.ts';
-import { parseIndexStmt } from './index-definition.ts';
+import { parseIndexStmt } from './index-stmt.ts';
 import type { AstValue, RawStmtJson } from './pg-ast.ts';
 import { asWrappedNode, classifyField, classifyValue, parseSql, SqlParseError } from './pg-ast.ts';
 import { CallRefusedError } from './sql-driver.ts';

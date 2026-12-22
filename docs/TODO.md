@@ -75,10 +75,6 @@ Four paths in the server resolution and pool retirement have no unit test:
 
 Add the retirement and listing cases to `tests/unit/database-registry.test.ts` and the resolution cases to `tests/unit/config.test.ts`.
 
-## 2026-12-11 · Minor · Refactor · The index advisor carries raw EXPLAIN JSON instead of plan trees
-
-`ExplainPlanTool.generateExplainPlanWithHypotheticalIndexes` (`src/explain/explain-plan.ts`) returns the first EXPLAIN element as `unknown`, without the object check `runExplainQuery` makes. The advisor then validates it again in several places: `isEmptyPlan`, the `isJsonObject` copy in `getExplainPlanWithIndexes`, and `extractCostFromJsonPlan` in `src/index/index-opt-base.ts`, plus `ExplainPlanArtifact.formatPlanSummary` and `createPlanDiff` in `src/artifacts.ts`, which re-parse it inside `try`/`catch` and return `null`. Return a parsed `PlanNode` (or `null`) from one checked helper shared with `runExplainQuery`, and cache trees. Cost then becomes `totalCost`, and the advisor's before, after and diff plan text can use `formatPlanNode` and `diffPlanTrees` directly, the same comparison `HypotheticalPlanComparison` gives `explain_query`. Decide whether a non-numeric `Total Cost` still throws or becomes an infinite cost.
-
 ## 2026-12-21 · Minor · Feature · Statements newer than the parser always run in a transaction
 
 `standaloneStatement` (`src/sql/standalone.ts`) treats SQL that `libpg-query` 18 cannot parse as an ordinary statement, so one that PostgreSQL 19 added and refuses inside a transaction, such as `REPACK`, fails in unrestricted `execute_sql`. Add its node type once the parser knows it. For the same reason `explain_query` refuses a query with PostgreSQL 19-only syntax (`requireOneStatement` in `src/sql/one-statement.ts`), which a parser upgrade alone fixes. `endsTransaction` (`src/sql/standalone.ts`) does not see a `COMMIT` in SQL the parser cannot read either, so when the array-type lookup then fails, `execute_sql` says that the statement was rolled back although the work before the `COMMIT` remains.
@@ -102,6 +98,12 @@ The walk in `src/sql/column-collector.ts` has no scope for the target table of a
 ## 2026-12-22 · Minor · Bug · Some repeated or mixed expressions still leave untyped parameters guessed
 
 A number addend such as `$1 + $2 > 0` beside an interval addend has no common stand-in: `findStandIn` in `src/sql/type-inference.ts` writes the addends it does not ask about all as NULL, all as their guessed values or all as intervals. When Postgres accepts none of these, all of the query's untyped parameters can be guessed. `repeatedParameters` in `src/sql/repeated-expressions.ts` still numbers apart two copies that Postgres takes as one, and Postgres can then reject the statement, when a qualifier names no FROM item by its own name (a join alias, or a schema the FROM item does not write), when a subquery with its own FROM names an outer column without a qualifier, when a repeated expression that contains a subquery is copied into a deeper one, and when the copies differ in another way, such as `pg_catalog.text` beside `text` in a cast.
+
+## 2026-12-22 · Minor · Refactor · The advisor's plan fields are declared nullable but never null
+
+_BREAKING CHANGE REQUIRED_
+
+`before_explain_plan`, `after_explain_plan` and `explain_plan_diff` in `src/index/advisor-result.ts` are always strings, because an unreadable plan fails the call, but the output schema declares them nullable. Drop `.nullable()`. Clients cache the schema, so narrowing the type breaks it.
 
 ## 2026-12-22 · Minor · Bug · An empty result without columns from EXECUTE, FETCH or RETURNING says "No results"
 

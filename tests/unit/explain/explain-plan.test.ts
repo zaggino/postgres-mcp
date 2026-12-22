@@ -95,9 +95,7 @@ describe(ExplainPlanTool, () => {
     expect(executeResultSet).toHaveBeenCalledOnce();
     expect(sentQueries(executeResultSet)[0]).toContain('EXPLAIN (FORMAT JSON) SELECT * FROM users');
     expect(result).toBeInstanceOf(ExplainPlanArtifact);
-    expect(result).toMatchObject({
-      value: JSON.stringify(seqScanPlan, null, 2),
-    });
+    expect(result).toMatchObject({ planTree: { nodeType: 'Seq Scan', relationName: 'users', totalCost: 10 } });
   });
 
   it('explains a plan whose costs and rows the pool parsed as raw JSON numbers', async () => {
@@ -112,7 +110,7 @@ describe(ExplainPlanTool, () => {
     if (!(result instanceof ExplainPlanArtifact)) {
       throw new TypeError('expected an ExplainPlanArtifact');
     }
-    expect(result.value).toContain('"Total Cost": 98765432109876.55');
+    expect(result.planTree).toMatchObject({ totalCost: 98_765_432_109_876.55, planRows: 1_000_003_000_003_000_064 });
   });
 
   it('uses GENERIC_PLAN for bind variables on PostgreSQL 16', async () => {
@@ -185,9 +183,7 @@ describe(ExplainPlanTool, () => {
 
     expect(sentQueries(executeResultSet).at(-1)).toContain('EXPLAIN (FORMAT JSON, ANALYZE) SELECT * FROM users');
     expect(result).toBeInstanceOf(ExplainPlanArtifact);
-    expect(result).toMatchObject({
-      value: JSON.stringify(analyzedPlan, null, 2),
-    });
+    expect(result).toMatchObject({ planTree: { actualRows: 95 }, planningTime: 0.05, executionTime: 1.3 });
   });
 
   it('returns an error result when the database fails', async () => {
@@ -367,6 +363,16 @@ describe(ExplainPlanTool, () => {
       'Plan with hypothetical indexes:\n→ Index Scan (Cost: 0.00..2.00) on users using hypothetical_idx'
     );
     expect(text).toContain('PLAN CHANGES:');
+  });
+
+  it('fails for the advisor when the plan has no total cost', async () => {
+    const { driver, executeResultSet } = createDriver();
+    const { 'Total Cost': _, ...withoutCost } = seqScanPlan.Plan;
+    executeResultSet.mockResolvedValue(cell({ 'QUERY PLAN': [{ Plan: withoutCost }] }));
+
+    await expect(
+      new ExplainPlanTool(driver).generateExplainPlanWithHypotheticalIndexes('SELECT * FROM users', [])
+    ).rejects.toThrow("Cannot read the explain plan: Missing 'Total Cost'");
   });
 
   it('returns the current plan error without creating a hypothetical index', async () => {

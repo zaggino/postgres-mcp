@@ -1,10 +1,10 @@
 import { beforeAll, expect, test, vi } from 'vitest';
 
-import { ExplainPlanArtifact } from '../../../src/artifacts.ts';
+import { diffPlanTrees, ExplainPlanArtifact, PlanNode } from '../../../src/artifacts.ts';
 import type { DatabaseTuningAdvisorOptions } from '../../../src/index/dta-calc.ts';
 import { DatabaseTuningAdvisor } from '../../../src/index/dta-calc.ts';
 import type { IndexConfiguration, IndexCandidate, QueryWeight } from '../../../src/index/index-opt-base.ts';
-import { IndexTuningBase, indexCandidate } from '../../../src/index/index-opt-base.ts';
+import { indexCandidate } from '../../../src/index/index-opt-base.ts';
 import { CellError } from '../../../src/sql/cells.ts';
 import { AstNode, loadParser, parseSql } from '../../../src/sql/pg-ast.ts';
 import { QueryValidationError } from '../../../src/sql/query-validator.ts';
@@ -25,6 +25,18 @@ beforeAll(async () => {
 
 function rows(...items: Row[]): Row[] {
   return items;
+}
+
+/** The EXPLAIN result of a one-node plan. */
+function explainRows(totalCost: number | string): Row[] {
+  const plan = {
+    'Node Type': 'Seq Scan',
+    'Startup Cost': 0,
+    'Total Cost': totalCost,
+    'Plan Rows': 10,
+    'Plan Width': 4,
+  };
+  return rows({ 'QUERY PLAN': [{ Plan: plan }] });
 }
 
 /** The columns the catalog has for the tables the queries of these tests read. */
@@ -353,13 +365,7 @@ test('analyze workload recommends indexes for the workload tables', async () => 
     }
     if (query.includes('EXPLAIN')) {
       // Cost with a hypothetical index, otherwise the current cost
-      return rows({
-        'QUERY PLAN': [
-          {
-            Plan: { 'Total Cost': query.includes('COSTS TRUE') ? 80 : 100 },
-          },
-        ],
-      });
+      return explainRows(query.includes('COSTS TRUE') ? 80 : 100);
     }
     if (query.includes('hypopg_reset')) {
       return [];
@@ -407,7 +413,7 @@ test('a recommended index on a long text column keeps its long text reason throu
       return rows({ extversion: '1.4.0' });
     }
     if (query.includes('EXPLAIN')) {
-      return rows({ 'QUERY PLAN': [{ Plan: { 'Total Cost': query.includes('COSTS TRUE') ? 80 : 100 } }] });
+      return explainRows(query.includes('COSTS TRUE') ? 80 : 100);
     }
     if (query.includes('pg_catalog.unnest')) {
       return rows({
@@ -460,7 +466,7 @@ test.each([
       return rows({ extversion: '1.4.0' });
     }
     if (query.includes('EXPLAIN')) {
-      return rows({ 'QUERY PLAN': [{ Plan: { 'Total Cost': query.includes('COSTS TRUE') ? 80 : 100 } }] });
+      return explainRows(query.includes('COSTS TRUE') ? 80 : 100);
     }
     if (query.includes('pg_catalog.unnest')) {
       return ['users', 'orders'].map((table) => ({
@@ -585,10 +591,22 @@ test('index size estimation handles positive, negative and zero ndistinct', () =
   expect(dta.estimateIndexSizeInternal({ totalWidth: 10, totalDistinct: 0 })).toBe(36); // 18.0 * 1.0 * 2.0
 });
 
-test('a string total cost in a plan is rejected instead of coerced to a number', () => {
-  expect(() => IndexTuningBase.extractCostFromJsonPlan({ Plan: { 'Total Cost': '12.5' } })).toThrow(
-    'Error extracting cost from plan'
-  );
+test('an unreadable plan fails the analysis with the problem instead of skipping its query', async () => {
+  const driver = createDriver((query) => {
+    if (query.includes('pg_extension')) {
+      return rows({ extversion: '1.4.0' });
+    }
+    if (query.includes('pg_stat_user_tables')) {
+      return rows({ last_analyze: '2023-01-01 00:00:00+00' });
+    }
+    return query.includes('EXPLAIN') ? explainRows(query.includes('orders') ? '12.5' : 100) : [];
+  });
+
+  await expect(
+    createAdvisor(driver).analyzeWorkload({
+      queryList: ["SELECT * FROM users WHERE name = 'x'", 'SELECT * FROM orders WHERE user_id = 1'],
+    })
+  ).rejects.toThrow("Cannot read the explain plan: Expected a number for 'Total Cost'");
 });
 
 test('index size estimation fails on NULL column statistics instead of assuming zero width', async () => {
@@ -720,8 +738,8 @@ test('basic workload analysis recommends indexes for the queried columns', async
           }
         ),
         // EXPLAIN without indexes
-        rows({ 'QUERY PLAN': [{ Plan: { 'Total Cost': 100 } }] }), // users.name
-        rows({ 'QUERY PLAN': [{ Plan: { 'Total Cost': 150 } }] }), // orders.user_id
+        explainRows(100), // users.name
+        explainRows(150), // orders.user_id
         // information_schema.columns
         rows(
           {
@@ -746,15 +764,15 @@ test('basic workload analysis recommends indexes for the queried columns', async
         // pg_stats for size (users.name, orders.user_id)
         rows({ total_width: 10, total_distinct: 100 }),
         // EXPLAIN with users.name index
-        rows({ 'QUERY PLAN': [{ Plan: { 'Total Cost': 50 } }] }), // users.name
-        rows({ 'QUERY PLAN': [{ Plan: { 'Total Cost': 150 } }] }), // orders.user_id
+        explainRows(50), // users.name
+        explainRows(150), // orders.user_id
         rows({ total_width: 8, total_distinct: 50 }),
         // EXPLAIN without orders.user_id index
-        rows({ 'QUERY PLAN': [{ Plan: { 'Total Cost': 100 } }] }), // users.name
-        rows({ 'QUERY PLAN': [{ Plan: { 'Total Cost': 75 } }] }), // orders.user_id
+        explainRows(100), // users.name
+        explainRows(75), // orders.user_id
         // EXPLAIN with users.name and orders.user_id indexes
-        rows({ 'QUERY PLAN': [{ Plan: { 'Total Cost': 50 } }] }), // users.name
-        rows({ 'QUERY PLAN': [{ Plan: { 'Total Cost': 75 } }] }), // orders.user_id
+        explainRows(50), // users.name
+        explainRows(75), // orders.user_id
       ])
     ),
     {
@@ -1043,7 +1061,7 @@ test('explain plan diff reports the change from a sequential to an index scan', 
     },
   };
 
-  const diffOutput = ExplainPlanArtifact.createPlanDiff(beforePlan, afterPlan);
+  const diffOutput = diffPlanTrees(PlanNode.fromJsonData(beforePlan.Plan), PlanNode.fromJsonData(afterPlan.Plan));
 
   expect(diffOutput).toContain('PLAN CHANGES:');
   expect(diffOutput).toContain('Cost:');
@@ -1053,9 +1071,6 @@ test('explain plan diff reports the change from a sequential to an index scan', 
   expect(diffOutput).toContain('300329');
   expect(diffOutput).toContain('17212');
   expect(diffOutput).toMatch(PLAN_CHANGE_PATTERN);
-
-  expect(ExplainPlanArtifact.createPlanDiff({}, {})).toBeNull();
-  expect(ExplainPlanArtifact.createPlanDiff({ NotAPlan: {} }, { NotAPlan: {} })).toBeNull();
 });
 
 test('plan text and plan diff name the index of an index scan', () => {
@@ -1084,7 +1099,7 @@ test('plan text and plan diff name the index of an index scan', () => {
   expect(ExplainPlanArtifact.fromJsonData(indexPlan).toText()).toContain(
     'Index Scan (Cost: 0.00..2.00) on users using users_email_idx'
   );
-  expect(ExplainPlanArtifact.createPlanDiff(seqPlan, indexPlan)).toContain(
+  expect(diffPlanTrees(PlanNode.fromJsonData(seqPlan.Plan), PlanNode.fromJsonData(indexPlan.Plan))).toContain(
     '+→ Index Scan on users using users_email_idx'
   );
 });
@@ -1112,7 +1127,9 @@ test('the plan diff counts an index-only scan as a new index scan', () => {
     },
   };
 
-  expect(ExplainPlanArtifact.createPlanDiff(seqPlan, indexOnlyPlan)).toContain('- 1 new index scans used');
+  expect(diffPlanTrees(PlanNode.fromJsonData(seqPlan.Plan), PlanNode.fromJsonData(indexOnlyPlan.Plan))).toContain(
+    '- 1 new index scans used'
+  );
 });
 
 test('the plan diff does not count a bitmap index scan as a new index scan', () => {
@@ -1147,7 +1164,7 @@ test('the plan diff does not count a bitmap index scan as a new index scan', () 
     },
   };
 
-  const diff = ExplainPlanArtifact.createPlanDiff(seqPlan, bitmapPlan);
+  const diff = diffPlanTrees(PlanNode.fromJsonData(seqPlan.Plan), PlanNode.fromJsonData(bitmapPlan.Plan));
 
   expect(diff).toContain('- 1 sequential scans replaced');
   expect(diff).not.toContain('new index scans used');

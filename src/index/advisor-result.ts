@@ -1,14 +1,21 @@
 import { z } from 'zod';
 
 const costBenefitSchema = z.object({
-  base_cost: z.number().nullable().describe('Cost in planner cost units without the indexes; null when not finite'),
-  new_cost: z.number().nullable().describe('Cost in planner cost units with the indexes; null when not finite'),
+  base_cost: z
+    .number()
+    .nullable()
+    .describe('Cost in planner cost units without the indexes; null when there is no recommendation'),
+  new_cost: z
+    .number()
+    .nullable()
+    .describe('Cost in planner cost units with the indexes; null when there is no recommendation'),
   improvement_multiple: z
     .number()
     .nullable()
-    .describe('base_cost / new_cost; null when either cost is zero or not finite'),
+    .describe('base_cost / new_cost; null when either cost is zero or there is no recommendation'),
 });
 
+// Never null, but clients cache the output schema, so narrowing the type would break them.
 const planText = z.string().nullable();
 
 const recommendationSchema = z.object({
@@ -27,13 +34,9 @@ const recommendationSchema = z.object({
 const queryImpactSchema = z.object({
   query: z.string(),
   ...costBenefitSchema.shape,
-  before_explain_plan: planText.describe(
-    'Plain-text plan without the recommended indexes; null when the plan cannot be read'
-  ),
-  after_explain_plan: planText.describe(
-    'Plain-text plan with all recommended indexes; null when the plan cannot be read'
-  ),
-  explain_plan_diff: planText.describe('Plain-text summary of the plan changes; null when a plan cannot be read'),
+  before_explain_plan: planText.describe('Plain-text plan without the recommended indexes'),
+  after_explain_plan: planText.describe('Plain-text plan with all recommended indexes'),
+  explain_plan_diff: planText.describe('Plain-text summary of the plan changes'),
 });
 
 const skippedQuerySchema = z.object({
@@ -66,8 +69,6 @@ export const NO_COSTS: CostBenefit = { base_cost: null, new_cost: null, improvem
 
 /** The costs of one comparison and their ratio; one rule for every place the result reports an improvement. */
 export function costBenefit(baseCost: number, newCost: number): CostBenefit {
-  const base = Number.isFinite(baseCost) ? baseCost : null;
-  const next = Number.isFinite(newCost) ? newCost : null;
-  const multiple = base !== null && next !== null && base > 0 && next > 0 ? base / next : Number.NaN;
-  return { base_cost: base, new_cost: next, improvement_multiple: Number.isFinite(multiple) ? multiple : null };
+  const improvement = baseCost > 0 && newCost > 0 ? baseCost / newCost : null;
+  return { base_cost: baseCost, new_cost: newCost, improvement_multiple: improvement };
 }

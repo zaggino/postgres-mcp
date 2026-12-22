@@ -95,7 +95,7 @@ test('the array type lookup passes restricted mode', async () => {
   const executor = fakeExecutor((query) =>
     isLookup(query) ? [{ oid: ARRAY_OID, element_oid: ELEMENT_OID, delimiter: ';' }] : undefined
   );
-  const table = { columns: [{ name: 'v', typeOid: ARRAY_OID }], rows: [['{x;y}']] };
+  const table = { columns: [{ name: 'v', typeOid: ARRAY_OID }], rows: [['{x;y}']], hasResultSet: true };
 
   const decoded = await decodeArrayColumns(table, new SafeSqlDriver(executor, []));
 
@@ -306,4 +306,28 @@ test('execute_sql returns the result of a VACUUM that finished before its cancel
 
   expect(result).toEqual({ content: [{ type: 'text', text: 'No results' }] });
   expect(fakes.get('a')?.releases.at(-1)).toBe(true);
+});
+
+test.each([
+  { sql: 'SELECT FROM t', names: [], rows: [[], []], expected: '[{},{}]' },
+  { sql: 'SELECT FROM t WHERE false', names: [], rows: [], expected: '[]' },
+  { sql: 'EXECUTE p', names: [], rows: [[], []], expected: '[{},{}]' },
+  { sql: 'DELETE FROM t WHERE false RETURNING a', names: ['a'], rows: [], expected: '[]' },
+])('execute_sql answers $sql, a result set without columns or rows, with $expected', async (scenario) => {
+  const { sql, names, rows, expected } = scenario;
+  const { result } = await callSql(sql, {
+    handler: ({ text }) => [text === sql ? arrayRowsResult(names, rows) : noRowsResult],
+  });
+
+  expect(result).toEqual({ content: [{ type: 'text', text: expected }] });
+});
+
+test.each([
+  'CREATE TABLE x AS SELECT FROM t',
+  'SELECT INTO x FROM a UNION ALL SELECT FROM b',
+  'SELECT FROM t; CREATE TABLE x()',
+])('execute_sql still answers "No results" for %s', async (sql) => {
+  const { result } = await callSql(sql);
+
+  expect(result).toEqual({ content: [{ type: 'text', text: 'No results' }] });
 });

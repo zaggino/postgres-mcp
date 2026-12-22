@@ -10,6 +10,7 @@ import { PoolClosedError, queuedPool } from './connection-queue.ts';
 import { inferParameterTypes } from './parameter-types.ts';
 import type { SessionOptions } from './session.ts';
 import { resetSession, sessionSettings } from './session.ts';
+import { endsWithSelect } from './standalone.ts';
 import { customTypes } from './type-parsers.ts';
 
 const URL_PREFIX = /^(?<scheme>[a-zA-Z][a-zA-Z0-9+.-]*):\/\/(?<netloc>[^/?#]*)/u;
@@ -21,7 +22,7 @@ const DSN_DOUBLE_QUOTE = /(?<key>password\s*=\s*")(?<value>[^"]+)(?<end>")/giu;
 /** One result row, keyed by column name, with values as pg's type parsers produce them. */
 export type Row = Record<string, unknown>;
 
-/** The last statement's result: column names, then rows. No columns means the statement returned no result set. */
+/** The last statement's result: column names, then rows. */
 export interface ResultSet {
   columns: readonly string[];
   rows: Row[];
@@ -33,10 +34,15 @@ export interface TableColumn {
   typeOid: number;
 }
 
-/** The last statement's result with rows as arrays, so duplicate column names keep every value. No columns means no result set. */
+/** The last statement's result with rows as arrays, so duplicate column names keep every value. */
 export interface Table {
   columns: readonly TableColumn[];
   rows: unknown[][];
+  /**
+   * Whether the statement returned a result set, which can have no columns (`SELECT FROM t`). False too for one with no
+   * columns and no rows that did not come from a SELECT (an `EXECUTE` or `FETCH`).
+   */
+  hasResultSet: boolean;
 }
 
 export interface ArrayResultLike {
@@ -538,7 +544,7 @@ export type ParameterTypesOptions = Pick<QueryOptions, 'restrictedSession' | 'pr
 export interface QueryExecutor {
   /** The connection pool behind the executor, when it has one; keys per-connection caches. */
   readonly pool?: DbConnPool;
-  /** The last statement's columns and rows; no columns means it returned no result set. */
+  /** The last statement's columns and rows. */
   executeResultSet: (query: string, params?: readonly unknown[] | null, options?: QueryOptions) => Promise<ResultSet>;
   /** Like executeResultSet without parameters, with rows as arrays so duplicate column names keep every value. */
   executeTable: (query: string, options?: QueryOptions) => Promise<Table>;
@@ -976,9 +982,13 @@ class ClientExecutor implements QueryExecutor {
 
   async executeTable(query: string, options: QueryOptions = {}): Promise<Table> {
     const last = await this.#send(options, () => this.#client.queryArrays(query));
+    const columns = last ? last.fields.map((field) => ({ name: field.name, typeOid: field.dataTypeID })) : [];
+    const rows = last ? last.rows : [];
     return {
-      columns: last ? last.fields.map((field) => ({ name: field.name, typeOid: field.dataTypeID })) : [],
-      rows: last ? last.rows : [],
+      columns,
+      rows,
+      // `fields` and `rows` are empty both for no result set and for one with no columns and no rows.
+      hasResultSet: columns.length > 0 || rows.length > 0 || (await endsWithSelect(query)),
     };
   }
 }

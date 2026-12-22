@@ -536,6 +536,35 @@ test('closeAll also closes a pool retired while its call is still running', asyn
   await running;
 });
 
+test('a pool retired while calls run closes by itself when the last of them ends', async () => {
+  let names = ['one'];
+  const { urls, fakes, poolFactory } = setup((recorded) => datnames(names)(recorded));
+  const reg = registry({ poolFactory, servers: [source()] });
+  const { promise: gate, resolve: release } = Promise.withResolvers<undefined>();
+  const { promise: firstGate, resolve: releaseFirst } = Promise.withResolvers<undefined>();
+  const first = reg.use('one', async () => {
+    await firstGate;
+  });
+  const running = reg.use('one', async (driver) => {
+    await query(driver);
+    await gate;
+  });
+  await vi.advanceTimersByTimeAsync(0);
+  names = [];
+  await reg.list();
+  const retired = fakes[urls.indexOf('postgresql://u:p@h:5432/one')];
+  releaseFirst(undefined);
+  await first;
+  await vi.advanceTimersByTimeAsync(0);
+  expect(retired?.end).not.toHaveBeenCalled();
+
+  release(undefined);
+  await running;
+  await vi.advanceTimersByTimeAsync(0);
+
+  expect(retired?.end).toHaveBeenCalledOnce();
+});
+
 test('closeAll cancels a statement still running, so its call fails and the pool closes', async () => {
   let fake: FakePool | undefined;
   const poolFactory = () => {

@@ -6,10 +6,6 @@ Follow-ups for this repository. Each entry is a heading of the form `## YYYY-MM-
 
 Its agent instructions require the file itself to be updated in the same change that makes a statement in it wrong, and a lesson to be recorded for any non-obvious pitfall, not only after a correction from the user. Its tests follow "one test file per behaviour". Decide which of these to adopt in `AGENTS.md`.
 
-## 2026-11-26 · Minor · Bug · A zero-column SELECT is reported as "no result set"
-
-`executeResultSet` and `executeTable` in `src/sql/sql-driver.ts` both report a result with no columns and a statement without a result set as `columns: []`, so `execute_sql` answers "No results" for `SELECT FROM t`. Telling them apart needs the statement's command tag, which `QueryResultLike` does not carry yet.
-
 ## 2026-11-26 · Minor · Tooling · `promise-function-async` and `strict-boolean-expressions` are switched off
 
 `oxlint.config.ts` switches off `typescript/promise-function-async` (50 findings) and `typescript/strict-boolean-expressions` (40) because some of their fixes change behaviour.
@@ -27,10 +23,6 @@ Discovery of the databases on a config `servers` entry builds each database URI 
 ## 2026-11-26 · Minor · Refactor · `SqlExecutor.pool` exists only to key per-pool caches
 
 `getPostgresVersion` in `src/sql/extension-utils.ts` and the array-type cache in `src/sql/array-types.ts` key their caches by `poolCacheKey` (`executor.pool ?? executor`, `src/sql/sql-driver.ts`), because `DatabaseRegistry.use` builds a new driver on every call; that put an optional `pool` member on `SqlExecutor` with pass-through getters on `SafeSqlDriver` and `SqlDriver`, and the key of an `engineUrl` driver changes between the read and the write. Each call's driver now carries that call's abort signal, so one driver per connection no longer works. Key the cache by the `DbConnPool` (or `IdlePool`) the driver was built on, and remove `pool` from the interface.
-
-## 2026-11-26 · Minor · Refactor · Session and pool idle timers are two implementations
-
-`SessionStore` in `src/transports/sessions.ts` and `IdlePool` in `src/database-registry.ts` each hold a per-entry `setTimeout`, with the in-flight rule and `unref` written twice. A shared `IdleTimer` (start, pause while busy, clear) would serve both, and would own `MAX_IDLE_MINUTES`, the `setTimeout` limit that bounds both timers and is defined next to `IdlePool` for now.
 
 ## 2026-11-27 · Minor · Refactor · Split `src/sql/sql-driver.ts`
 
@@ -51,10 +43,6 @@ About 12 lines in `src/` and 5 in `tests/` that mention upstream or Python, and 
 ## 2026-11-28 · Minor · Refactor · The driver has two row paths
 
 `ClientLike` has `query` (object rows) and `queryArrays` (array rows, `execute_sql` only), with `QueryResultLike`/`ArrayResultLike` and a fake pool that tells the shapes apart (`tests/support/fake-pool.ts`). Make pg array row mode the only wire representation: `executeTable` becomes the one primitive and `executeResultSet` builds object rows from it (last duplicate wins, as pg does), which removes `queryArrays`, `QueryResultLike` and the shape sniffing in the fake pool. Not tagged breaking.
-
-## 2026-11-29 · Minor · Refactor · The restricted-mode rule checks read raw parse-tree JSON
-
-`QueryValidator` in `src/sql/query-validator.ts` walks the tree through `classifyField` (`src/sql/pg-ast.ts`), but the rule checks it calls (`nameParts`, `stringConstant`, `constantStringArgument`, `checkExplain`) still decode their nodes from raw JSON with `asWrappedNode` and `isJsonObject`. The walk and the rules therefore read the tree two ways. Port them to `AstNode` accessors, but not naively: `nameParts` throws on a name part that is not a `String` node, while `nodes()` and `strings()` drop such parts silently, so a direct port would loosen a restricted-mode check.
 
 ## 2026-11-30 · Minor · Security · DDL between the shadow check and the query is not seen
 
@@ -80,7 +68,7 @@ Since domain CHECKs moved to a name-independent arm, `typeArm` in `src/sql/shado
 
 Four paths in the server resolution and pool retirement have no unit test:
 
-- `IdlePool.retire()` in `src/database-registry.ts`: that it still settles when the pool's close fails; that a retired pool closes by itself once its last call in flight finishes, without `closeAll`; and that the registry then drops it from its retired set, so `closeAll` does not end it again.
+- `IdlePool.retire()` in `src/database-registry.ts`: that it still settles when the pool's close fails; and that the registry drops a retired pool that closed by itself from its retired set, so `closeAll` does not end it again.
 - `resolveServer` in `src/config.ts`: that a `${VAR}` holding a string that is not a URL resolves to the error with an empty label.
 - The registry listing: that a server whose resolved URI is an error with a non-empty label lists that label as `server` and names it in the unknown-name message. The existing case uses an empty label.
 - The `${VAR}` success path: that an expanded URI gets the port and database defaults and its label. The resolution table in `tests/unit/config.test.ts` feeds only literal URIs.
@@ -116,3 +104,7 @@ A number addend such as `$1 + $2 > 0` beside an interval addend has no common st
 _BREAKING CHANGE REQUIRED_
 
 `before_explain_plan`, `after_explain_plan` and `explain_plan_diff` in `src/index/advisor-result.ts` are always strings, because an unreadable plan fails the call, but the output schema declares them nullable. Drop `.nullable()`. Clients cache the schema, so narrowing the type breaks it.
+
+## 2026-12-22 · Minor · Bug · An empty result without columns from EXECUTE, FETCH or RETURNING says "No results"
+
+`execute_sql` answers "No results" when an `EXECUTE`, a `FETCH` or a `RETURNING t.*` gives no columns and no rows, although the statement returned a result set; a SELECT gives `[]`. `ClientExecutor.executeTable` (`src/sql/sql-driver.ts`) decides `hasResultSet` from the columns, the rows and, when both are empty, `endsWithSelect` (`src/sql/standalone.ts`), which knows only a SELECT. `pg` does tell the cases apart, in a private field: `_prebuiltEmptyResultObject` of its `Result` stays null unless Postgres sent a RowDescription. Reading it in `pgPool.queryArrays` would cover every statement and make `endsWithSelect` unnecessary, at the price of depending on a field `@types/pg` does not declare.

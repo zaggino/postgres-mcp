@@ -53,8 +53,9 @@ describeWithPostgres('object listings', ({ connectionString, major }) => {
       GRANT SELECT ON inv.readable TO ${ROLE};
       CREATE TABLE inv.granted (id int);
       GRANT ALL ON inv.granted TO ${ROLE};
-      CREATE TABLE inv.partial (id int, secret text);
+      CREATE TABLE inv.partial (id int, secret text, note text);
       GRANT SELECT (id) ON inv.partial TO ${ROLE};
+      GRANT INSERT (note), UPDATE (note), REFERENCES (note) ON inv.partial TO ${ROLE};
       CREATE VIEW inv.v AS SELECT id FROM inv.hidden;
     `);
 
@@ -105,7 +106,13 @@ describeWithPostgres('object listings', ({ connectionString, major }) => {
         column_privileges: [],
       },
       { schema: 'inv', name: 'hidden', type: 'BASE TABLE', privileges: [], column_privileges: [] },
-      { schema: 'inv', name: 'partial', type: 'BASE TABLE', privileges: [], column_privileges: ['SELECT'] },
+      {
+        schema: 'inv',
+        name: 'partial',
+        type: 'BASE TABLE',
+        privileges: [],
+        column_privileges: ['SELECT', 'INSERT', 'UPDATE', 'REFERENCES'],
+      },
       { schema: 'inv', name: 'readable', type: 'BASE TABLE', privileges: ['SELECT'], column_privileges: [] },
     ]);
   });
@@ -169,7 +176,7 @@ describeWithPostgres('object listings', ({ connectionString, major }) => {
     expect(tableAsView).toEqual({});
   });
 
-  test('get_object_details shows which columns a role with column grants can read', async () => {
+  test('get_object_details shows what a role with column grants may do on each column', async () => {
     const details = await call('get_object_details', {
       schema_name: 'inv',
       object_name: 'partial',
@@ -177,10 +184,11 @@ describeWithPostgres('object listings', ({ connectionString, major }) => {
     });
 
     expect(details).toMatchObject({
-      basic: { privileges: [], column_privileges: ['SELECT'] },
+      basic: { privileges: [], column_privileges: ['SELECT', 'INSERT', 'UPDATE', 'REFERENCES'] },
       columns: [
         { column: 'id', privileges: ['SELECT'] },
         { column: 'secret', privileges: [] },
+        { column: 'note', privileges: ['INSERT', 'UPDATE', 'REFERENCES'] },
       ],
     });
   });

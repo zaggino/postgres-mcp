@@ -320,20 +320,22 @@ function position(node: AstNode): number | undefined {
 }
 
 /**
- * Gives the expression an ORDER BY or DISTINCT ON item names: a single name is read as the output column of that name
- * first, and an integer as the output column at that position. Any other item is its own expression. The select list is
- * read once, however many items are asked about.
+ * The expressions the items of an ORDER BY or DISTINCT ON name, each once: a single name is read as the output column of
+ * that name first, and an integer as the output column at that position. Any other item is its own expression. Many
+ * items can name one expression, and reading it for each would take the product of their number and its size.
  */
-export function namedExpressions(targets: readonly AstNode[]): (item: AstNode) => AstNode {
+export function namedExpressions(targets: readonly AstNode[], items: readonly AstNode[]): AstNode[] {
   const placed = placedTargets(targets);
   const byName = new Map(targets.map((target) => [target.string('name'), target]));
-  return (item) => {
+  const expressions = items.map((item) => {
     const name = singleName(item);
     const index = position(item);
     const named = name === undefined ? undefined : byName.get(name);
     const target = named ?? (index === undefined ? undefined : placed[index - 1]);
     return target?.node('val') ?? item;
-  };
+  });
+  // Reading a node again gives a new AstNode over the same `fields`.
+  return [...new Map(expressions.map((node) => [node.fields, node])).values()];
 }
 
 /**

@@ -131,10 +131,6 @@ Add the retirement and listing cases to `tests/unit/database-registry.test.ts` a
 
 The parse-tree side describes a type as `SqlType` (`src/sql/expressions.ts`: a name and `isArray`), and `ColumnProfile` (`src/sql/column-profile.ts`) as `typeName` (`_int4` for an array) with a nullable `elementType`. `catalogTypeName` in `src/sql/pg-types.ts` only converts between them for `accepts` in `src/sql/param-values.ts`, which also derives "is an array" from `elementType` in several places. Give the profile one `type: SqlType` and delete the conversion.
 
-## 2026-12-22 · Minor · Refactor · Every use of the column walk also classifies the parameters
-
-`collectColumns` and `tablesRead` in `src/sql/column-collector.ts` run the same `ColumnWalk` as `collectParameters`, so they also classify every parameter through `ParameterUses` and drop the result. A fault in that code can then break candidate generation and the workload filter, which do not need it. Pass `ParameterUses` to the walk only from `collectParameters`.
-
 ## 2026-12-22 · Minor · Tests · The parameter binder's integration tests sit in the advisor's file
 
 Three tests in `tests/integration/dta-calc.test.ts` are about `SqlBindParams` (`src/sql/bind-params.ts`), and the file has more than 1,500 lines. Move them into `tests/integration/bind-params.test.ts`.
@@ -150,7 +146,3 @@ The walk in `src/sql/column-collector.ts` has no scope for the target table of a
 ## 2026-12-22 · Minor · Bug · Some repeated or mixed expressions still leave untyped parameters guessed
 
 Three query shapes are not covered by the type inference for untyped parameters. When a query has both `date_expression + $1` and `interval_expression + $2`, neither on a plain column, `findStandIn` in `src/sql/type-inference.ts` writes all the parameters it does not ask for in one way: NULL leaves the date operator ambiguous (42725), and the guessed value is not an interval (42883). Postgres then accepts no stand-in, and all of the query's untyped parameters can fall back to guesses. An expression inside a subquery that repeats a GROUP BY key of the outer query is not linked to it, because `expressionsOf` in `src/sql/repeated-expressions.ts` does not enter the queries inside a `SelectStmt`, so the two copies get different numbers and Postgres can reject the statement. Two expressions that Postgres takes as the same but that are written differently are not linked either, because the comparison is of the syntax of the text: `date_trunc('day', age(t.created) + $1)` with `GROUP BY date_trunc('day', age(created) + $2)`, and `pg_catalog.to_char(...)` beside `to_char(...)`. Postgres refuses each with two numbers (42803) and accepts it with one.
-
-## 2026-12-22 · Minor · Performance · Many ORDER BY items that name one wide expression block the server
-
-The walk in `src/sql/column-collector.ts` resolves each ORDER BY and DISTINCT ON item to the output column it names and walks that expression again for every item. The time is the product of the number of items and the size of the expression, and it is spent in synchronous code that no timeout or cancellation can interrupt. `SELECT ARRAY[a, a, ..., $1] FROM t ORDER BY 1, 1, ...` with 2000 of each is 12 KB and takes 3.4 s. Walk each named expression once per clause, as `keysOf` in `src/sql/repeated-expressions.ts` does by keeping one entry per `fields` object.

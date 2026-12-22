@@ -924,3 +924,16 @@ test('subqueries that each order by the alias of the inner one are walked once',
 
   await expect(parametersOf(sql, {})).resolves.toEqual([{ param: '$1', use: 'other' }]);
 });
+
+const WIDE = `ARRAY[${'a, '.repeat(3000)}a]`;
+
+test.each<[string, string, ColumnRole]>([
+  ['ORDER BY position', `SELECT ${WIDE} FROM t ORDER BY 1${', 1'.repeat(3000)}`, 'sort'],
+  ['ORDER BY name', `SELECT ${WIDE} AS k FROM t ORDER BY k${', k'.repeat(3000)}`, 'sort'],
+  ['DISTINCT ON position', `SELECT DISTINCT ON (1${', 1'.repeat(3000)}) ${WIDE} FROM t`, 'used'],
+])(
+  'thousands of items that name one wide expression by %s are read without blocking the server',
+  async (_by, sql, role) => {
+    await expect(rolesOf(sql, { t: ['a'] })).resolves.toEqual({ t: { a: role } });
+  }
+);

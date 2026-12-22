@@ -1595,4 +1595,29 @@ describeWithPostgres('database tuning advisor', (postgres) => {
       );
     }
   });
+
+  test('leaves out the queries that cannot be explained and recommends for the rest, unrestricted and restricted', async () => {
+    await setupTestTables(sqlDriver);
+    try {
+      const missingTable = 'SELECT * FROM dta_missing WHERE a = 1';
+      const unparsable = 'SELEC * FROM orders';
+      const refused = 'SELECT id FROM orders WHERE id = lo_creat(-1)';
+      const good = 'SELECT * FROM orders WHERE user_id = 42';
+
+      for (const [driver, bad] of [
+        [sqlDriver, [missingTable, unparsable]],
+        [restrictedDriver(sqlDriver), [missingTable, unparsable, refused]],
+      ] as const) {
+        const dta = new DatabaseTuningAdvisor(driver, { budgetMb: 100, maxRuntimeSeconds: 120, maxIndexWidth: 3 });
+        const session = await dta.analyzeWorkload({ queryList: [...bad, good] });
+
+        expect(session.recommendations.map((rec) => [rec.index.table, rec.index.columns])).toEqual([
+          ['orders', ['user_id']],
+        ]);
+        expect(session.skippedQueries.map(({ query }) => query)).toEqual(bad);
+      }
+    } finally {
+      await cleanupTestTables(sqlDriver);
+    }
+  });
 });

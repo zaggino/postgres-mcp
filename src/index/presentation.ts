@@ -1,5 +1,5 @@
 import { ExplainPlanArtifact } from '../artifacts.ts';
-import { UsageError } from '../errors.ts';
+import { errorMessage, UsageError } from '../errors.ts';
 import type { AdvisorRecommendation, AdvisorResult, QueryImpact } from './advisor-result.ts';
 import { costBenefit, NO_COSTS } from './advisor-result.ts';
 import type { IndexCandidate, IndexTuningResult } from './index-opt-base.ts';
@@ -74,6 +74,10 @@ export class TextPresentation {
       },
       recommendations: this.buildRecommendationsList(session),
       query_impact: await this.generateQueryImpact(session),
+      // Absent when empty: a client holding an output schema without this field rejects a result that has it.
+      ...(session.skippedQueries.length > 0 && {
+        skipped_queries: session.skippedQueries.map(({ query, error }) => ({ query, error: errorMessage(error) })),
+      }),
     };
 
     return result;

@@ -127,10 +127,6 @@ Add the retirement and listing cases to `tests/unit/database-registry.test.ts` a
 
 `standaloneStatement` (`src/sql/standalone.ts`) treats SQL that `libpg-query` 18 cannot parse as an ordinary statement, so one that PostgreSQL 19 added and refuses inside a transaction, such as `REPACK`, fails in unrestricted `execute_sql`. Add its node type once the parser knows it.
 
-## 2026-12-22 · Major · Bug · One query whose EXPLAIN fails aborts the whole workload analysis
-
-`evaluateConfigurationCost` in `src/index/index-opt-base.ts` runs the EXPLAIN of every workload query without catching its failure, so one query Postgres rejects makes `analyze_workload_indexes` and `analyze_query_indexes` fail although the others could be analyzed. It happens for a query on a dropped table, and for a parameter `parameterValue` (`src/sql/param-values.ts`) cannot type, such as a function argument or a value compared with a scalar subquery. Skip such a query and name it with its error in a new optional field of the advisor's result (`src/index/advisor-result.ts`).
-
 ## 2026-12-22 · Minor · Bug · Parameters of an UPDATE, DELETE or INSERT are guessed from the column name
 
 The walk in `src/sql/column-collector.ts` has no scope for the target table of a data-modifying statement, so outside a SELECT in it `parameterValue` (`src/sql/param-values.ts`) guesses from the column's name, and `INSERT ... VALUES ($1)` always gets `'44'`. A date or uuid column whose name does not say so gets a value Postgres rejects. It affects `explain_query` on PostgreSQL 15, and on every version for a statement with a `LIKE`. Remedy: give the walk a level that holds the target table (and the `FROM` or `USING` items), and pair the values of an INSERT with its column list.
@@ -146,3 +142,11 @@ The parse-tree side describes a type as `SqlType` (`src/sql/expressions.ts`: a n
 ## 2026-12-22 · Minor · Tests · The parameter binder's integration tests sit in the advisor's file
 
 Three tests in `tests/integration/dta-calc.test.ts` are about `SqlBindParams` (`src/sql/bind-params.ts`), and the file has more than 1,500 lines. Move them to `tests/integration/bind-params.test.ts`.
+
+## 2026-12-22 · Minor · Bug · A parameter whose type only its context gives is bound to a value Postgres rejects
+
+`parameterValue` (`src/sql/param-values.ts`) cannot tell the type of a function argument or of a value compared with a scalar subquery, so it guesses, and Postgres rejects the bound query when the guess has the wrong type. The index advisor then leaves the query out (`skipped_queries`), and `explain_query` fails where it binds values (PostgreSQL 15, or a `LIKE`).
+
+## 2026-12-22 · Major · Security · A read-only tool can write in unrestricted mode through a second statement
+
+`explainStatement` (`src/explain/explain-plan.ts`) puts `EXPLAIN` in front of the text it is given, which covers only the first statement, and nothing checks that there is only one. In unrestricted mode, `explain_query` and the two advisor tools therefore run the rest: `SELECT a FROM t; COMMIT; DELETE FROM t` ends the READ ONLY transaction and the `DELETE` is kept, although the tools are annotated `readOnlyHint`, which a client may use to skip its approval prompt. Restricted mode refuses the `COMMIT`. Remedy: parse the text and refuse more than one statement, and decide what to do with SQL the parser cannot read.

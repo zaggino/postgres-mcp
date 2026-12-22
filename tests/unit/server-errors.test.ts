@@ -305,3 +305,59 @@ test('analyze_query_indexes returns a recommendation as structuredContent and th
   });
   expect(fromText).toEqual(structuredContent);
 });
+
+/** `withRecommendableIndex`, but the EXPLAIN of a query on the table `missing` fails with `failure`. */
+function withFailingExplain(failure: Error): QueryHandler {
+  const fallback = withRecommendableIndex();
+  return (query) => {
+    if (query.text.includes('EXPLAIN') && query.text.includes('FROM missing')) {
+      throw failure;
+    }
+    return fallback(query);
+  };
+}
+
+const MISSING_TABLE = databaseError('relation "missing" does not exist', '42P01');
+
+test('analyze_query_indexes reports a query Postgres rejects in skipped_queries next to the recommendations', async () => {
+  const { result } = await callTool(
+    'analyze_query_indexes',
+    { queries: ['SELECT * FROM missing WHERE a = 1', "SELECT * FROM users WHERE name = 'x'"] },
+    withFailingExplain(MISSING_TABLE)
+  );
+
+  expect(result.isError).toBeUndefined();
+  expect(result.structuredContent).toMatchObject({
+    summary: { total_recommendations: 1 },
+    skipped_queries: [{ query: 'SELECT * FROM missing WHERE a = 1', error: 'relation "missing" does not exist' }],
+  });
+});
+
+test('analyze_query_indexes fails with the error of the first query when none can be explained', async () => {
+  const { result } = await callTool(
+    'analyze_query_indexes',
+    { queries: ['SELECT * FROM missing WHERE a = 1', 'SELEC 1'] },
+    withFailingExplain(MISSING_TABLE)
+  );
+
+  expect(result).toEqual({
+    content: [{ type: 'text', text: 'Error: relation "missing" does not exist' }],
+    isError: true,
+  });
+});
+
+test.each([
+  ['a lost connection', new Error('socket hang up')],
+  ['a server shutdown', databaseError('terminating connection due to administrator command', '57P01')],
+  ['a cancel from another session', databaseError('canceling statement due to user request', '57014')],
+  ['a lock timeout', databaseError('canceling statement due to lock timeout', '55P03')],
+  ['a full disk', databaseError('could not extend file', '53100')],
+])('analyze_query_indexes fails, without skipping the query, on %s during its EXPLAIN', async (_cause, failure) => {
+  const { result } = await callTool(
+    'analyze_query_indexes',
+    { queries: ["SELECT * FROM users WHERE name = 'x'", 'SELECT * FROM missing WHERE a = 1'] },
+    withFailingExplain(failure)
+  );
+
+  expect(result).toEqual({ content: [{ type: 'text', text: `Error: ${failure.message}` }], isError: true });
+});

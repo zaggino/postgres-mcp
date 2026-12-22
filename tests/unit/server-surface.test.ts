@@ -262,6 +262,7 @@ test('the index advisor tools publish the same output schema with these fields',
           },
         },
       ],
+      skipped_queries: [{ required: ['query', 'error'], properties: { query: null, error: null } }],
     },
   });
 });

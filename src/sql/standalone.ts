@@ -116,6 +116,25 @@ export async function standaloneStatement(sql: string): Promise<StandaloneStatem
 }
 
 /**
+ * Whether the last statement of `sql` is a query that returns a result set, which Postgres can send with no columns
+ * (`SELECT FROM t`). False for SELECT INTO, and for SQL the parser cannot read.
+ */
+export async function returnsRows(sql: string): Promise<boolean> {
+  const stmts = await statementsOf(sql);
+  let stmt = stmts.at(-1);
+  if (!stmt?.is('SelectStmt')) {
+    return false;
+  }
+  // A set operation keeps its INTO in the leftmost arm.
+  let arm = stmt.node('larg');
+  while (arm) {
+    stmt = arm;
+    arm = stmt.node('larg');
+  }
+  return !stmt.node('intoClause');
+}
+
+/**
  * Whether a statement of `sql` ends the transaction the call opened, so that a later rollback cannot undo all of it.
  * False for SQL the parser cannot read.
  */

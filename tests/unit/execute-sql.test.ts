@@ -307,3 +307,24 @@ test('execute_sql returns the result of a VACUUM that finished before its cancel
   expect(result).toEqual({ content: [{ type: 'text', text: 'No results' }] });
   expect(fakes.get('a')?.releases.at(-1)).toBe(true);
 });
+
+test.each([
+  { name: 'one empty object per row', rows: [[], []], expected: '[{},{}]' },
+  { name: 'an empty list when it has no rows', rows: [], expected: '[]' },
+])('execute_sql answers a zero-column SELECT with $name', async ({ rows, expected }) => {
+  const { result } = await callSql('SELECT FROM t', {
+    handler: ({ text }) => [text === 'SELECT FROM t' ? arrayRowsResult([], rows) : noRowsResult],
+  });
+
+  expect(result).toEqual({ content: [{ type: 'text', text: expected }] });
+});
+
+test.each([
+  'CREATE TABLE x AS SELECT FROM t',
+  'SELECT INTO x FROM a UNION ALL SELECT FROM b',
+  'SELECT FROM t; CREATE TABLE x()',
+])('execute_sql still answers "No results" for %s', async (sql) => {
+  const { result } = await callSql(sql);
+
+  expect(result).toEqual({ content: [{ type: 'text', text: 'No results' }] });
+});

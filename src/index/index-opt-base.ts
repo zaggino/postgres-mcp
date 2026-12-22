@@ -1,7 +1,7 @@
 import { readFileSync } from 'node:fs';
 
 import { errorMessage, UsageError } from '../errors.ts';
-import { ExplainPlanTool, MultipleStatementsError } from '../explain/explain-plan.ts';
+import { ExplainPlanTool } from '../explain/explain-plan.ts';
 import { isJsonObject } from '../json.ts';
 import { log, logLine } from '../log.ts';
 import { SqlBindParams } from '../sql/bind-params.ts';
@@ -10,6 +10,7 @@ import * as cell from '../sql/cells.ts';
 import { tablesRead } from '../sql/column-collector.ts';
 import { readPgStatStatements, requireHypopg } from '../sql/extension-utils.ts';
 import { IndexDefinition } from '../sql/index-definition.ts';
+import { MultipleStatementsError } from '../sql/one-statement.ts';
 import { AstNode, parseSql, SqlParseError } from '../sql/pg-ast.ts';
 import { QueryValidationError } from '../sql/query-validator.ts';
 import type { SqlExecutor } from '../sql/safe-sql.ts';

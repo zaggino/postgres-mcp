@@ -5,8 +5,10 @@ import pg from 'pg';
 
 import { errorMessage } from '../errors.ts';
 import { log, logLine } from '../log.ts';
+import * as cell from './cells.ts';
 import type { QueuedPool } from './connection-queue.ts';
 import { PoolClosedError, queuedPool } from './connection-queue.ts';
+import { requireOneStatement } from './one-statement.ts';
 import type { SessionOptions } from './session.ts';
 import { resetSession, sessionSettings } from './session.ts';
 import { customTypes } from './type-parsers.ts';
@@ -482,6 +484,9 @@ export interface QueryOptions {
 /** Per-call options of `transaction`. */
 export type TransactionOptions = Pick<QueryOptions, 'restrictedSession' | 'readOnly'>;
 
+/** Per-call options of `parameterTypes`. */
+export type ParameterTypesOptions = Pick<QueryOptions, 'restrictedSession' | 'precheck'>;
+
 /** Runs queries; what a transaction body gets. */
 export interface QueryExecutor {
   /** The connection pool behind the executor, when it has one; keys per-connection caches. */
@@ -496,6 +501,8 @@ export interface QueryExecutor {
 export interface SqlExecutor extends QueryExecutor {
   /** Runs `fn` in one transaction; its queries share the connection, statement timeout and cancellation. A throw rolls back. */
   transaction: <R>(fn: (tx: QueryExecutor) => Promise<R>, options?: TransactionOptions) => Promise<R>;
+  /** The type OIDs Postgres infers for `$1..$n` of the one statement `query`, in order. */
+  parameterTypes: (query: string, options?: ParameterTypesOptions) => Promise<number[]>;
 }
 
 /**
@@ -989,6 +996,24 @@ export class SqlDriver implements SqlExecutor {
   ): Promise<R> {
     // Picked one by one: a caller's wider QueryOptions could carry `autocommit`, which would drop the transaction.
     return await this.#run(fn, { restrictedSession, readOnly });
+  }
+
+  async parameterTypes(query: string, { restrictedSession, precheck }: ParameterTypesOptions = {}): Promise<number[]> {
+    // Before anything is sent: in `PREPARE name AS a; b`, Postgres would run b.
+    await requireOneStatement(query);
+    // Read-only also sets standard_conforming_strings, so Postgres splits statements as the parser does.
+    const rows = await this.transaction(
+      async (tx) => {
+        await tx.executeResultSet(`PREPARE postgres_mcp_types AS ${query}`, null, { precheck });
+        // The operator is qualified because the search_path is untrusted in unrestricted mode.
+        const lookup = await tx.executeResultSet(
+          "SELECT parameter_types::pg_catalog.oid[] AS parameter_types FROM pg_catalog.pg_prepared_statements WHERE name OPERATOR(pg_catalog.=) 'postgres_mcp_types'"
+        );
+        return lookup.rows;
+      },
+      { restrictedSession, readOnly: true }
+    );
+    return cell.numberArray(cell.single(rows), 'parameter_types');
   }
 
   async #run<R>(

@@ -60,6 +60,25 @@ const OTHER_CONSTANTS: ReadonlyMap<string, string> = new Map([
   ...EMPTY_RANGES,
 ]);
 
+/**
+ * Constants for a parameter that is cast to the type or inferred to have it. A column of one of these types without
+ * statistics is compared with NULL, so they are not in `OTHER_CONSTANTS`.
+ */
+const PARAMETER_CONSTANTS: ReadonlyMap<string, string> = new Map([
+  ['regconfig', 'simple'],
+  ['regclass', 'pg_class'],
+  ['jsonpath', '$'],
+  ['tsvector', 'sample'],
+  ['xml', ''],
+  ['point', '(0,0)'],
+  ['box', '(0,0),(1,1)'],
+  ['line', '{1,0,0}'],
+  ['lseg', '[(0,0),(1,1)]'],
+  ['path', '((0,0),(1,1))'],
+  ['polygon', '((0,0),(1,1))'],
+  ['circle', '<(0,0),1>'],
+]);
+
 const NOON = '12:00:00';
 /** Unquoted text, like `OTHER_CONSTANTS`. */
 const KIND_DEFAULTS: Readonly<Record<Exclude<ColumnKind, 'other'>, Readonly<Record<ComparisonUse, string>>>> = {
@@ -79,7 +98,7 @@ function constantOf(kind: ColumnKind, typeName: string, use: ComparisonUse): str
 
 /** The constant of a type named by a cast; an array type has no safe one. */
 function typeConstant({ type, isArray }: SqlType, use: ComparisonUse): string | undefined {
-  return isArray ? undefined : constantOf(columnKind(type), type, use);
+  return isArray ? undefined : (constantOf(columnKind(type), type, use) ?? PARAMETER_CONSTANTS.get(type));
 }
 
 /** A small +/- adjustment (5%, 1 around zero) around the most common value, by the column's type; never out of range. */
@@ -428,4 +447,22 @@ export function parameterValue(parameter: ParameterUse, profile: ColumnProfile |
   }
   const { castDecides, value } = USE_VALUES[use];
   return cast && castDecides ? castValue(cast, use, profile) : value(profile, parameter);
+}
+
+/**
+ * The value of a parameter whose type Postgres inferred. That is the type of the parameter itself, not of an operand
+ * beside it, so the rules of `USE_VALUES` do not apply.
+ */
+export function inferredValue({ use }: ParameterUse, type: ColumnProfile): string {
+  const { cast, elementType, firstLabel, kind, typeName } = type;
+  // An extension type can share the name of a built-in one and reject its constant.
+  if (cast === undefined && kind === 'other' && firstLabel === null && elementType === null) {
+    return columnLiteral(undefined, type);
+  }
+  // A function argument is often a month, a scale or a fraction, where the sample number is out of range.
+  if (use === 'other' && (kind === 'integer' || kind === 'float')) {
+    return columnLiteral('1', type);
+  }
+  const text = columnText(type, isComparisonUse(use) ? use : 'equality') ?? PARAMETER_CONSTANTS.get(typeName);
+  return columnLiteral(text, type);
 }

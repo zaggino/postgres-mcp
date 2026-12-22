@@ -41,19 +41,22 @@ class SafeQueryExecutor<E extends QueryExecutor = QueryExecutor> implements Quer
   }
 
   async executeResultSet(query: string, params: readonly unknown[] | null = null): Promise<ResultSet> {
-    return await this.#restricted(query, (prefixed, checkedOptions) =>
+    return await this.restricted(query, (prefixed, checkedOptions) =>
       this.inner.executeResultSet(prefixed, params, checkedOptions)
     );
   }
 
   async executeTable(query: string): Promise<Table> {
-    return await this.#restricted(query, (prefixed, checkedOptions) =>
+    return await this.restricted(query, (prefixed, checkedOptions) =>
       this.inner.executeTable(prefixed, checkedOptions)
     );
   }
 
   /** Checks the query, then runs it prefixed. */
-  async #restricted<T>(query: string, run: (prefixed: string, options: QueryOptions) => Promise<T>): Promise<T> {
+  protected async restricted<T>(
+    query: string,
+    run: (prefixed: string, options: QueryOptions) => Promise<T>
+  ): Promise<T> {
     const validator = new QueryValidator();
     await validator.validate(query);
     const options: QueryOptions = {
@@ -69,6 +72,12 @@ class SafeQueryExecutor<E extends QueryExecutor = QueryExecutor> implements Quer
 export class SafeSqlDriver extends SafeQueryExecutor<SqlExecutor> implements SqlExecutor {
   async transaction<R>(fn: (tx: QueryExecutor) => Promise<R>): Promise<R> {
     return await this.inner.transaction((tx) => fn(new SafeQueryExecutor(tx, this.trustedRoles)), RESTRICTED_SESSION);
+  }
+
+  async parameterTypes(query: string): Promise<number[]> {
+    return await this.restricted(query, (prefixed, { restrictedSession, precheck }) =>
+      this.inner.parameterTypes(prefixed, { restrictedSession, precheck })
+    );
   }
 
   static sqlToQuery(sql: string | Identifier): string {

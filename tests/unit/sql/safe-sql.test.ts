@@ -6,7 +6,9 @@ import { paramSqlToQuery } from '../../../src/sql/literal.ts';
 import { QueryValidationError } from '../../../src/sql/query-validator.ts';
 import { SafeSqlDriver, queryRows } from '../../../src/sql/safe-sql.ts';
 import type { Precheck, QueryOptions } from '../../../src/sql/sql-driver.ts';
+import { DbConnPool, SqlDriver } from '../../../src/sql/sql-driver.ts';
 import { fakeExecutor } from '../../support/fake-executor.ts';
+import { createFakePool, noRowsResult, rowsResult } from '../../support/fake-pool.ts';
 
 const PREFIX = '/* postgres-mcp */ ';
 
@@ -896,5 +898,37 @@ describe('SafeSqlDriver.transaction', () => {
 
     expect(inner.executeResultSet).toHaveBeenCalledOnce();
     expect(inner.executeResultSet.mock.calls[0]?.[0]).toBe(`${PREFIX}SELECT 1`);
+  });
+});
+
+describe('SafeSqlDriver.parameterTypes', () => {
+  it.each(['DELETE FROM t WHERE id = $1', 'SELECT pg_read_file($1)'])(
+    'refuses %s without handing it to the inner driver',
+    async (query) => {
+      const inner = fakeExecutor(() => []);
+
+      await expect(new SafeSqlDriver(inner, []).parameterTypes(query)).rejects.toThrow('Error validating query');
+
+      expect(inner.parameterTypes).not.toHaveBeenCalled();
+    }
+  );
+
+  it('never sends PREPARE when the shadow precheck refuses the call', async () => {
+    const fake = createFakePool(({ text }) =>
+      text.includes('trusted_owner') ? [rowsResult([{ arm: 0, schema: 'public', name: 'lower' }])] : [noRowsResult]
+    );
+    const conn = new DbConnPool('postgresql://user:pass@localhost/db', () => fake.pool);
+
+    await expect(new SafeSqlDriver(new SqlDriver({ conn }), []).parameterTypes('SELECT lower($1)')).rejects.toThrow(
+      'function public.lower outside pg_catalog shadows'
+    );
+
+    // The first statement is the connection probe.
+    expect(fake.queries.map((query) => query.text).slice(1)).toEqual([
+      expect.stringContaining('search_path'),
+      'BEGIN TRANSACTION READ ONLY',
+      expect.stringContaining('trusted_owner'),
+      'ROLLBACK',
+    ]);
   });
 });

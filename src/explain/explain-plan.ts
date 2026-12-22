@@ -1,12 +1,12 @@
 import { ErrorResult, ExplainPlanArtifact, HypotheticalPlanComparison } from '../artifacts.ts';
-import { errorMessage, UsageError } from '../errors.ts';
+import { errorMessage } from '../errors.ts';
 import { isJsonObject } from '../json.ts';
 import { SqlBindParams } from '../sql/bind-params.ts';
 import { CatalogColumns } from '../sql/catalog-columns.ts';
 import * as cell from '../sql/cells.ts';
 import { getPostgresVersion } from '../sql/extension-utils.ts';
 import type { IndexDefinition } from '../sql/index-definition.ts';
-import { parseSql } from '../sql/pg-ast.ts';
+import { requireOneStatement } from '../sql/one-statement.ts';
 import type { SqlExecutor } from '../sql/safe-sql.ts';
 import { SafeSqlDriver, queryRows } from '../sql/safe-sql.ts';
 import type { Row } from '../sql/sql-driver.ts';
@@ -44,25 +44,6 @@ interface ExplainOptions {
   readonly analyze?: boolean;
   readonly genericPlan?: boolean;
   readonly hypotheticalIndexes?: readonly IndexDefinition[];
-}
-
-/** The SQL to explain holds several statements. */
-export class MultipleStatementsError extends UsageError {
-  constructor(count: number) {
-    super(`Only one statement can be explained, but the SQL has ${count}`);
-    this.name = 'MultipleStatementsError';
-  }
-}
-
-/**
- * EXPLAIN covers only the first statement of the text after it. Postgres would run the others, and a COMMIT among them
- * ends the READ ONLY transaction. SQL the parser cannot read is refused too, since its statements cannot be counted.
- */
-async function requireOneStatement(query: string): Promise<void> {
-  const { stmts } = await parseSql(query);
-  if (stmts.length > 1) {
-    throw new MultipleStatementsError(stmts.length);
-  }
 }
 
 /** The EXPLAIN statement, preceded by one `hypopg_create_index` call per hypothetical index. */

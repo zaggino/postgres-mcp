@@ -10,6 +10,29 @@ import { SafeSqlDriver } from './safe-sql.ts';
 import type { Row } from './sql-driver.ts';
 import { parseArrayLiteral } from './type-parsers.ts';
 
+/** Follows a domain down `chain` to its base type. */
+const DOMAIN_ARM = `
+              UNION ALL
+              SELECT d.oid, d.typtype, d.typbasetype
+              FROM chain c
+              JOIN pg_catalog.pg_type d ON d.oid = c.typbasetype
+              WHERE c.typtype = 'd'`;
+
+const TYPE_COLUMNS = `n.nspname AS type_schema,
+                   t.typname AS type_name,
+                   t.typcategory = 'S' AS is_string,
+                   (SELECT l.enumlabel FROM pg_catalog.pg_enum l
+                    WHERE l.enumtypid = COALESCE(e.oid, t.oid) ORDER BY l.enumsortorder LIMIT 1) AS first_label,
+                   e.typname AS element_type,
+                   en.nspname AS element_schema,
+                   COALESCE(pg_catalog.pg_type_is_visible(e.oid), false) AS element_visible`;
+
+const TYPE_JOINS = `FROM chain c
+            JOIN pg_catalog.pg_type t ON t.oid = c.oid
+            JOIN pg_catalog.pg_namespace n ON n.oid = t.typnamespace
+            LEFT JOIN pg_catalog.pg_type e ON e.oid = t.typelem AND t.typcategory = 'A'
+            LEFT JOIN pg_catalog.pg_namespace en ON en.oid = e.typnamespace`;
+
 /**
  * The column is found by table oid and name, which also covers a materialized view. A domain, also one over another
  * domain, is read as its innermost base type. pg_stats is keyed by names, so those are matched too.
@@ -19,31 +42,30 @@ const PROFILE_QUERY = `
               SELECT d.oid, d.typtype, d.typbasetype
               FROM pg_catalog.pg_attribute a
               JOIN pg_catalog.pg_type d ON d.oid = a.atttypid
-              WHERE a.attrelid = {}::oid AND a.attname = {} AND NOT a.attisdropped
-              UNION ALL
-              SELECT d.oid, d.typtype, d.typbasetype
-              FROM chain c
-              JOIN pg_catalog.pg_type d ON d.oid = c.typbasetype
-              WHERE c.typtype = 'd'
+              WHERE a.attrelid = {}::oid AND a.attname = {} AND NOT a.attisdropped${DOMAIN_ARM}
             )
-            SELECT n.nspname AS type_schema,
-                   t.typname AS type_name,
-                   t.typcategory = 'S' AS is_string,
-                   (SELECT l.enumlabel FROM pg_catalog.pg_enum l
-                    WHERE l.enumtypid = COALESCE(e.oid, t.oid) ORDER BY l.enumsortorder LIMIT 1) AS first_label,
-                   e.typname AS element_type,
-                   en.nspname AS element_schema,
-                   COALESCE(pg_catalog.pg_type_is_visible(e.oid), false) AS element_visible,
+            SELECT ${TYPE_COLUMNS},
                    s.most_common_vals AS common_vals,
                    s.most_common_freqs AS common_freqs,
                    s.histogram_bounds
-            FROM chain c
-            JOIN pg_catalog.pg_type t ON t.oid = c.oid
-            JOIN pg_catalog.pg_namespace n ON n.oid = t.typnamespace
-            LEFT JOIN pg_catalog.pg_type e ON e.oid = t.typelem AND t.typcategory = 'A'
-            LEFT JOIN pg_catalog.pg_namespace en ON en.oid = e.typnamespace
+            ${TYPE_JOINS}
             LEFT JOIN pg_catalog.pg_stats s
               ON s.schemaname = {} AND s.tablename = {} AND s.attname = {}
+            WHERE c.typtype <> 'd'
+            `;
+
+/** The columns of `PROFILE_QUERY` for a type on its own, which has no statistics. */
+const TYPE_QUERY = `
+            WITH RECURSIVE chain(oid, typtype, typbasetype) AS (
+              SELECT d.oid, d.typtype, d.typbasetype
+              FROM pg_catalog.pg_type d
+              WHERE d.oid = {}::oid${DOMAIN_ARM}
+            )
+            SELECT ${TYPE_COLUMNS},
+                   NULL AS common_vals,
+                   NULL AS common_freqs,
+                   NULL AS histogram_bounds
+            ${TYPE_JOINS}
             WHERE c.typtype <> 'd'
             `;
 
@@ -143,11 +165,12 @@ function toColumnProfile(row: Row): ColumnProfile {
   };
 }
 
-/** Reads the profile of each column once, misses included. */
+/** Reads the profile of each column and type once, misses included. */
 export class ColumnProfiles {
   private readonly sqlDriver: SqlExecutor;
   private readonly catalogColumns: CatalogColumns;
   private readonly cache = new Map<string, ColumnProfile | null>();
+  private readonly typeCache = new Map<number, ColumnProfile | null>();
 
   constructor(sqlDriver: SqlExecutor, catalogColumns: CatalogColumns) {
     this.sqlDriver = sqlDriver;
@@ -164,6 +187,27 @@ export class ColumnProfiles {
     const profile = await this.load(tableName, columnName);
     this.cache.set(cacheKey, profile);
     return profile;
+  }
+
+  /** The profile of a type without statistics; null when the catalog has no such type or cannot be read. */
+  async ofType(oid: number): Promise<ColumnProfile | null> {
+    const cached = this.typeCache.get(oid);
+    if (cached !== undefined) {
+      return cached;
+    }
+    const profile = await this.loadType(oid);
+    this.typeCache.set(oid, profile);
+    return profile;
+  }
+
+  private async loadType(oid: number): Promise<ColumnProfile | null> {
+    try {
+      const [row] = await SafeSqlDriver.executeParamQuery(this.sqlDriver, TYPE_QUERY, [oid]);
+      return row ? toColumnProfile(row) : null;
+    } catch (error) {
+      log('WARNING', `Error getting the type with oid ${oid}: ${errorMessage(error)}`);
+      return null;
+    }
   }
 
   private async load(tableName: string, columnName: string): Promise<ColumnProfile | null> {

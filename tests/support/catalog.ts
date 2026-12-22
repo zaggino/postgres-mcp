@@ -12,6 +12,7 @@ interface CatalogOptions {
   readonly canonical?: Readonly<Record<string, string>>;
   /** The schema of each table by written name; `public` for the others. */
   readonly schemas?: Readonly<Record<string, string>>;
+  readonly parameterTypes?: SqlExecutor['parameterTypes'];
 }
 
 /** The oid of the first table of a fake catalog; the others follow in order. */
@@ -45,7 +46,9 @@ export function catalogExecutor(
   otherwise: RowHandler = () => [],
   options: CatalogOptions = {}
 ): SqlExecutor & ReturnType<typeof fakeExecutor> {
-  return fakeExecutor((query, params) =>
-    isCatalogQuery(query) ? catalogRows(catalog, options) : otherwise(query, params)
+  const { parameterTypes } = options;
+  return fakeExecutor(
+    (query, params) => (isCatalogQuery(query) ? catalogRows(catalog, options) : otherwise(query, params)),
+    parameterTypes ? { parameterTypes } : {}
   );
 }

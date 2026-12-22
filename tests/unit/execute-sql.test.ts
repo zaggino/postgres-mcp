@@ -134,6 +134,60 @@ test('execute_sql fails with the cancellation when the call is cancelled during 
   expect(fakes.get('a')?.cancel).toHaveBeenCalledOnce();
 });
 
+const lookupWarning = (reason: string) =>
+  `Warning: array values are shown as Postgres text because looking up their types failed: ${reason}. The SQL has already run; do not run it again because of this.`;
+
+test('a failed array-type lookup after SQL that committed itself undoes nothing and returns the rows with a warning', async () => {
+  const { registry, fakes } = createTestRegistry(['a'], {
+    handler: handlerWith(() => {
+      throw databaseError('permission denied for table pg_type', '42501');
+    }),
+  });
+  const client = await connectClient(createServer(registry));
+
+  const result = CallToolResultSchema.parse(
+    await client.callTool({ name: 'execute_sql', arguments: { database: 'a', sql: `COMMIT; ${SQL}` } })
+  );
+
+  expect(result).toEqual({
+    content: [
+      { type: 'text', text: '[{"v":"{a,b}"},{"v":null}]' },
+      { type: 'text', text: lookupWarning('permission denied for table pg_type') },
+    ],
+  });
+  // What the SQL left open is committed before the lookup, whose failure rolls back.
+  const sent = fakes.get('a')?.queries.map((query) => query.text) ?? [];
+  expect(sent.indexOf('COMMIT')).toBeGreaterThan(sent.findIndex(isStatement));
+  expect(sent.findIndex(isLookup)).toBeGreaterThan(sent.indexOf('COMMIT'));
+});
+
+test('a CALL cancelled during the type lookup still returns its row, with a warning', async () => {
+  const { registry, fakes } = createTestRegistry(['a'], {
+    handler: ({ text }) => {
+      if (isLookup(text)) {
+        return fakes.get('a')?.hang() ?? [noRowsResult];
+      }
+      return [text === 'CALL p()' ? arrayRowsResult(['v'], [['{a,b}']], [ARRAY_OID]) : noRowsResult];
+    },
+  });
+  const controller = new AbortController();
+
+  const call = registry.use('a', (driver) => executeSqlTool(AccessMode.UNRESTRICTED).run(driver, { sql: 'CALL p()' }), {
+    signal: controller.signal,
+  });
+  await vi.waitFor(() => {
+    expect(fakes.get('a')?.queries.some((query) => isLookup(query.text))).toBe(true);
+  });
+  controller.abort();
+
+  await expect(call).resolves.toEqual({
+    content: [
+      { type: 'text', text: '[{"v":"{a,b}"}]' },
+      { type: 'text', text: lookupWarning('Query cancelled') },
+    ],
+  });
+});
+
 test('execute_sql keeps every column of a result with duplicate column names, renaming the later ones', async () => {
   const { registry } = createTestRegistry(['a'], {
     handler: ({ text }) => [text.includes('AS a_2') ? arrayRowsResult(['a', 'a', 'a_2'], [[1, 2, 3]]) : noRowsResult],

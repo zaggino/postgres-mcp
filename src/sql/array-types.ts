@@ -57,8 +57,8 @@ async function lookUp(executor: QueryExecutor, oids: readonly number[], cache: M
 
 /**
  * Replaces the text cells of array columns that pg has no parser for (enum, composite, domain, box, lseg, ... arrays)
- * with the parsed array. Cells pg already parsed, and NULLs, stay as they are. It runs inside execute_sql's
- * transaction, so a failed lookup rolls the statement back and fails the call.
+ * with the parsed array. Cells pg already parsed, and NULLs, stay as they are. Throws when the
+ * lookup fails; the caller decides whether that rolls the statement back.
  */
 export async function decodeArrayColumns(table: Table, executor: QueryExecutor): Promise<Table> {
   const textOids = new Set<number>();

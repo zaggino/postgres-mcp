@@ -61,4 +61,43 @@ describeWithPostgres('statements that cannot run in a transaction', ({ connectio
       '[{"indisvalid":false}]'
     );
   });
+
+  test('a CALL whose procedure commits returns its output parameters, and a DO that commits runs', async () => {
+    await execute(`
+      DROP PROCEDURE IF EXISTS standalone_p;
+      DROP TYPE IF EXISTS standalone_mood;
+      CREATE TYPE standalone_mood AS ENUM ('ok', 'sad');
+      CREATE PROCEDURE standalone_p(INOUT moods standalone_mood[]) LANGUAGE plpgsql AS $$
+      BEGIN
+        INSERT INTO standalone_t VALUES (2);
+        COMMIT;
+        moods := moods || 'sad'::standalone_mood;
+      END $$`);
+
+    await expect(execute("CALL standalone_p('{ok}')")).resolves.toBe('[{"moods":["ok","sad"]}]');
+    await expect(execute('DO $$ BEGIN INSERT INTO standalone_t VALUES (3); COMMIT; END $$')).resolves.toBe(
+      'No results'
+    );
+    await expect(execute('SELECT a FROM standalone_t WHERE a > 1 ORDER BY a')).resolves.toBe('[{"a":2},{"a":3}]');
+  });
+
+  test('SQL that commits returns an array of a type only its session has as a JSON array', async () => {
+    await expect(
+      execute('CREATE TEMP TABLE standalone_tmp (x int); COMMIT; SELECT ARRAY[ROW(1)::standalone_tmp] AS v')
+    ).resolves.toBe('[{"v":["(1)"]}]');
+  });
+
+  test('a DO that fails after its COMMIT says that the committed work remains, and it does', async () => {
+    const result = await execute(`DO $$
+      BEGIN
+        INSERT INTO standalone_t VALUES (2);
+        COMMIT;
+        INSERT INTO standalone_t VALUES (3);
+        RAISE EXCEPTION 'stopped';
+      END $$`);
+
+    expect(result).toContain('Error: stopped');
+    expect(result).toContain('the work before its last COMMIT remains');
+    await expect(execute('SELECT a FROM standalone_t WHERE a > 1')).resolves.toBe('[{"a":2}]');
+  });
 });

@@ -9,16 +9,18 @@ export interface StandaloneStatement {
 /**
  * Statements Postgres refuses in a transaction block always or under a condition only the catalog knows (a partitioned
  * table, a subscription's slot, which option an ALTER DATABASE sets). The ones it would accept there are atomic without
- * a block too.
+ * a block too. A CALL or DO is refused there only once its body commits or rolls back, which the SQL does not show.
  */
 const STANDALONE_TYPES: ReadonlySet<string> = new Set([
   'AlterDatabaseStmt',
   'AlterSubscriptionStmt',
   'AlterSystemStmt',
+  'CallStmt',
   'ClusterStmt',
   'CreateSubscriptionStmt',
   'CreateTableSpaceStmt',
   'CreatedbStmt',
+  'DoStmt',
   'DropSubscriptionStmt',
   'DropTableSpaceStmt',
   'DropdbStmt',
@@ -28,6 +30,12 @@ const STANDALONE_TYPES: ReadonlySet<string> = new Set([
 const PREPARED_TRANSACTION_KINDS: ReadonlySet<string | undefined> = new Set([
   'TRANS_STMT_COMMIT_PREPARED',
   'TRANS_STMT_ROLLBACK_PREPARED',
+]);
+
+const TRANSACTION_END_KINDS: ReadonlySet<string | undefined> = new Set([
+  'TRANS_STMT_COMMIT',
+  'TRANS_STMT_PREPARE',
+  'TRANS_STMT_ROLLBACK',
 ]);
 
 function isStandalone(stmt: AstNode): boolean {
@@ -59,8 +67,10 @@ const UNFINISHED_DROP_HINT =
   'If the drop had started, the index may remain but be invalid: run the same DROP INDEX CONCURRENTLY again to finish it.';
 const PENDING_DETACH_HINT =
   'If the detach had started, the partition may be pending detach: finish it with ALTER TABLE ... DETACH PARTITION ... FINALIZE.';
+const COMMITTED_BODY_HINT =
+  'If the body had committed, the work before its last COMMIT remains: check it before retrying.';
 
-/** The CONCURRENTLY forms commit in steps, so a failure keeps the steps already done. */
+/** The CONCURRENTLY forms, and a CALL or DO that commits, work in steps, so a failure keeps the steps already done. */
 function failureHint(stmt: AstNode): string | null {
   switch (stmt.type) {
     case 'IndexStmt': {
@@ -76,23 +86,40 @@ function failureHint(stmt: AstNode): string | null {
     case 'AlterTableStmt': {
       return PENDING_DETACH_HINT;
     }
+    case 'CallStmt':
+    case 'DoStmt': {
+      return COMMITTED_BODY_HINT;
+    }
     default: {
       return null;
     }
   }
 }
 
+/** The top-level statements of `sql`; none for SQL the parser cannot read, which Postgres judges. */
+async function statementsOf(sql: string): Promise<AstNode[]> {
+  try {
+    const { stmts } = await parseSql(sql);
+    return stmts.flatMap(({ stmt }) => AstNode.from(stmt) ?? []);
+  } catch {
+    return [];
+  }
+}
+
 /**
  * The one statement of `sql` when it has to run outside a transaction block, else null. Null too for several
- * statements, which Postgres runs in an implicit block, and for SQL the parser cannot read, which Postgres judges.
+ * statements, which Postgres runs in an implicit block, and for SQL the parser cannot read.
  */
 export async function standaloneStatement(sql: string): Promise<StandaloneStatement | null> {
-  let stmts;
-  try {
-    ({ stmts } = await parseSql(sql));
-  } catch {
-    return null;
-  }
-  const stmt = stmts.length === 1 ? AstNode.from(stmts[0]?.stmt) : undefined;
-  return stmt && isStandalone(stmt) ? { failureHint: failureHint(stmt) } : null;
+  const [stmt, ...others] = await statementsOf(sql);
+  return stmt && others.length === 0 && isStandalone(stmt) ? { failureHint: failureHint(stmt) } : null;
+}
+
+/**
+ * Whether a statement of `sql` ends the transaction the call opened, so that a later rollback cannot undo all of it.
+ * False for SQL the parser cannot read.
+ */
+export async function endsTransaction(sql: string): Promise<boolean> {
+  const stmts = await statementsOf(sql);
+  return stmts.some((stmt) => stmt.is('TransactionStmt') && TRANSACTION_END_KINDS.has(stmt.string('kind')));
 }

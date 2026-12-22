@@ -1,86 +1,6 @@
 import type { CandidateScope, CatalogColumns, ColumnReference } from './catalog-columns.ts';
 import { writtenTableName } from './catalog-columns.ts';
 import type { AstNode } from './pg-ast.ts';
-import { Visitor } from './pg-ast.ts';
-
-/** Extracts table aliases and names from the SQL AST. */
-export class TableAliasVisitor extends Visitor {
-  readonly aliases = new Map<string, string>();
-  readonly tables = new Set<string>();
-  /** Names that stand for a derived table or a CTE, not a table: their columns come from a subquery. */
-  readonly derived = new Set<string>();
-  private readonly ctes: Set<string>;
-
-  /** `ctes` are the CTE names already visible where the walk starts. */
-  constructor(ctes: ReadonlySet<string> = new Set()) {
-    super();
-    this.ctes = new Set(ctes);
-  }
-
-  /** Record the CTE names a SelectStmt defines, which are visible in everything below it. */
-  visitSelectStmt(_ancestors: readonly AstNode[], node: AstNode): void {
-    this.addCtes(node);
-  }
-
-  /** Record the CTE names of a WITH on a data-modifying statement, as for a SelectStmt. */
-  visitInsertStmt(_ancestors: readonly AstNode[], node: AstNode): void {
-    this.addCtes(node);
-  }
-
-  visitUpdateStmt(_ancestors: readonly AstNode[], node: AstNode): void {
-    this.addCtes(node);
-  }
-
-  visitDeleteStmt(_ancestors: readonly AstNode[], node: AstNode): void {
-    this.addCtes(node);
-  }
-
-  visitMergeStmt(_ancestors: readonly AstNode[], node: AstNode): void {
-    this.addCtes(node);
-  }
-
-  /** Visit table references, including those in FROM clause. */
-  visitRangeVar(_ancestors: readonly AstNode[], node: AstNode): void {
-    const relname = node.string('relname');
-    const aliasname = node.node('alias')?.string('aliasname');
-    if (relname !== undefined && node.string('schemaname') === undefined && this.ctes.has(relname)) {
-      this.derived.add(relname);
-      if (aliasname !== undefined) {
-        this.derived.add(aliasname);
-      }
-      return;
-    }
-    if (relname !== undefined) {
-      this.tables.add(relname);
-    }
-    if (aliasname !== undefined) {
-      this.aliases.set(
-        aliasname,
-        relname === undefined ? 'None' : writtenTableName(node.string('schemaname'), relname)
-      );
-    }
-  }
-
-  /** Record the alias of a subquery in FROM; it names no table. */
-  visitRangeSubselect(_ancestors: readonly AstNode[], node: AstNode): void {
-    const aliasname = node.node('alias')?.string('aliasname');
-    if (aliasname !== undefined) {
-      this.derived.add(aliasname);
-    }
-  }
-
-  /** Visit both sides of JOIN expressions. */
-  visitJoinExpr(_ancestors: readonly AstNode[], node: AstNode): void {
-    this.visit(node.node('larg'));
-    this.visit(node.node('rarg'));
-  }
-
-  private addCtes(statement: AstNode): void {
-    for (const name of cteNamesOf(statement.node('withClause'))) {
-      this.ctes.add(name);
-    }
-  }
-}
 
 /** A table in a FROM clause: how it was written, and the alias that hides its name, if any. */
 interface TableEntry {
@@ -308,6 +228,13 @@ function parameterUse(
   };
 }
 
+/** The relnames of the tables a statement reads, without the references to a CTE visible where they are written. */
+export function tablesRead(stmt: AstNode): ReadonlySet<string> {
+  const walk = new ColumnWalk();
+  walk.statement(stmt);
+  return walk.tables;
+}
+
 /** Where a walk is: the scopes of the query levels around it (innermost last) and the CTE names visible there. */
 interface Level {
   readonly ctes: ReadonlySet<string>;
@@ -469,6 +396,7 @@ function isStar(value: AstNode | undefined): boolean {
  */
 class ColumnWalk {
   readonly found: Found[] = [];
+  readonly tables = new Set<string>();
   /** By location: an ORDER BY alias walks its target a second time. */
   readonly parameters = new Map<number, FoundParameter>();
   private readonly notes = new Map<number, Note>();
@@ -496,6 +424,8 @@ class ColumnWalk {
       this.select(node, step.level);
     } else if (node.is('ColumnRef')) {
       this.columnRef(node, step.level, role);
+    } else if (node.is('RangeVar')) {
+      this.rangeVar(node, step.level);
     } else if (role === 'filter' && comparesForEquality(node)) {
       // Only a column that is itself an operand is compared for equality, not one inside an operand's expression.
       for (const child of node.children()) {
@@ -611,6 +541,14 @@ class ColumnWalk {
     const reference = columnAt(node, level)?.reference;
     if (role !== undefined && reference) {
       this.found.push({ ...reference, role });
+    }
+  }
+
+  /** Records the table a RangeVar names; an unqualified name of a visible CTE is that CTE. */
+  private rangeVar(node: AstNode, level: Level): void {
+    const relname = node.string('relname');
+    if (relname !== undefined && !(node.string('schemaname') === undefined && level.ctes.has(relname))) {
+      this.tables.add(relname);
     }
   }
 

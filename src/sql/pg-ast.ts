@@ -45,7 +45,7 @@ export function asWrappedNode(value: unknown): WrappedNode | undefined {
 /**
  * Fields that libpg-query serialises as a bare struct (no node-type wrapper
  * key) instead of a `{ NodeType: {...} }` node, by owning node type. pglast
- * exposes these as nodes, so the visitor and the restricted-mode validator
+ * exposes these as nodes, so `AstNode` and the restricted-mode validator
  * both need the struct's type. An entry also decides what restricted mode
  * accepts: the validator rejects a bare struct with no entry, and checks one
  * with an entry against the node allowlist as the listed type.
@@ -93,7 +93,7 @@ const STRUCT_FIELD_TYPES: ReadonlyMap<string, ReadonlyMap<string, string>> = new
   ['RangeTableFuncCol', new Map([['typeName', 'TypeName']])],
   // The table of ANALYZE t, checked as a RangeVar like any table in FROM.
   ['VacuumRelation', new Map([['relation', 'RangeVar']])],
-  // For the visitor (`extractIndexInfo` reads `node('relation')`). It grants
+  // For `extractIndexInfo` in the index advisor, which reads `node('relation')`. It grants
   // nothing in restricted mode: IndexStmt is not on the node allowlist, so the
   // validator rejects it before reaching its fields.
   ['IndexStmt', new Map([['relation', 'RangeVar']])],
@@ -138,7 +138,7 @@ function classify(value: unknown, structType: string | undefined): AstValue {
 
 /**
  * Classifies the value of field `name` of an `owner` node, typing a bare struct
- * from STRUCT_FIELD_TYPES. The visitor (AstNode) and the restricted-mode
+ * from STRUCT_FIELD_TYPES. `AstNode` and the restricted-mode
  * validator both walk the tree through this, each with its own policy for a
  * bare struct of unknown type.
  */
@@ -239,46 +239,11 @@ export class AstNode {
       } else if (classified.kind === 'node') {
         out.push(classified.node);
       } else if (classified.kind === 'struct') {
-        // pglast exposes every bare struct held by a field as a node, listed or
-        // not; an unlisted one is an untyped node that dispatches no visit method.
+        // An unlisted struct is an untyped node, so a walk still reaches the nodes inside it.
         out.push(new AstNode(UNKNOWN_NODE_TYPE, classified.fields));
       }
     }
     return out;
-  }
-}
-
-export type VisitRoot = AstNode | readonly AstNode[] | undefined;
-
-/**
- * Mimics `pglast.visitors.Visitor`. Calling `visit` walks the tree
- * breadth-first from the root(s) (a FIFO queue; children are enqueued in field
- * order after a node's visit method returns). A node of type `T` is dispatched
- * to `visit<T>(ancestors, node)` with underscores removed from `T`
- * (`RangeVar` -> `visitRangeVar`, `A_Expr` -> `visitAExpr`) when the subclass
- * defines it. Visit methods return nothing, so descent always continues, and
- * may call `visit` again on a child; each call has its own queue, so nodes
- * reached that way are visited again by the outer walk (as in pglast).
- */
-export class Visitor {
-  visit(root: VisitRoot): void {
-    const roots = root instanceof AstNode ? [root] : (root ?? []);
-    const queue = roots.map((node) => ({
-      node,
-      ancestors: [] as readonly AstNode[],
-    }));
-    // for-of over an array also visits elements appended during iteration.
-    for (const { node, ancestors } of queue) {
-      const method: unknown =
-        node.type === UNKNOWN_NODE_TYPE ? undefined : Reflect.get(this, `visit${node.type.replaceAll('_', '')}`);
-      if (typeof method === 'function') {
-        Reflect.apply(method, this, [ancestors, node]);
-      }
-      const childAncestors = [...ancestors, node];
-      for (const child of node.children()) {
-        queue.push({ node: child, ancestors: childAncestors });
-      }
-    }
   }
 }
 

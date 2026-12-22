@@ -968,3 +968,16 @@ test('validate workload keeps the case of literals and quoted identifiers', asyn
   expect(parsed?.query).toContain(`"MixedCase" = 'ABC'`);
   expect(parsed?.query).toContain('FROM Users WHERE Name = ');
 });
+
+test('validate workload keeps a query whose CTE reads the table of the same name', async () => {
+  const query = "WITH orders AS (SELECT * FROM orders WHERE status = 'x') SELECT * FROM orders";
+
+  await expect(createAdvisor().validateAndParseWorkload([{ query }])).resolves.toMatchObject([{ query }]);
+});
+
+test.each([
+  ['only system tables', 'SELECT relname FROM pg_class'],
+  ['only a CTE that reads no table', 'WITH c AS (SELECT 1 AS k) SELECT k FROM c'],
+])('validate workload skips a query that reads %s', async (_reads, query) => {
+  await expect(createAdvisor().validateAndParseWorkload([{ query }])).resolves.toEqual([]);
+});

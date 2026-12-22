@@ -2,7 +2,7 @@ import { beforeAll, expect, test } from 'vitest';
 
 import { CatalogColumns } from '../../../src/sql/catalog-columns.ts';
 import type { ColumnRole, ParameterUse } from '../../../src/sql/column-collector.ts';
-import { collectColumns, compareRoles, TableAliasVisitor } from '../../../src/sql/column-collector.ts';
+import { collectColumns, compareRoles } from '../../../src/sql/column-collector.ts';
 import { AstNode, loadParser, parseSql } from '../../../src/sql/pg-ast.ts';
 import { catalogExecutor } from '../../support/catalog.ts';
 
@@ -348,16 +348,6 @@ test('a CTE of a WITH on INSERT is no table for the SELECT inside it', async () 
   );
 
   expect(conditions).toEqual({ u: ['a'] });
-});
-
-test('the table list does not count a CTE of a data-modifying statement nested in a SELECT', async () => {
-  const { stmts } = await parseSql(
-    'WITH x AS (WITH c AS (SELECT 1 AS k) INSERT INTO t SELECT k FROM c RETURNING *) SELECT * FROM x'
-  );
-  const visitor = new TableAliasVisitor();
-  visitor.visit(AstNode.from(stmts[0]?.stmt));
-
-  expect([...visitor.tables]).toEqual([]);
 });
 
 test('an ORDER BY position after a composite expansion credits no column', async () => {

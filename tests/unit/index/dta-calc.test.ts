@@ -128,8 +128,8 @@ test('generate candidates creates single-column candidates', async () => {
 });
 
 /** A pg_stats row of a column of users, as the distinct value lookup returns it. */
-function distinct(columnName: string, nDistinct: number): Row {
-  return { table_key: 'users', column_name: columnName, n_distinct: nDistinct, reltuples: 10_000 };
+function distinct(columnName: string, nDistinct: number, reltuples = 10_000): Row {
+  return { table_key: 'users', column_name: columnName, n_distinct: nDistinct, reltuples };
 }
 
 /** A driver with every column of users a short integer column, and `stats` as its distinct value figures. */
@@ -280,6 +280,14 @@ test('generate candidates put the tied column with more distinct values first', 
       driver
     )
   ).resolves.toContainEqual(['users', ['id', 'name', 'status', 'email', 'age']]);
+});
+
+test('generate candidates put a fraction of an unknown number of rows before a count', async () => {
+  const driver = usersDriver([distinct('age', 100, -1), distinct('id', -0.2, -1), distinct('status', -1, -1)]);
+
+  await expect(
+    candidatesWith({}, ["SELECT * FROM users WHERE age > 1 AND id > 2 AND status > 'y'"], driver)
+  ).resolves.toContainEqual(['users', ['status', 'id', 'age']]);
 });
 
 test('generate candidates read no distinct values when no filter columns tie', async () => {

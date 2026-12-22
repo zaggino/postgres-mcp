@@ -1377,17 +1377,23 @@ describeWithPostgres('database tuning advisor', (postgres) => {
     }
   });
 
-  test('orders tied columns of a table with children by the distinct values of its own rows', async () => {
-    // Of its own 1000 rows a_code has 10 values and b_code 500; with the child, a_code has more.
-    await queryRows(
-      sqlDriver,
-      `DROP TABLE IF EXISTS dta_parent CASCADE;
-       CREATE TABLE dta_parent (a_code integer, b_code integer);
+  test.each([
+    [
+      'a table with children, by its own rows',
+      // Of its own 1000 rows a_code has 10 values and b_code 500; with the child, a_code has more.
+      `CREATE TABLE dta_parent (a_code integer, b_code integer);
        CREATE TABLE dta_child () INHERITS (dta_parent);
        INSERT INTO dta_parent SELECT i % 10, i % 500 FROM generate_series(1, 1000) AS i;
-       INSERT INTO dta_child SELECT i, 1 FROM generate_series(1, 20000) AS i;
-       ANALYZE dta_parent`
-    );
+       INSERT INTO dta_child SELECT i, 1 FROM generate_series(1, 20000) AS i;`,
+    ],
+    [
+      'a partitioned table, by the rows of its partitions',
+      `CREATE TABLE dta_parent (a_code integer, b_code integer) PARTITION BY RANGE (b_code);
+       CREATE TABLE dta_child PARTITION OF dta_parent DEFAULT;
+       INSERT INTO dta_parent SELECT i % 10, i FROM generate_series(1, 1000) AS i;`,
+    ],
+  ])('orders the tied columns of %s', async (_what, create) => {
+    await queryRows(sqlDriver, `DROP TABLE IF EXISTS dta_parent CASCADE; ${create} ANALYZE dta_parent`);
     try {
       const query = 'SELECT * FROM dta_parent WHERE a_code = 1 AND b_code = 2';
       const stmt = AstNode.from((await parseSql(query)).stmts[0]?.stmt);

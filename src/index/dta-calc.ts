@@ -327,8 +327,10 @@ export class DatabaseTuningAdvisor extends IndexTuningBase {
     for (const row of await SafeSqlDriver.executeParamQuery(this.sqlDriver, query, pairs)) {
       const key = cell.text(row, 'table_key');
       const nDistinct = cell.numeric(row, 'n_distinct');
-      // A negative figure is a fraction of the rows.
-      const count = nDistinct < 0 ? -nDistinct * cell.numeric(row, 'reltuples') : nDistinct;
+      const reltuples = cell.numeric(row, 'reltuples');
+      // A negative figure is a fraction of the rows. TRUNCATE sets reltuples to -1 and keeps the statistics; until the
+      // next ANALYZE a fraction then goes before every count, since it mostly stands for a column with many values.
+      const count = nDistinct < 0 ? -nDistinct * (reltuples > 0 ? reltuples : Number.MAX_SAFE_INTEGER) : nDistinct;
       counts.set(key, (counts.get(key) ?? new Map<string, number>()).set(cell.text(row, 'column_name'), count));
     }
     return counts;

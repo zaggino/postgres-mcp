@@ -5,6 +5,7 @@ import type { SqlExecutor } from '../../../src/sql/safe-sql.ts';
 import type { Row } from '../../../src/sql/sql-driver.ts';
 import { catalogExecutor } from '../../support/catalog.ts';
 import { fakeExecutor } from '../../support/fake-executor.ts';
+import { databaseError } from '../../support/fake-pool.ts';
 import { bindParams, NO_VALUES, statsRow, typeRow } from '../../support/profile-rows.ts';
 
 const noDatabase: SqlExecutor = fakeExecutor(() => []);
@@ -794,4 +795,50 @@ test('a column behind a chain of 3000 CTEs is left unplaced instead of overflowi
   const sql = `WITH c0 AS (SELECT x FROM t), ${chain} SELECT 1 FROM c3000 WHERE x = $1`;
 
   await expect(bindParams(noDatabase).replaceParameters(sql)).resolves.toBe(sql.replace('$1', "'44'"));
+});
+
+test.each([
+  ['the same column of two joined tables', 'SELECT to_char(a.c, $1) FROM a JOIN b ON true GROUP BY to_char(b.c, $2)'],
+  [
+    'a column of an inner table that shadows the outer one',
+    'SELECT (SELECT to_char(o.created, $1) FROM o) FROM o GROUP BY to_char(o.created, $2)',
+  ],
+  [
+    'the same column of two tables that each of two subqueries joins',
+    'SELECT (SELECT max(a.c) + $1 FROM a, b) FROM o GROUP BY (SELECT max(b.c) + $2 FROM a, b)',
+  ],
+  ['a function of another schema', 'SELECT myschema.to_char(created, $1) FROM o GROUP BY to_char(created, $2)'],
+])('%s is not read as a repeated expression, so its parameter keeps a number of its own', async (_what, sql) => {
+  const executor = catalogExecutor({}, () => [], { parameterTypes: () => Promise.resolve([]) });
+
+  await bindParams(executor).replaceParameters(sql);
+
+  expect(executor.parameterTypes).toHaveBeenCalledExactlyOnceWith(sql);
+});
+
+test('a query with 200 nested subqueries that repeat an expression is bound instead of blocking the server', async () => {
+  const sql = `${'SELECT ('.repeat(200)}SELECT round(o.n, $1)${') GROUP BY round(o.n, $1)'.repeat(199)}) FROM o GROUP BY round(o.n, $1)`;
+  const executor = catalogExecutor({}, () => [statsRow('int4')], { parameterTypes: () => Promise.resolve([1]) });
+
+  await expect(bindParams(executor).replaceParameters(sql)).resolves.toBe(
+    sql.replaceAll('$1', `'1'::"pg_catalog"."int4"`)
+  );
+});
+
+test('a date parameter beside a date addend and an interval addend gets a date', async () => {
+  // Postgres cannot resolve a date plus an unknown, and adds nothing but an interval to an interval.
+  const refused = /max\(day\) \+ (?:NULL|\$)|age\(max\(created\)\) \+ (?!NULL|\$|'1 day'::interval)/u;
+  const executor = catalogExecutor({}, () => [statsRow('date')], {
+    parameterTypes: (text) =>
+      refused.test(text)
+        ? Promise.reject(databaseError('operator is not unique: date + unknown', '42725'))
+        : Promise.resolve([...new Set(text.match(/\$\d+/gu))].map(() => 1)),
+  });
+
+  await expect(
+    bindParams(executor).replaceParameters(
+      `SELECT count(*) FROM o HAVING max(day) + $1 > '2020-01-01' AND age(max(created)) + $2 > '1 day'::interval
+         AND $3 = (SELECT day FROM o LIMIT 1)`
+    )
+  ).resolves.toContain(`'2023-01-01'::"pg_catalog"."date" = (SELECT day`);
 });

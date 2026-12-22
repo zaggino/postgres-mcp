@@ -83,7 +83,11 @@ export async function inferTypes(
   const findStandIn = async (): Promise<Replacement | undefined> => {
     const standIns: Replacement[] = [() => 'NULL'];
     if (units.flat().some(isAddend)) {
-      standIns.push((occurrence) => (isAddend(occurrence) ? occurrence.value : 'NULL'));
+      standIns.push(
+        (occurrence) => (isAddend(occurrence) ? occurrence.value : 'NULL'),
+        // A NULL leaves `date + NULL` ambiguous and a guessed number cannot be added to an interval.
+        (occurrence) => (isAddend(occurrence) ? "'1 day'::interval" : 'NULL')
+      );
     }
     for (const standIn of standIns) {
       if (await ask([], standIn)) {

@@ -64,6 +64,8 @@ const SHAPES: readonly string[] = [
 interface Position {
   readonly label: string;
   readonly query: string;
+  /** Whether Postgres infers a type for each parameter, so that no value is guessed. */
+  readonly inferred?: boolean;
 }
 
 /** Conditions with a parameter that Postgres cannot type by itself; `?` marks a parameter. */
@@ -90,8 +92,8 @@ const TYPEABLE: readonly string[] = [
   `${equalsColumn('date')} AND ${equalsColumn('uuid')}`,
 ];
 
-/** The addends that need a number as their stand-in, while `INTERVAL_ADDEND` needs NULL: nothing suits both. */
-const NUMBER_ADDENDS: ReadonlySet<string> = new Set(['? + ? > 0', "max(day) + ? > '2020-01-01'"]);
+/** Its stand-in has to be a NULL or a number, and `INTERVAL_ADDEND` takes no number: nothing suits both. */
+const NUMBER_ADDEND = '? + ? > 0';
 
 function numbered(condition: string): string {
   let count = 0;
@@ -103,32 +105,84 @@ function numbered(condition: string): string {
 
 function mixedPositions(): Position[] {
   return UNTYPEABLE.flatMap((part) =>
-    TYPEABLE.filter((companion) => companion !== INTERVAL_ADDEND || !NUMBER_ADDENDS.has(part)).map((companion) => ({
+    TYPEABLE.filter((companion) => companion !== INTERVAL_ADDEND || part !== NUMBER_ADDEND).map((companion) => ({
       label: `${part} beside ${companion}`,
       query: `SELECT count(*) FROM bind_shapes HAVING ${numbered(`${part} AND ${companion}`)}`,
     }))
   );
 }
 
-/** Expressions Postgres matches by parameter number when a query repeats one; `?` marks a parameter. */
-const REPEATED: readonly string[] = ['to_char(created, ?)', "date_trunc('day', age(created) + ?)", 'round(n, ?)'];
+/** Writes an expression with `schema` before its functions and `table` before its columns. */
+type Spelled = (schema: string, table: string) => string;
 
-/** Queries that write `expression` twice. `having` and `where` take another condition, or nothing. */
-function repeatingQueries(expression: string, having: string, where: string): string[] {
+/** Expressions Postgres matches by parameter number when a query repeats one; `?` marks a parameter. */
+const REPEATED: readonly Spelled[] = [
+  (schema, table) => `${schema}to_char(${table}created, ?)`,
+  (schema, table) => `${schema}date_trunc('day', ${schema}age(${table}created) + ?)`,
+  (schema, table) => `${schema}round(${table}n, ?)`,
+];
+
+/** The FROM item of a query, and the qualifier its columns can take there. */
+const COLUMN_SPELLINGS: readonly (readonly [string, string])[] = [
+  ['bind_shapes', ''],
+  ['bind_shapes AS s', 's.'],
+  ['bind_shapes', 'bind_shapes.'],
+  ['public.bind_shapes', 'public.bind_shapes.'],
+];
+
+const FUNCTION_SPELLINGS: readonly string[] = ['', 'pg_catalog.'];
+
+/** One expression of `REPEATED` as a query writes it first and as it writes its copy, over the FROM both can name. */
+interface Copies {
+  readonly from: string;
+  readonly qualifier: string;
+  readonly first: string;
+  readonly copy: string;
+}
+
+function spelledCopies(): Copies[] {
+  return REPEATED.flatMap((spelled) =>
+    COLUMN_SPELLINGS.flatMap(([from, qualifier]) =>
+      FUNCTION_SPELLINGS.map((schema) => ({
+        from,
+        qualifier,
+        first: spelled('', ''),
+        copy: spelled(schema, qualifier),
+      }))
+    )
+  );
+}
+
+/** Queries that write an expression twice. `having` and `where` take another condition, or nothing. */
+function repeatingQueries({ from, first, copy }: Copies, having: string, where: string): string[] {
   const grouped = having && ` HAVING ${having}`;
   const and = having && ` AND ${having}`;
   const filtered = where && ` WHERE ${where}`;
   return [
-    `SELECT ${expression} FROM bind_shapes GROUP BY ${expression}${grouped}`,
-    `SELECT count(*) FROM bind_shapes GROUP BY ${expression} HAVING ${expression} IS NOT NULL${and}`,
-    `SELECT count(*) FROM bind_shapes GROUP BY ${expression}${grouped} ORDER BY ${expression}`,
-    `SELECT ${expression} FROM bind_shapes GROUP BY 1 HAVING ${expression} IS NOT NULL${and}`,
-    `SELECT ${expression} AS k FROM bind_shapes GROUP BY k HAVING ${expression} IS NOT NULL${and}`,
-    `SELECT ${expression} FROM bind_shapes GROUP BY ROLLUP (${expression})${grouped}`,
-    `SELECT ${expression} FROM bind_shapes GROUP BY (note, ${expression})${grouped}`,
-    `SELECT DISTINCT ${expression} FROM bind_shapes${filtered} ORDER BY ${expression}`,
-    `SELECT DISTINCT ON (${expression}) note FROM bind_shapes${filtered} ORDER BY ${expression}`,
-    `SELECT ${expression}, count(*) OVER (ORDER BY ${expression}) FROM bind_shapes GROUP BY 1${grouped}`,
+    `SELECT ${first} FROM ${from} GROUP BY ${copy}${grouped}`,
+    `SELECT count(*) FROM ${from} GROUP BY ${first} HAVING ${copy} IS NOT NULL${and}`,
+    `SELECT count(*) FROM ${from} GROUP BY ${first}${grouped} ORDER BY ${copy}`,
+    `SELECT ${first} FROM ${from} GROUP BY 1 HAVING ${copy} IS NOT NULL${and}`,
+    `SELECT ${first} AS k FROM ${from} GROUP BY k HAVING ${copy} IS NOT NULL${and}`,
+    `SELECT ${first} FROM ${from} GROUP BY ROLLUP (${copy})${grouped}`,
+    `SELECT ${first} FROM ${from} GROUP BY (note, ${copy})${grouped}`,
+    `SELECT DISTINCT ${first} FROM ${from}${filtered} ORDER BY ${copy}`,
+    `SELECT DISTINCT ON (${first}) note FROM ${from}${filtered} ORDER BY ${copy}`,
+    `SELECT ${first}, count(*) OVER (ORDER BY ${copy}) FROM ${from} GROUP BY 1${grouped}`,
+  ];
+}
+
+/** Queries that write the copy in a subquery, which Postgres accepts from 19. */
+function subqueryCopies({ from, qualifier, first, copy }: Copies): string[] {
+  return [
+    `SELECT (SELECT ${copy}) FROM ${from} GROUP BY ${first}`,
+    // The FROM of this subquery would take a bare column.
+    ...(qualifier
+      ? [
+          `SELECT count(*) FROM ${from} GROUP BY ${first}
+             HAVING EXISTS (SELECT 1 FROM bind_shapes AS i WHERE ${copy} IS NOT NULL)`,
+        ]
+      : []),
   ];
 }
 
@@ -138,22 +192,29 @@ const DISTINCT_AGGREGATES: readonly string[] = [
   'array_agg(DISTINCT age(created) + ? ORDER BY age(created) + ?)',
 ];
 
-function repeatedPositions(): Position[] {
-  const beside: readonly (readonly [string, string])[] = [
-    ['', ''],
-    [`count(?) > 0 AND ${equalsColumn('date')}`, `concat(note, ?) <> '' AND ${equalsColumn('date')}`],
-  ];
-  const queries = [
-    ...REPEATED.flatMap((expression) =>
-      beside.flatMap(([having, where]) => repeatingQueries(expression, having, where))
-    ),
+function repeatedPositions(major: number): Position[] {
+  const typeable = [
+    ...spelledCopies().flatMap((copies) => [
+      ...repeatingQueries(copies, '', ''),
+      ...(major >= 19 ? subqueryCopies(copies) : []),
+    ]),
     ...DISTINCT_AGGREGATES.map((aggregate) => `SELECT ${aggregate} FROM bind_shapes`),
   ];
-  return queries.map((query) => ({ label: query, query: numbered(query) }));
+  const mixed = spelledCopies().flatMap((copies) =>
+    repeatingQueries(
+      copies,
+      `count(?) > 0 AND ${equalsColumn('date')}`,
+      `concat(note, ?) <> '' AND ${equalsColumn('date')}`
+    )
+  );
+  return [
+    ...typeable.map((query) => ({ label: query, query: numbered(query), inferred: true })),
+    ...mixed.map((query) => ({ label: query, query: numbered(query) })),
+  ];
 }
 
 /** The positions both access modes allow. */
-function readPositions(): Position[] {
+function readPositions(major: number): Position[] {
   const subqueries = TYPES.filter(([name]) => !UNCOMPARABLE.has(name)).flatMap(([name]) =>
     (UNORDERED.has(name) ? ['='] : ['=', '<']).map((operator) => ({
       label: `${name} ${operator} subquery`,
@@ -164,7 +225,7 @@ function readPositions(): Position[] {
     label: `shape ${condition}`,
     query: `SELECT 1 FROM bind_shapes WHERE ${condition}`,
   }));
-  return [...subqueries, ...shapes, ...mixedPositions(), ...repeatedPositions()];
+  return [...subqueries, ...shapes, ...mixedPositions(), ...repeatedPositions(major)];
 }
 
 /** Functions off the allowlist and writes, which restricted mode refuses. */
@@ -182,9 +243,14 @@ function unrestrictedPositions(): Position[] {
 async function explainFailures(mode: string, driver: SqlExecutor, positions: readonly Position[]): Promise<string[]> {
   const bind = bindParams(driver);
   const failures: string[] = [];
-  for (const { label, query } of positions) {
+  for (const { label, query, inferred } of positions) {
     try {
-      await queryRows(driver, `EXPLAIN ${await bind.replaceParameters(query)}`);
+      const bound = await bind.replaceParameters(query);
+      await queryRows(driver, `EXPLAIN ${bound}`);
+      // Two copies with guessed values pass EXPLAIN, because the guesses are equal.
+      if (inferred && bound.split('::"pg_catalog".').length !== query.split('$').length) {
+        failures.push(`${mode} ${label}: guessed a value in ${bound}`);
+      }
     } catch (error) {
       failures.push(`${mode} ${label}: ${errorMessage(error)}`);
     }
@@ -198,7 +264,7 @@ const DROP = `DROP TABLE IF EXISTS bind_types, bind_shapes;
   DROP DOMAIN IF EXISTS bind_amount;
   DROP TYPE IF EXISTS bind_mood, public.line`;
 
-describeWithPostgres('binding parameters', ({ connectionString }) => {
+describeWithPostgres('binding parameters', ({ connectionString, major }) => {
   let sqlDriver: SqlDriver;
 
   beforeAll(async () => {
@@ -225,8 +291,8 @@ describeWithPostgres('binding parameters', ({ connectionString }) => {
 
   test('EXPLAIN accepts the bound query for every type and position, unrestricted and restricted', async () => {
     const failures = [
-      ...(await explainFailures('unrestricted', sqlDriver, [...readPositions(), ...unrestrictedPositions()])),
-      ...(await explainFailures('restricted', restrictedDriver(sqlDriver), readPositions())),
+      ...(await explainFailures('unrestricted', sqlDriver, [...readPositions(major), ...unrestrictedPositions()])),
+      ...(await explainFailures('restricted', restrictedDriver(sqlDriver), readPositions(major))),
     ];
 
     expect(failures).toEqual([]);

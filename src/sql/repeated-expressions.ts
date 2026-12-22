@@ -1,18 +1,58 @@
+import type { JsonObject } from '../json.ts';
 import { isJsonObject } from '../json.ts';
-import type { AstNode } from './pg-ast.ts';
-import { namedExpressions } from './query-scope.ts';
+import { visitNodes } from './column-collector.ts';
+import { builtInName } from './expressions.ts';
+import { AstNode } from './pg-ast.ts';
+import type { Place } from './query-scope.ts';
+import { namedExpressions, placeAt } from './query-scope.ts';
 
 /** `location`, and the bounds of a list, which say where a node is written rather than what it is. */
 const LOCATION_FIELD = /location$|list_(?:start|end)$/u;
 
 /**
- * Numbers parse trees so that two get one number exactly when they differ only in locations and in their parameters.
- * The text a number stands for names the numbers of the children, not their subtrees, so numbering a long chain of
- * operators stays linear.
+ * The text each ColumnRef of `stmt` is compared by, keyed by its `fields`: the depth of the level it reads, the position
+ * of its FROM item there, and its name. A column without a qualifier in a FROM of several items has the position the
+ * qualifiers written before that name at that level agree on, or none. A star, and a column that no FROM of the
+ * statement places, are absent.
+ */
+function columnTexts(stmt: AstNode): ReadonlyMap<object, string> {
+  const columns: { readonly fields: JsonObject; readonly place: Place }[] = [];
+  /** By level, then by column name: the positions of the FROM items that have the column. */
+  const items = new Map<object, Map<string, Set<number>>>();
+  visitNodes(stmt, (node, level) => {
+    const place = node.is('ColumnRef') ? placeAt(node, level) : undefined;
+    if (!place) {
+      return;
+    }
+    columns.push({ fields: node.fields, place });
+    if (place.item !== undefined) {
+      const byName = items.get(place.level) ?? new Map<string, Set<number>>();
+      items.set(place.level, byName);
+      byName.set(place.name, (byName.get(place.name) ?? new Set()).add(place.item));
+    }
+  });
+  return new Map(
+    columns.map(({ fields, place: { depth, level, item, name } }) => {
+      const [only, ...others] = items.get(level)?.get(name) ?? [];
+      return [fields, `column ${JSON.stringify([depth, item ?? (others.length === 0 ? only : undefined), name])}`];
+    })
+  );
+}
+
+/**
+ * Numbers parse trees so that two get one number when they differ only in locations, in their parameters, in a
+ * `pg_catalog` before a function name, and in how they spell a column that `columnTexts` reads as one. The text a
+ * number stands for names the numbers of the children, not their subtrees, so numbering a long chain of operators stays
+ * linear.
  */
 class Fingerprints {
   private readonly ids = new Map<string, number>();
   private readonly known = new Map<object, number>();
+  private readonly columns: ReadonlyMap<object, string>;
+
+  constructor(columns: ReadonlyMap<object, string>) {
+    this.columns = columns;
+  }
 
   of(node: AstNode): number {
     return this.tree({ [node.type]: node.fields });
@@ -21,12 +61,7 @@ class Fingerprints {
   private tree(tree: object): number {
     let id = this.known.get(tree);
     if (id === undefined) {
-      const text = Array.isArray(tree)
-        ? `[${tree.map((item) => this.part(item)).join(',')}]`
-        : Object.entries(tree)
-            .filter(([key]) => !LOCATION_FIELD.test(key))
-            .map(([key, value]) => (key === 'ParamRef' ? key : `${key}:${this.part(value)}`))
-            .join(',');
+      const text = this.columns.get(tree) ?? this.textOf(tree);
       id = this.ids.get(text) ?? this.ids.size;
       this.ids.set(text, id);
       this.known.set(tree, id);
@@ -34,8 +69,58 @@ class Fingerprints {
     return id;
   }
 
+  /** Loops, because the callbacks of `map` would add stack frames at every level of a deep tree. */
+  private textOf(tree: object): string {
+    const parts: string[] = [];
+    if (Array.isArray(tree)) {
+      for (const item of tree) {
+        parts.push(this.part(item));
+      }
+      return `[${parts.join(',')}]`;
+    }
+    for (const [key, value] of Object.entries(tree)) {
+      if (key === 'ParamRef') {
+        parts.push(key);
+      } else if (key === 'funcname') {
+        const call = AstNode.from({ FuncCall: tree });
+        parts.push(`${key}:${this.part((call && builtInName(call)) ?? value)}`);
+      } else if (!LOCATION_FIELD.test(key)) {
+        parts.push(`${key}:${this.part(value)}`);
+      }
+    }
+    return parts.join(',');
+  }
+
   private part(value: unknown): string {
     return Array.isArray(value) || isJsonObject(value) ? `#${this.tree(value)}` : JSON.stringify(value);
+  }
+}
+
+/** Groups of locations: linking two joins their groups. */
+class Links {
+  /** From a location to an earlier one of its group; the first of a group is absent. */
+  private readonly earlier = new Map<number, number>();
+
+  add(one: number, other: number): void {
+    const roots = [this.first(one), this.first(other)] as const;
+    if (roots[0] !== roots[1]) {
+      this.earlier.set(Math.max(...roots), Math.min(...roots));
+    }
+  }
+
+  /** From each location that is not the first of its group to the first. */
+  firstCopies(): ReadonlyMap<number, number> {
+    return new Map([...this.earlier.keys()].map((location) => [location, this.first(location)]));
+  }
+
+  private first(location: number): number {
+    const before = this.earlier.get(location);
+    if (before === undefined) {
+      return location;
+    }
+    const found = this.first(before);
+    this.earlier.set(location, found);
+    return found;
   }
 }
 
@@ -88,83 +173,76 @@ function keysOf(select: AstNode): AstNode[] {
   return namedExpressions(select.nodes('targetList'), items).filter(isKey);
 }
 
-/** The nodes of the clauses of a SelectStmt that can repeat a key, without those of the queries inside them. */
-function expressionsOf(select: AstNode): AstNode[] {
-  const found: AstNode[] = [];
-  const visit = (node: AstNode): void => {
-    if (!node.is('SelectStmt')) {
-      found.push(node);
-      for (const child of node.children()) {
-        visit(child);
-      }
-    }
-  };
+/** The clauses of a SelectStmt that can repeat a key, the queries inside them included. */
+function clausesOf(select: AstNode): AstNode[] {
   const having = select.node('havingClause');
-  for (const node of [
+  return [
     ...select.nodes('targetList'),
     ...(having ? [having] : []),
     ...select.nodes('sortClause'),
     ...select.nodes('distinctClause'),
     ...select.nodes('groupClause'),
     ...select.nodes('windowClause'),
-  ]) {
-    visit(node);
-  }
-  return found;
+  ];
 }
 
 /**
  * From the location of a parameter to the location of its first copy, for the parameters of the expressions a query
- * level repeats in GROUP BY, DISTINCT ON, or the ORDER BY of a DISTINCT, and of the arguments an aggregate with
- * DISTINCT repeats in its ORDER BY. Postgres compares such expressions by parameter number, so the copies need one
- * number. A parameter that is a first copy, or that has no copy, is absent.
+ * level repeats in GROUP BY, DISTINCT ON, or the ORDER BY of a DISTINCT, subqueries included, and of the arguments an
+ * aggregate with DISTINCT repeats in its ORDER BY. Postgres compares such expressions by parameter number, so the
+ * copies need one number. A parameter that is a first copy, or that has no copy, is absent.
  */
 export function repeatedParameters(stmt: AstNode): ReadonlyMap<number, number> {
-  const fingerprints = new Fingerprints();
-  const earlier = new Map<number, number>();
-  const first = (location: number): number => {
-    const before = earlier.get(location);
-    if (before === undefined) {
-      return location;
+  const fingerprints = new Fingerprints(columnTexts(stmt));
+  const links = new Links();
+  /** Links the parameters of `node`, one by one, with those of the key it repeats; false when it repeats none. */
+  const linkRepeat = (keys: ReadonlyMap<number, readonly number[]>, node: AstNode): boolean => {
+    const locations = keys.get(fingerprints.of(node));
+    if (!locations) {
+      return false;
     }
-    const found = first(before);
-    earlier.set(location, found);
-    return found;
-  };
-  const link = (one: number, other: number): void => {
-    const roots = [first(one), first(other)] as const;
-    if (roots[0] !== roots[1]) {
-      earlier.set(Math.max(...roots), Math.min(...roots));
+    for (const [index, location] of parameterLocations(node).entries()) {
+      links.add(locations[index] ?? location, location);
     }
+    return true;
   };
-  /** Links the parameters of each key with those of the other keys and the expressions equal to it. */
-  const linkCopies = (keys: readonly AstNode[], expressions: readonly AstNode[]): void => {
-    const copies = Map.groupBy(expressions, (expression) => fingerprints.of(expression));
-    for (const [fingerprint, equalKeys] of Map.groupBy(keys, (key) => fingerprints.of(key))) {
-      const [one, ...others] = [...equalKeys, ...(copies.get(fingerprint) ?? [])].map((node) =>
-        parameterLocations(node)
-      );
-      for (const other of others) {
-        for (const [index, location] of other.entries()) {
-          link(one?.[index] ?? location, location);
-        }
+  /** Adds `keys` to `found`, by fingerprint, linking each one that equals a key already there. */
+  const addKeys = (found: Map<number, readonly number[]>, keys: readonly AstNode[]): void => {
+    for (const key of keys) {
+      if (!linkRepeat(found, key)) {
+        found.set(fingerprints.of(key), parameterLocations(key));
       }
     }
   };
-  const visit = (node: AstNode): void => {
+  /** Links `node` and the nodes under it with the keys they repeat. `repeatable` holds those of the levels around. */
+  const visit = (node: AstNode, repeatable: ReadonlyMap<number, readonly number[]>): void => {
+    if (repeatable.size > 0) {
+      linkRepeat(repeatable, node);
+    }
+    let inClauses = repeatable;
+    const clauses = new Set<JsonObject>();
     if (node.is('SelectStmt')) {
       const keys = keysOf(node);
       if (keys.length > 0) {
-        linkCopies(keys, expressionsOf(node));
+        const found = new Map(repeatable);
+        addKeys(found, keys);
+        inClauses = found;
+        for (const clause of clausesOf(node)) {
+          clauses.add(clause.fields);
+        }
       }
     } else if (node.is('FuncCall') && node.fields.agg_distinct === true) {
       // An integer or a name in the ORDER BY of an aggregate is no position or output name.
-      linkCopies(sortedExpressions(node.nodes('agg_order')).filter(isKey), node.nodes('args'));
+      const found = new Map<number, readonly number[]>();
+      addKeys(found, sortedExpressions(node.nodes('agg_order')).filter(isKey));
+      for (const arg of node.nodes('args')) {
+        linkRepeat(found, arg);
+      }
     }
     for (const child of node.children()) {
-      visit(child);
+      visit(child, clauses.has(child.fields) ? inClauses : repeatable);
     }
   };
-  visit(stmt);
-  return new Map([...earlier.keys()].map((location) => [location, first(location)]));
+  visit(stmt, new Map());
+  return links.firstCopies();
 }

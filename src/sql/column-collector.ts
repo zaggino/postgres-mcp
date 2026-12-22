@@ -57,7 +57,9 @@ export async function collectColumns(stmt: AstNode, catalog: CatalogColumns): Pr
 /** The parameters of a statement, one entry per location in ascending order, their columns placed by the catalog. */
 export async function collectParameters(stmt: AstNode, catalog: CatalogColumns): Promise<ParameterUse[]> {
   const uses = new ParameterUses();
-  walked(stmt, uses);
+  walked(stmt, (node, level) => {
+    uses.claim(node, level);
+  });
   const parameters = [...uses.found.values()].toSorted((a, b) => a.location - b.location);
   const owners = await catalog.resolve(parameters.flatMap((parameter) => parameter.column?.references ?? []));
   return parameters.map((parameter) => parameterUse(parameter, owners));
@@ -68,22 +70,20 @@ export function tablesRead(stmt: AstNode): ReadonlySet<string> {
   return walked(stmt).tables;
 }
 
-/** Is offered the nodes of a statement, each with the query level it is at. */
-interface NodeVisitor {
-  readonly claim: (node: AstNode, level: Level) => void;
-}
+/** Is called with each node of a statement that reads something, and the query level it is at. */
+type VisitNode = (node: AstNode, level: Level) => void;
 
 /**
- * Offers `visitor` each node of a statement that reads something, with its query level. An ORDER BY or DISTINCT ON item
+ * Calls `visit` with each node of a statement that reads something, and its query level. An ORDER BY or DISTINCT ON item
  * that names an output column is passed over for the expression it names.
  */
-export function visitNodes(stmt: AstNode, visitor: NodeVisitor): void {
-  walked(stmt, visitor);
+export function visitNodes(stmt: AstNode, visit: VisitNode): void {
+  walked(stmt, visit);
 }
 
-/** The walk over a whole statement. It offers each node to `visitor`. */
-function walked(stmt: AstNode, visitor?: NodeVisitor): ColumnWalk {
-  const walk = new ColumnWalk(visitor);
+/** The walk over a whole statement. It calls `visit` with each node. */
+function walked(stmt: AstNode, visit?: VisitNode): ColumnWalk {
+  const walk = new ColumnWalk(visit);
   walk.statement(stmt);
   return walk;
 }
@@ -114,17 +114,17 @@ function comparesForEquality(node: AstNode): boolean {
  * (`comparesForEquality`) is an equality. A target-list alias or position is resolved only in its own level's
  * ORDER BY and DISTINCT ON, as Postgres does; everywhere else a single name is an input column.
  *
- * Each node reached is offered to the `NodeVisitor` given.
+ * The `VisitNode` given is called with each node reached.
  */
 class ColumnWalk {
   readonly found: Found[] = [];
   readonly tables = new Set<string>();
-  private readonly visitor: NodeVisitor | undefined;
+  private readonly visit: VisitNode | undefined;
   /** The `fields` of the SelectStmts walked. */
   private readonly selects = new Set<JsonObject>();
 
-  constructor(visitor: NodeVisitor | undefined) {
-    this.visitor = visitor;
+  constructor(visit: VisitNode | undefined) {
+    this.visit = visit;
   }
 
   /** Walks a statement; one that is no SelectStmt contributes the SelectStmts inside it. */
@@ -146,7 +146,7 @@ class ColumnWalk {
 
   /** Walks a node, walking each SelectStmt reached as a query level inside `level`. */
   private walk(node: AstNode, level: Level, role: ColumnRole | undefined): void {
-    this.visitor?.claim(node, level);
+    this.visit?.(node, level);
     if (node.is('SelectStmt')) {
       this.select(node, level);
     } else if (node.is('ColumnRef')) {
@@ -190,7 +190,7 @@ class ColumnWalk {
     // The ON condition of a join is a filter; the joined items are not.
     for (const step of from) {
       if ('join' in step) {
-        this.visitor?.claim(step.join, level);
+        this.visit?.(step.join, level);
         this.walkAll([step.join.node('quals')], level, 'filter');
       } else {
         this.walk(step.item, step.level, 'used');
@@ -202,7 +202,7 @@ class ColumnWalk {
     this.walkAll([select.node('havingClause')], level, 'filter');
     const sortItems = select.nodes('sortClause');
     for (const sortItem of sortItems) {
-      this.visitor?.claim(sortItem, level);
+      this.visit?.(sortItem, level);
     }
     const sorted = sortItems.flatMap((sortItem) => sortItem.node('node') ?? []);
     this.walkAll(namedExpressions(targets, sorted), level, 'sort');

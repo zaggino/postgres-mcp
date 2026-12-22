@@ -64,6 +64,8 @@ const SHAPES: readonly string[] = [
 interface Position {
   readonly label: string;
   readonly query: string;
+  /** Whether Postgres infers a type for each parameter, so that no value is guessed. */
+  readonly inferred?: boolean;
 }
 
 /** Conditions with a parameter that Postgres cannot type by itself; `?` marks a parameter. */
@@ -191,18 +193,24 @@ const DISTINCT_AGGREGATES: readonly string[] = [
 ];
 
 function repeatedPositions(major: number): Position[] {
-  const beside: readonly (readonly [string, string])[] = [
-    ['', ''],
-    [`count(?) > 0 AND ${equalsColumn('date')}`, `concat(note, ?) <> '' AND ${equalsColumn('date')}`],
-  ];
-  const queries = [
+  const typeable = [
     ...spelledCopies().flatMap((copies) => [
-      ...beside.flatMap(([having, where]) => repeatingQueries(copies, having, where)),
+      ...repeatingQueries(copies, '', ''),
       ...(major >= 19 ? subqueryCopies(copies) : []),
     ]),
     ...DISTINCT_AGGREGATES.map((aggregate) => `SELECT ${aggregate} FROM bind_shapes`),
   ];
-  return queries.map((query) => ({ label: query, query: numbered(query) }));
+  const mixed = spelledCopies().flatMap((copies) =>
+    repeatingQueries(
+      copies,
+      `count(?) > 0 AND ${equalsColumn('date')}`,
+      `concat(note, ?) <> '' AND ${equalsColumn('date')}`
+    )
+  );
+  return [
+    ...typeable.map((query) => ({ label: query, query: numbered(query), inferred: true })),
+    ...mixed.map((query) => ({ label: query, query: numbered(query) })),
+  ];
 }
 
 /** The positions both access modes allow. */
@@ -235,9 +243,14 @@ function unrestrictedPositions(): Position[] {
 async function explainFailures(mode: string, driver: SqlExecutor, positions: readonly Position[]): Promise<string[]> {
   const bind = bindParams(driver);
   const failures: string[] = [];
-  for (const { label, query } of positions) {
+  for (const { label, query, inferred } of positions) {
     try {
-      await queryRows(driver, `EXPLAIN ${await bind.replaceParameters(query)}`);
+      const bound = await bind.replaceParameters(query);
+      await queryRows(driver, `EXPLAIN ${bound}`);
+      // Two copies with guessed values pass EXPLAIN, because the guesses are equal.
+      if (inferred && bound.split('::"pg_catalog".').length !== query.split('$').length) {
+        failures.push(`${mode} ${label}: guessed a value in ${bound}`);
+      }
     } catch (error) {
       failures.push(`${mode} ${label}: ${errorMessage(error)}`);
     }

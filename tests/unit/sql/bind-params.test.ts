@@ -803,6 +803,10 @@ test.each([
     'a column of an inner table that shadows the outer one',
     'SELECT (SELECT to_char(o.created, $1) FROM o) FROM o GROUP BY to_char(o.created, $2)',
   ],
+  [
+    'the same column of two tables that each of two subqueries joins',
+    'SELECT (SELECT max(a.c) + $1 FROM a, b) FROM o GROUP BY (SELECT max(b.c) + $2 FROM a, b)',
+  ],
   ['a function of another schema', 'SELECT myschema.to_char(created, $1) FROM o GROUP BY to_char(created, $2)'],
 ])('%s is not read as a repeated expression, so its parameter keeps a number of its own', async (_what, sql) => {
   const executor = catalogExecutor({}, () => [], { parameterTypes: () => Promise.resolve([]) });

@@ -204,29 +204,30 @@ export function levelsOf(
 }
 
 /**
- * The FROM item a column qualifier names (`t` for `t.col`, `s` and `t` for `s.t.col`), and the index of its scope. The
- * innermost scope of `scopes` (innermost last) that has it decides, so a correlated reference reaches the enclosing
- * query's table. `t` is an alias, else an unaliased table or CTE of the level by its name, whether or not a table's FROM
- * item names a schema (Postgres accepts `orders.col` for `FROM public.orders`, and hides an aliased item's own name
- * behind its alias). `s.t` is an unaliased table written with exactly that schema and relname; an unqualified FROM item
- * `t` is not matched, although Postgres accepts `s.t.col` for it when `t` resolves into `s`, because that needs the
- * catalog. Undefined for a qualifier no scope knows.
+ * The FROM item a column qualifier names (`t` for `t.col`, `s` and `t` for `s.t.col`), its position in its FROM
+ * (`item`), and the index of its scope (`depth`). The innermost scope of `scopes` (innermost last) that has it decides,
+ * so a correlated reference reaches the enclosing query's table. `t` is an alias, else an unaliased table or CTE of the
+ * level by its name, whether or not a table's FROM item names a schema (Postgres accepts `orders.col` for `FROM
+ * public.orders`, and hides an aliased item's own name behind its alias). `s.t` is an unaliased table written with
+ * exactly that schema and relname; an unqualified FROM item `t` is not matched, although Postgres accepts `s.t.col` for
+ * it when `t` resolves into `s`, because that needs the catalog. Undefined for a qualifier no scope knows.
  */
 function sourceNamed(
   scopes: readonly Scope[],
   qualifier: readonly string[]
-): { readonly source: Source; readonly depth: number } | undefined {
+): { readonly source: Source; readonly item: number; readonly depth: number } | undefined {
   if (qualifier.length === 0 || qualifier.length > 2) {
     return undefined;
   }
   const name = qualifier.at(-1);
   const schema = qualifier.length === 2 ? qualifier[0] : undefined;
   for (const [depth, { sources }] of [...scopes.entries()].toReversed()) {
-    const source = sources.find(
+    const item = sources.findIndex(
       (candidate) => candidate.name === name && (schema === undefined || candidate.schema === schema)
     );
+    const source = sources[item];
     if (source) {
-      return { source, depth };
+      return { source, item, depth };
     }
   }
   return undefined;
@@ -416,8 +417,8 @@ export interface Place {
   readonly depth: number;
   /** The first FROM item of the level it reads. It is the same object wherever the walk is in that level. */
   readonly level: object;
-  /** The FROM item its qualifier names; undefined for a column without one. */
-  readonly source: object | undefined;
+  /** The position in that FROM of the item it is a column of: the one its qualifier names, or the only one. */
+  readonly item: number | undefined;
 }
 
 /**
@@ -429,11 +430,15 @@ export function placeAt(node: AstNode, { scopes }: Level): Place | undefined {
   if (!column) {
     return undefined;
   }
-  const named = sourceNamed(scopes, column.qualifier);
-  const depth =
-    column.qualifier.length === 0 ? scopes.findLastIndex(({ sources }) => sources.length > 0) : (named?.depth ?? -1);
-  const level = scopes[depth]?.sources[0];
-  return level && { name: column.name, depth, level, source: named?.source };
+  const { name, qualifier } = column;
+  if (qualifier.length > 0) {
+    const named = sourceNamed(scopes, qualifier);
+    const level = named && scopes[named.depth]?.sources[0];
+    return level && { name, depth: named.depth, level, item: named.item };
+  }
+  const depth = scopes.findLastIndex(({ sources }) => sources.length > 0);
+  const [level, ...others] = scopes[depth]?.sources ?? [];
+  return level && { name, depth, level, item: others.length === 0 ? 0 : undefined };
 }
 
 /** The reference of a ColumnRef to a table; none for a star or a column of a derived table. */

@@ -20,6 +20,10 @@ export type ComparisonUse =
 /** What the statement does with a parameter. */
 export type ParameterUseKind =
   | ComparisonUse
+  /** The container the other operand of `<@` or `@>` is in. */
+  | 'container'
+  /** An operand of `<<`, `>>`, `&<`, `&>` or `-|-`: a bit count for a shift, else a value like the other operand. */
+  | 'beside'
   /** A LIKE, ILIKE or SIMILAR TO pattern. */
   | 'pattern'
   /** The escape character of a pattern. */
@@ -62,6 +66,11 @@ export type ParameterUseKind =
 
 export function isComparisonUse(use: ParameterUseKind): use is ComparisonUse {
   return use === 'equality' || use === 'range' || use === 'lower' || use === 'upper';
+}
+
+/** Whether the parameter is valued from the type of the operand it goes with. */
+export function takesOperandType(use: ParameterUseKind): boolean {
+  return isComparisonUse(use) || use === 'container' || use === 'beside';
 }
 
 /** One `$n` as written in the statement. */
@@ -114,7 +123,17 @@ const COMPARISON_USES: ReadonlyMap<string, ParameterUseKind> = new Map([
   ['@>', 'equality'],
   ['<@', 'equality'],
   ['&&', 'equality'],
-  // Containment or equality of inet values. `<<` and `>>` are bit shifts too.
+  // Distances of pgvector and PostGIS, between two values of one type.
+  ['<->', 'equality'],
+  ['<=>', 'equality'],
+  ['<#>', 'equality'],
+  ['<+>', 'equality'],
+  ['<<', 'beside'],
+  ['>>', 'beside'],
+  ['&<', 'beside'],
+  ['&>', 'beside'],
+  ['-|-', 'beside'],
+  // Containment or equality of inet values.
   ['<<=', 'equality'],
   ['>>=', 'equality'],
   ['+', 'shift'],
@@ -138,6 +157,8 @@ const ARRAY_OPERATORS: ReadonlySet<string> = new Set(['=', '<>', '@>', '<@', '&&
 
 /** The operators whose right operand is a `text[]` of keys. */
 const PATH_OPERATORS: ReadonlySet<string> = new Set(['#>', '#>>', '#-', '?|', '?&']);
+
+const STRING_CASTS: ReadonlySet<string> = new Set(['text', 'varchar', 'bpchar']);
 
 /** The bit of `WindowDef.frameOptions` that marks a RANGE frame. */
 const FRAMEOPTION_RANGE = 0x00_00_02;
@@ -184,6 +205,12 @@ function operandUses(
   if (PATH_OPERATORS.has(name)) {
     return [use, 'path'];
   }
+  if (name === '<@') {
+    return [use, 'container'];
+  }
+  if (name === '@>') {
+    return ['container', use];
+  }
   if (name !== '+' && name !== '-') {
     return [use, use];
   }
@@ -229,6 +256,25 @@ function parameterIn(node: AstNode | undefined): Operand | undefined {
   return node?.is('ParamRef') ? { location: node.number('location') ?? 0, cast: undefined } : undefined;
 }
 
+/** The two operands of a `-`, except a parameter an instant is taken from, which is an instant itself. */
+function differenceIn(node: AstNode | undefined): readonly [AstNode, AstNode] | undefined {
+  if (!node?.is('A_Expr') || node.string('kind') !== 'AEXPR_OP' || node.strings('name').at(-1) !== '-') {
+    return undefined;
+  }
+  const left = node.node('lexpr');
+  const right = node.node('rexpr');
+  return left && right && !(parameterIn(left) && isInstant(right)) ? [left, right] : undefined;
+}
+
+/** The operand a cast to a string type is around. */
+function uncastString(node: AstNode | undefined): AstNode | undefined {
+  if (!node?.is('TypeCast')) {
+    return undefined;
+  }
+  const type = castOf(node);
+  return type && !type.isArray && STRING_CASTS.has(type.type) ? node.node('arg') : undefined;
+}
+
 /** Whether no value branch has a type: each is NULL or a parameter without a cast. */
 function allUntyped(branches: readonly AstNode[]): boolean {
   return branches.every((node) => {
@@ -245,6 +291,11 @@ function allUntyped(branches: readonly AstNode[]): boolean {
 export class ParameterUses {
   /** By location. */
   readonly found = new Map<number, FoundParameter>();
+  /**
+   * By the scopes of a level, which alone decide what a name means there, then by the written name. Following a column
+   * through derived tables costs as much as they are large, and many parameters can be compared with one column.
+   */
+  private readonly compared = new WeakMap<Level['scopes'], Map<string, ComparedColumn | undefined>>();
 
   /** Records what `node` says about the parameters under it. */
   claim(node: AstNode, level: Level): void {
@@ -281,7 +332,7 @@ export class ParameterUses {
       for (const target of node.nodes('targetList')) {
         const name = target.string('name');
         const compared = name === undefined ? undefined : { name, references: [] };
-        this.add({ node: target.node('val'), use: 'equality' }, compared, undefined);
+        this.add(parameterIn(target.node('val')), { use: 'equality' }, compared, undefined);
       }
     } else if (node.is('TypeCast') || node.is('ParamRef')) {
       this.record({ node, use: 'other' }, level);
@@ -458,10 +509,17 @@ export class ParameterUses {
   }
 
   /**
-   * Records one compared operand. Beside a column, the parameters of a CASE, COALESCE, GREATEST or LEAST whose only
-   * typed results lead to a column are compared with the other column one by one.
+   * Records one compared operand. A difference compared with an interval is between two values of one type. Beside a
+   * column, the parameters of a CASE, COALESCE, GREATEST or LEAST whose only typed results lead to a column are compared
+   * with the other column one by one.
    */
   private side(operand: Side, other: AstNode | undefined, level: Level): void {
+    const difference = isComparisonUse(operand.use) && isInterval(other) ? differenceIn(operand.node) : undefined;
+    if (difference) {
+      const [left, right] = difference;
+      this.pair({ node: left, use: 'equality' }, { node: right, use: 'equality' }, level);
+      return;
+    }
     const results = operand.node && resultsOf(operand.node);
     if (results && columnIn(other) && allUntyped(results.filter((result) => !columnIn(result)))) {
       this.recordAll(results, operand.use, level, other);
@@ -486,27 +544,44 @@ export class ParameterUses {
    * a column of `level` (`columnIn`) or its syntax gives a type (`typeOf`).
    */
   private record(operand: Side, level: Level, other?: AstNode): void {
-    // Following the column is not worth it for an operand that is no parameter.
-    const column = parameterIn(operand.node) && columnIn(other);
-    this.add(operand, column && comparedColumnAt(column, level), typeOf(other));
+    const parameter = parameterIn(operand.node);
+    if (!parameter) {
+      return;
+    }
+    // A column cast to a string still gives its values, written as text.
+    const column = columnIn(other) ?? columnIn(uncastString(other));
+    this.add(parameter, operand, column && this.comparedColumn(column, level), typeOf(other));
+  }
+
+  private comparedColumn(column: AstNode, level: Level): ComparedColumn | undefined {
+    let byName = this.compared.get(level.scopes);
+    if (!byName) {
+      byName = new Map();
+      this.compared.set(level.scopes, byName);
+    }
+    const name = JSON.stringify(column.fields.fields);
+    if (!byName.has(name)) {
+      byName.set(name, comparedColumnAt(column, level));
+    }
+    return byName.get(name);
   }
 
   /**
-   * Records the parameter `operand` is, if it is one that is not recorded yet. `cast` is that of the other operand. The
-   * first record wins: the outer node is walked first, and an ORDER BY alias walks its target a second time.
+   * Records `parameter` unless it is recorded yet. `cast` is that of the other operand. The first record wins: the outer
+   * node is walked first, and an ORDER BY alias walks its target a second time.
    */
   private add(
-    { node, use, elementCast }: Side,
+    parameter: Operand | undefined,
+    { use, elementCast }: Pick<Side, 'use' | 'elementCast'>,
     compared: ComparedColumn | undefined,
     cast: ParameterUse['cast']
   ): void {
-    const parameter = parameterIn(node);
     if (!parameter || this.found.has(parameter.location)) {
       return;
     }
     this.found.set(parameter.location, {
       location: parameter.location,
-      cast: parameter.cast ?? elementCast ?? (isComparisonUse(use) ? cast : undefined),
+      cast: parameter.cast ?? elementCast ?? (takesOperandType(use) ? cast : undefined),
       ...(parameter.typedLiteral && { typedLiteral: true }),
       use,
       column: compared,
@@ -537,7 +612,7 @@ export function parameterUse(
   owners: ReadonlyMap<ColumnReference, readonly string[]>
 ): ParameterUse {
   const placed = column && placedColumn(column, owners);
-  const computedType = !placed && isComparisonUse(use) ? column?.computed?.type : undefined;
+  const computedType = !placed && takesOperandType(use) ? column?.computed?.type : undefined;
   const type = cast ?? computedType;
   return {
     location,

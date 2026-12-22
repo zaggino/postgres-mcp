@@ -22,6 +22,7 @@ const COLUMN_ARGUMENTS: ReadonlyMap<string, number> = new Map([
 const RESULT_TYPES: ReadonlyMap<string, string> = new Map([
   ['date', 'date'],
   ['make_date', 'date'],
+  ['to_date', 'date'],
   ['now', 'timestamptz'],
   ['transaction_timestamp', 'timestamptz'],
   ['statement_timestamp', 'timestamptz'],
@@ -137,6 +138,29 @@ function arithmeticType(node: AstNode): SqlType | undefined {
   return byInterval ? promotedType(shifted, 'timestamp') : typeOf(shifted);
 }
 
+/** The operators that compare, whose result is a boolean. */
+const COMPARISON_OPERATORS: ReadonlySet<string> = new Set(['=', '<>', '<', '>', '<=', '>=']);
+
+/** The type of an operator, IN, LIKE, BETWEEN, DISTINCT, ANY, ALL or NULLIF. */
+function operatorType(node: AstNode): SqlType | undefined {
+  const kind = node.string('kind');
+  if (kind === 'AEXPR_NULLIF') {
+    return typeOf(node.node('lexpr'));
+  }
+  const compares = kind !== 'AEXPR_OP' || COMPARISON_OPERATORS.has(node.strings('name').at(-1) ?? '');
+  return compares ? scalar('bool') : arithmeticType(node);
+}
+
+/** Whether a node is a condition other than an A_Expr. */
+function isCondition(node: AstNode): boolean {
+  return (
+    node.is('BoolExpr') ||
+    node.is('NullTest') ||
+    node.is('BooleanTest') ||
+    (node.is('SubLink') && node.string('subLinkType') === 'EXISTS_SUBLINK')
+  );
+}
+
 function typeBySyntax(node: AstNode): SqlType | undefined {
   if (node.is('TypeCast')) {
     return castOf(node);
@@ -148,7 +172,10 @@ function typeBySyntax(node: AstNode): SqlType | undefined {
     return callType(node);
   }
   if (node.is('A_Expr')) {
-    return arithmeticType(node);
+    return operatorType(node);
+  }
+  if (isCondition(node)) {
+    return scalar('bool');
   }
   return node.is('CollateClause') ? typeOf(node.node('arg')) : undefined;
 }
@@ -187,8 +214,8 @@ export function isNull(node: AstNode): boolean {
 
 /**
  * The column whose values an expression has: a column itself, also under COLLATE, the one under a function of
- * `COLUMN_ARGUMENTS`, that of the first result of a CASE, COALESCE, GREATEST or LEAST that has one, or the one an
- * interval or a bare parameter is added to or subtracted from.
+ * `COLUMN_ARGUMENTS`, that of the first operand of NULLIF, that of the first result of a CASE, COALESCE, GREATEST or
+ * LEAST that has one, or the one an interval or a bare parameter is added to or subtracted from.
  */
 export function columnIn(operand: AstNode | undefined): AstNode | undefined {
   if (operand === undefined) {
@@ -205,7 +232,7 @@ export function columnIn(operand: AstNode | undefined): AstNode | undefined {
     return position === undefined ? undefined : columnIn(operand.nodes('args')[position]);
   }
   if (operand.is('A_Expr')) {
-    return columnIn(shiftedOperand(operand));
+    return columnIn(operand.string('kind') === 'AEXPR_NULLIF' ? operand.node('lexpr') : shiftedOperand(operand));
   }
   for (const result of resultsOf(operand) ?? []) {
     const column = columnIn(result);

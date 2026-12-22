@@ -87,6 +87,7 @@ export function withScope(
     }
   }
   for (const cte of ctes) {
+    // In a recursive WITH every body shares the live `visible`, which the later turns of this loop fill in.
     const level: Level = { scopes: outer.scopes, ctes: recursive ? visible : new Map(visible) };
     bodies.push({ cte, level });
     visible.set(cte.string('ctename') ?? '', derivedFrom(cte.node('ctequery'), level, cte.strings('aliascolnames')));
@@ -101,13 +102,14 @@ export function isCteReference(rangeVar: AstNode, ctes: Level['ctes']): boolean 
 }
 
 /**
- * The level a FROM item is walked at, inside `beside`, the level the FROM clause is written in. `before` is the scope
- * of the FROM items before it: a subquery not marked LATERAL sees none of them, a LATERAL one and a function do.
+ * The level a FROM item is walked at, inside `beside`, the level the FROM clause is written in. `before` gives the scope
+ * of the FROM items before it: a LATERAL subquery and a function see them, a table and a subquery not marked LATERAL
+ * do not.
  */
-function fromItemLevel(item: AstNode, beside: Level, before: Scope): Level {
-  return item.is('RangeSubselect') && item.fields.lateral !== true
+function fromItemLevel(item: AstNode, beside: Level, before: () => Scope): Level {
+  return item.is('RangeVar') || (item.is('RangeSubselect') && item.fields.lateral !== true)
     ? beside
-    : { scopes: [...beside.scopes, before], ctes: beside.ctes };
+    : { scopes: [...beside.scopes, before()], ctes: beside.ctes };
 }
 
 /** The source a FROM item that is no join is, walked at `level`, with `ctes` visible where it is written. */
@@ -167,7 +169,7 @@ function scopeOf(
       from.push({ join: item });
       return;
     }
-    const level = fromItemLevel(item, beside, scopeSoFar());
+    const level = fromItemLevel(item, beside, scopeSoFar);
     from.push({ item, level });
     const relation = item.is('RangeTableSample') ? item.node('relation') : item;
     if (relation) {
@@ -274,8 +276,13 @@ interface Trail {
    * the previous one twice would otherwise be followed an exponential number of times.
    */
   readonly seen: Map<JsonObject, Set<string>>;
+  /** The derived tables being followed, one inside another. */
+  depth: number;
   computed?: Computed;
 }
+
+/** A chain of CTEs that each read the one before is followed by recursion, which would overflow the stack. */
+const MAX_DEPTH = 200;
 
 /** Every reference that can place a column: the one to a table first, then those the derived tables lead to. */
 function referencesTo(qualifier: readonly string[], name: string, level: Level, trail: Trail): ColumnReference[] {
@@ -308,6 +315,9 @@ export function targetAt(targets: readonly AstNode[], index: number | undefined)
  * operation takes its column names from its leftmost arm. An expression leads to the column `columnIn` finds in it.
  */
 function followed({ select, level, columns }: Derived, name: string, trail: Trail): ColumnReference[] {
+  if (trail.depth >= MAX_DEPTH) {
+    return [];
+  }
   // Column aliases differ between the references to one CTE, so they are part of what was followed.
   const key = JSON.stringify([name, columns]);
   const done = trail.seen.get(select.fields) ?? new Set();
@@ -334,7 +344,10 @@ function followed({ select, level, columns }: Derived, name: string, trail: Trai
     }
     const names = fieldNames(column);
     const last = names.at(-1);
-    return referencesTo(names.slice(0, -1), last === undefined || last === '*' ? name : last, inner, trail);
+    trail.depth += 1;
+    const references = referencesTo(names.slice(0, -1), last === undefined || last === '*' ? name : last, inner, trail);
+    trail.depth -= 1;
+    return references;
   };
   const targets = arm.nodes('targetList');
   const renamed = columns.indexOf(name);
@@ -374,7 +387,7 @@ export function comparedColumnAt(node: AstNode, level: Level): ComparedColumn | 
   if (!column) {
     return undefined;
   }
-  const trail: Trail = { seen: new Map() };
+  const trail: Trail = { seen: new Map(), depth: 0 };
   const references = referencesTo(column.qualifier, column.name, level, trail);
   const unique = new Map(references.map((reference) => [JSON.stringify(reference), reference]));
   return { name: column.name, references: [...unique.values()], ...(trail.computed && { computed: trail.computed }) };

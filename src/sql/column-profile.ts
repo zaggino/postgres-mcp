@@ -30,7 +30,7 @@ const PROFILE_QUERY = `
                    t.typname AS type_name,
                    t.typcategory = 'S' AS is_string,
                    (SELECT l.enumlabel FROM pg_catalog.pg_enum l
-                    WHERE l.enumtypid = t.oid ORDER BY l.enumsortorder LIMIT 1) AS first_label,
+                    WHERE l.enumtypid = COALESCE(e.oid, t.oid) ORDER BY l.enumsortorder LIMIT 1) AS first_label,
                    e.typname AS element_type,
                    en.nspname AS element_schema,
                    COALESCE(pg_catalog.pg_type_is_visible(e.oid), false) AS element_visible,
@@ -56,6 +56,8 @@ export interface ColumnProfile {
   readonly elementType: string | null;
   /** The first label of an enum type, which is part of the schema and no row's value; else null. */
   readonly firstLabel: string | null;
+  /** The first label of the element type of an enum array, else null. */
+  readonly elementLabel: string | null;
   /** The cast to the column's type; undefined for a type outside `pg_catalog`, which restricted mode refuses to name. */
   readonly cast: string | undefined;
   /**
@@ -119,7 +121,8 @@ function toColumnProfile(row: Row): ColumnProfile {
   const cast = isBuiltIn ? catalogCast(typeName) : undefined;
   const elementType = cell.nullableText(row, 'element_type');
   const kind = kindOf(row, isBuiltIn, typeName);
-  const firstLabel = cell.nullableText(row, 'first_label');
+  const label = cell.nullableText(row, 'first_label');
+  const firstLabel = elementType === null ? label : null;
   // A histogram bound is one row's value and ends up in the advisor's output. Text, JSON and binary bounds are dropped
   // because they are often an email, a token or a document. Number, date and uuid bounds are row values too and are
   // kept because the plan depends on them. Common values of every type, JSON and binary included, are written into the
@@ -131,6 +134,7 @@ function toColumnProfile(row: Row): ColumnProfile {
     typeName,
     elementType,
     firstLabel,
+    elementLabel: elementType === null ? null : label,
     cast,
     elementCast: elementType === null ? cast : elementCastOf(row, elementType),
     commonVals: parseStatList(cell.nullableText(row, 'common_vals')),

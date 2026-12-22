@@ -880,11 +880,11 @@ test.each<[string, string, unknown[]]>([
     ],
   ],
   [
-    'array containment is an equality in both directions',
+    'the right side of <@ is a container, unlike that of @>',
     'SELECT 1 FROM users WHERE tags @> $1 AND tags <@ $2',
     [
       { param: '$1', use: 'equality', column: { name: 'tags', table: 'users' } },
-      { param: '$2', use: 'equality', column: { name: 'tags', table: 'users' } },
+      { param: '$2', use: 'container', column: { name: 'tags', table: 'users' } },
     ],
   ],
 ])('parameters: %s', async (_behaviour, sql, expected) => {

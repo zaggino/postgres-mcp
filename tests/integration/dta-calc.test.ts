@@ -4,6 +4,7 @@ import { join } from 'node:path';
 
 import { afterEach, beforeEach, expect, test } from 'vitest';
 
+import { errorMessage } from '../../src/errors.ts';
 import { DatabaseTuningAdvisor } from '../../src/index/dta-calc.ts';
 import type { WorkloadQuery as AdvisorWorkloadQuery } from '../../src/index/index-opt-base.ts';
 import { IndexTuningResult } from '../../src/index/index-opt-base.ts';
@@ -1406,11 +1407,12 @@ describeWithPostgres('database tuning advisor', (postgres) => {
        CREATE TYPE dta_mood AS ENUM ('happy', 'sad', 'calm');
        CREATE TABLE dta_bind (
          id serial, int_col integer, uuid_col uuid, enum_col dta_mood, note text,
-         created timestamp, day date, span interval, doc jsonb, int_array integer[], moods dta_mood[]
+         created timestamp, day date, span interval, doc jsonb, int_array integer[], moods dta_mood[], ip inet
        );
-       INSERT INTO dta_bind (int_col, uuid_col, enum_col, note, created, day, span, doc, int_array, moods)
+       INSERT INTO dta_bind (int_col, uuid_col, enum_col, note, created, day, span, doc, int_array, moods, ip)
          SELECT i % 1000, gen_random_uuid(), (ARRAY['happy', 'sad', 'calm'])[1 + i % 3]::dta_mood, 'note ' || i,
-           timestamp '2024-01-01' + i * interval '1 minute', date '2024-01-01' + i % 365, i * interval '1 second', jsonb_build_object('n', i), ARRAY[i % 10], ARRAY['calm']::dta_mood[]
+           timestamp '2024-01-01' + i * interval '1 minute', date '2024-01-01' + i % 365, i * interval '1 second', jsonb_build_object('n', i), ARRAY[i % 10], ARRAY['calm']::dta_mood[],
+           '10.0.0.0'::inet + i
          FROM generate_series(1, 10000) AS i;
        CREATE TABLE dta_bind_notes (id serial, text_col text, uuid_col uuid) WITH (autovacuum_enabled = false);
        INSERT INTO dta_bind_notes (text_col, uuid_col)
@@ -1478,6 +1480,14 @@ describeWithPostgres('database tuning advisor', (postgres) => {
         'SELECT note FROM dta_bind WHERE int_col = ANY($1::bigint[])',
         'SELECT note FROM dta_bind WHERE int_col = ANY(ARRAY[$1, $2]::bigint[])',
         'SELECT note FROM dta_bind WHERE created AT TIME ZONE $1 > now()',
+        "SELECT note FROM dta_bind WHERE created - $1 < interval '1 day'",
+        'SELECT note FROM dta_bind WHERE created <@ $1',
+        'SELECT note FROM dta_bind WHERE ip << $1',
+        'SELECT note FROM dta_bind WHERE ip <<= $1',
+        'SELECT note FROM dta_bind WHERE (note IS NULL) = $1',
+        'SELECT note FROM dta_bind WHERE note::varchar = $1',
+        'SELECT note FROM dta_bind WHERE nullif(created, now()::timestamp) > $1',
+        'SELECT note FROM dta_bind WHERE $1 = ANY(moods)',
       ];
 
       for (const driver of [sqlDriver, restrictedDriver(sqlDriver)]) {
@@ -1505,6 +1515,39 @@ describeWithPostgres('database tuning advisor', (postgres) => {
          DROP TABLE IF EXISTS dta_bind_notes;
          DROP TYPE IF EXISTS dta_mood`
       );
+    }
+  });
+
+  test('binds a value Postgres accepts for a never-analyzed column of each type, unrestricted and restricted', async () => {
+    const types = [
+      'uuid json jsonb tsquery inet cidr money bytea oid macaddr macaddr8 bit varbit',
+      'int4range int8range numrange daterange tsrange tstzrange',
+      'int4multirange int8multirange nummultirange datemultirange tsmultirange tstzmultirange',
+    ].flatMap((line) => line.split(' '));
+    await queryRows(
+      sqlDriver,
+      `DROP TABLE IF EXISTS dta_types;
+       CREATE TABLE dta_types (${types.map((type) => `c_${type} ${type}`).join(', ')}) WITH (autovacuum_enabled = false)`
+    );
+    try {
+      const failures: string[] = [];
+      for (const driver of [sqlDriver, restrictedDriver(sqlDriver)]) {
+        const bind = new SqlBindParams(driver, new CatalogColumns(driver));
+        for (const type of types) {
+          // json has no `=` operator, so its text is compared.
+          const column = type === 'json' ? 'c_json::text' : `c_${type}`;
+          try {
+            const bound = await bind.replaceParameters(`SELECT 1 FROM dta_types WHERE ${column} = $1`);
+            await queryRows(driver, `EXPLAIN ${bound}`);
+          } catch (error) {
+            failures.push(`${type}: ${errorMessage(error)}`);
+          }
+        }
+      }
+
+      expect(failures).toEqual([]);
+    } finally {
+      await queryRows(sqlDriver, 'DROP TABLE IF EXISTS dta_types');
     }
   });
 

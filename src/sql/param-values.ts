@@ -2,7 +2,7 @@ import type { ColumnProfile } from './column-profile.ts';
 import type { SqlType } from './expressions.ts';
 import { literal } from './literal.ts';
 import type { ComparisonUse, ParameterUseKind, ParameterUse } from './parameter-uses.ts';
-import { isComparisonUse } from './parameter-uses.ts';
+import { isComparisonUse, takesOperandType } from './parameter-uses.ts';
 import type { ColumnKind } from './pg-types.ts';
 import { catalogTypeName, columnKind, differsByInterval, integerRange } from './pg-types.ts';
 
@@ -185,7 +185,15 @@ function columnText(profile: ColumnProfile, use: ComparisonUse): string | undefi
 function accepts({ type, isArray }: SqlType, profile: ColumnProfile, text: string | undefined): boolean {
   const typeName = catalogTypeName(type, isArray);
   const kind = columnKind(typeName);
-  const compatible = typeName === profile.typeName || kind === 'text' || (kind !== 'other' && kind === profile.kind);
+  const compatible =
+    typeName === profile.typeName ||
+    kind === 'text' ||
+    (kind !== 'other' && kind === profile.kind) ||
+    (kind === 'float' && profile.kind === 'integer');
+  if (compatible && typeName === 'float4') {
+    // A float8 or numeric column can hold a value that is out of range for float4, which reads the infinities.
+    return text?.endsWith('Infinity') === true || !(Math.abs(Number(text)) > FLOAT4_MAX);
+  }
   if (!compatible || kind !== 'integer') {
     return compatible;
   }
@@ -206,7 +214,7 @@ function accepts({ type, isArray }: SqlType, profile: ColumnProfile, text: strin
 function castText(type: SqlType, use: ParameterUseKind, profile: ColumnProfile | null): string | undefined {
   // The bounds of a BETWEEN need constants that differ; every other use, `range` included, takes the equality one.
   const constant = typeConstant(type, use === 'lower' || use === 'upper' ? use : 'equality');
-  if (!isComparisonUse(use) && use !== 'element') {
+  if (!takesOperandType(use) && use !== 'element') {
     if (constant !== undefined || !profile) {
       return constant;
     }
@@ -217,7 +225,7 @@ function castText(type: SqlType, use: ParameterUseKind, profile: ColumnProfile |
   if (!profile || (use === 'element' && profile.elementType !== null)) {
     return constant;
   }
-  const text = columnText(profile, use === 'element' ? 'equality' : use);
+  const text = columnText(profile, isComparisonUse(use) ? use : 'equality');
   return accepts(type, profile, text) ? text : constant;
 }
 
@@ -241,9 +249,14 @@ function arrayValue(profile: ColumnProfile, { cast }: ParameterUse): string {
 }
 
 /** A value to compare with the elements of an array column. */
-function elementValue({ typeName, elementType, elementCast }: ColumnProfile): string {
+function elementValue({ typeName, elementType, elementLabel, elementCast }: ColumnProfile): string {
+  // An enum has no constant of its own, and a NULL element would make the comparison match nothing.
+  const value =
+    elementLabel === null
+      ? castValue({ type: elementType ?? typeName, isArray: false }, 'equality', null)
+      : literal(elementLabel);
   // `ARRAY['41']` and `ARRAY[NULL]` are text[], so the element needs its own cast.
-  return `${castValue({ type: elementType ?? typeName, isArray: false }, 'equality', null)}${elementCast ?? ''}`;
+  return `${value}${elementCast ?? ''}`;
 }
 
 const NUMBER_WORDS: readonly string[] = [
@@ -324,6 +337,45 @@ function ownValue(value: UseValue): UseRule {
   return { castDecides: false, value };
 }
 
+/** The element types that have a range type, by the name of that type. */
+const RANGE_TYPES: ReadonlyMap<string, string> = new Map([
+  ['int4', 'int4range'],
+  ['int8', 'int8range'],
+  ['numeric', 'numrange'],
+  ['date', 'daterange'],
+  ['timestamp', 'tsrange'],
+  ['timestamptz', 'tstzrange'],
+]);
+
+/**
+ * A value of a scalar type is contained in the unbounded range of it; any other has a container of its own type. A
+ * scalar `cast` is that of the contained operand, as no parameter that holds something is cast to a scalar type.
+ */
+function containerValue(): UseRule {
+  const equality = compared('equality');
+  return ownValue((profile, parameter) => {
+    const { cast } = parameter;
+    // Only a `pg_catalog` type has a cast, and a type of another schema can share a built-in name.
+    const columnType = profile?.cast === undefined ? undefined : profile.typeName;
+    const contained = cast && !cast.isArray ? cast.type : columnType;
+    const range = contained === undefined ? undefined : RANGE_TYPES.get(contained);
+    if (range !== undefined) {
+      return `'(,)'::"pg_catalog"."${range}"`;
+    }
+    return cast ? castValue(cast, 'container', profile) : equality.value(profile, parameter);
+  });
+}
+
+/** `<<` and the like shift an integer or a bit string by a number of bits, and compare other types. */
+function besideValue(): UseRule {
+  const equality = compared('equality');
+  return underCast((profile, parameter) => {
+    const shifts =
+      profile === null || profile.kind === 'integer' || profile.typeName === 'bit' || profile.typeName === 'varbit';
+    return shifts ? QUOTED_SAMPLE_NUMBER : equality.value(profile, parameter);
+  });
+}
+
 /** A date is shifted by a number of days, which keeps it a date. */
 function shiftsByInterval(profile: ColumnProfile | null): boolean {
   return profile !== null && profile.typeName !== 'date' && differsByInterval(profile.typeName);
@@ -341,6 +393,8 @@ const USE_VALUES: Readonly<Record<ParameterUseKind, UseRule>> = {
   range: compared('range'),
   lower: compared('lower'),
   upper: compared('upper'),
+  container: containerValue(),
+  beside: besideValue(),
   limit: ownValue(() => '100'),
   offset: ownValue(() => '0'),
   element: underCast((profile) => (profile ? elementValue(profile) : QUOTED_SAMPLE_NUMBER)),

@@ -41,7 +41,7 @@ function typeRow(name: string, schema = 'pg_catalog', elementVisible = true): Ro
     type_schema: schema,
     type_name: name,
     is_string: name === 'text' || name === 'citext',
-    first_label: name === 'mood' ? 'happy' : null,
+    first_label: name === 'mood' || name === '_mood' ? 'happy' : null,
     element_type: element,
     element_schema: element === null ? null : schema,
     element_visible: element !== null && elementVisible,
@@ -453,11 +453,6 @@ test.each([
     "SELECT '2023-01-01'::timestamp + interval '1 day'",
   ],
   [
-    'a value beside a cast column',
-    'SELECT 1 FROM t WHERE c::date = $1',
-    "SELECT 1 FROM t WHERE c::date = '2023-01-01'",
-  ],
-  [
     'an id whose name contains "date"',
     'DELETE FROM t WHERE candidateid = $1',
     "DELETE FROM t WHERE candidateid = '44'",
@@ -497,6 +492,11 @@ test.each([
     "DELETE FROM t WHERE shipped_on = '2023-01-01'",
   ],
   ['a span taken from the current time', 'SELECT now() - $1', "SELECT now() - '1 day'::interval"],
+  [
+    'a range that holds a cast value',
+    'SELECT now()::date <@ $1',
+    `SELECT now()::date <@ '(,)'::"pg_catalog"."daterange"`,
+  ],
   ['a span taken from an interval', "SELECT interval '3 days' - $1", "SELECT interval '3 days' - '1 day'::interval"],
   [
     'a number beside a cast column in a BETWEEN',
@@ -577,6 +577,27 @@ test.each([
     "SELECT 1 FROM t WHERE created_at >= $1 AT TIME ZONE 'UTC'",
     "SELECT 1 FROM t WHERE created_at >= '2023-01-01'::timestamp AT TIME ZONE 'UTC'",
   ],
+  [
+    'the subtrahend of a difference compared with an interval',
+    "SELECT 1 WHERE now() - $1 < interval '1 day'",
+    "SELECT 1 WHERE now() - '2023-01-01' < interval '1 day'",
+  ],
+  [
+    'a value compared with a null test',
+    'SELECT 1 FROM t WHERE (c IS NULL) = $1',
+    "SELECT 1 FROM t WHERE (c IS NULL) = 'true'",
+  ],
+  [
+    'a value compared with to_date',
+    "SELECT $1 < to_date('2020', 'YYYY')",
+    "SELECT '2023-01-01' < to_date('2020', 'YYYY')",
+  ],
+  [
+    'a value compared with NULLIF of a cast',
+    'SELECT 1 WHERE $1 = NULLIF(now()::date, NULL)',
+    "SELECT 1 WHERE '2023-01-01' = NULLIF(now()::date, NULL)",
+  ],
+  ['the operand of AT LOCAL', 'SELECT $1 AT LOCAL', "SELECT '44' AT LOCAL"],
 ])('%s is bound by its place in the query', async (_behaviour, sql, expected) => {
   await expect(bindParams(noDatabase).replaceParameters(sql)).resolves.toBe(expected);
 });
@@ -609,8 +630,8 @@ test('a parameter compared with the elements of an array column gets a value of 
 });
 
 test.each([
-  ['on the search_path', true, 'NULL::"mood"'],
-  ['off the search_path', false, 'NULL'],
+  ['on the search_path', true, `'happy'::"mood"`],
+  ['off the search_path', false, "'happy'"],
 ])('an element of an array of a type outside pg_catalog %s is bound as %s', async (_where, visible, bound) => {
   const moods = { ...NO_VALUES, ...typeRow('_mood', 'public', visible) };
   const bind = bindParams(columnStatsDriver({ t: ['moods'] }, { 't.moods': moods }));
@@ -700,6 +721,21 @@ test('a common value out of range for the cast around the parameter is not writt
   );
 });
 
+test.each([
+  ['int4', '{7}', 'c = $1::numeric', "c = '7'::numeric"],
+  ['float8', '{1e300}', 'c = $1::float4', "c = '44.5'::float4"],
+])(
+  'the common value of a %s column, %s, is written under a float cast only if the cast holds it',
+  async (type, common, sql, bound) => {
+    const row = statsRow(type, { common_vals: common, common_freqs: [0.5] });
+    const bind = bindParams(columnStatsDriver({ t: ['c'] }, { 't.c': row }));
+
+    await expect(bind.replaceParameters(`SELECT 1 FROM t WHERE ${sql}`)).resolves.toBe(
+      `SELECT 1 FROM t WHERE ${bound}`
+    );
+  }
+);
+
 test('a common value out of range for the element of an array cast is not written', async () => {
   const row = statsRow('int8', { common_vals: '{9007199254740993}', common_freqs: [0.5] });
   const bind = bindParams(columnStatsDriver({ t: ['c'] }, { 't.c': row }));
@@ -742,4 +778,45 @@ test('a cast element of an array column is not bound to the whole array of a com
   await expect(
     bind.replaceParameters('SELECT 1 FROM t WHERE $1::text = ANY(tags) OR tags @> ARRAY[$2]::text[]')
   ).resolves.toBe("SELECT 1 FROM t WHERE 'sample_value'::text = ANY(tags) OR tags @> ARRAY['sample_value']::text[]");
+});
+
+test('a column cast to text gives the value compared with it', async () => {
+  const bind = bindParams(statsDriver({ ...TEXT, ...NO_VALUES, common_vals: '{alice}', common_freqs: [0.5] }));
+
+  await expect(bind.replaceParameters('SELECT id FROM t WHERE name::text = $1')).resolves.toBe(
+    "SELECT id FROM t WHERE name::text = 'alice'"
+  );
+});
+
+test('a value a distance operator compares with a column is a value of that column', async () => {
+  const emb = { ...NO_VALUES, ...typeRow('vector', 'public'), common_vals: '{"[1,2]"}', common_freqs: [0.5] };
+  const bind = bindParams(columnStatsDriver({ t: ['emb'] }, { 't.emb': emb }));
+
+  await expect(bind.replaceParameters('SELECT 1 FROM t ORDER BY emb <-> $1')).resolves.toBe(
+    "SELECT 1 FROM t ORDER BY emb <-> '[1,2]'"
+  );
+});
+
+test('the container of a timestamp column is bound to the unbounded range', async () => {
+  const bind = bindParams(columnStatsDriver({ t: ['c'] }, { 't.c': statsRow('timestamp') }));
+
+  await expect(bind.replaceParameters('SELECT 1 FROM t WHERE c <@ $1')).resolves.toBe(
+    `SELECT 1 FROM t WHERE c <@ '(,)'::"pg_catalog"."tsrange"`
+  );
+});
+
+test.each([
+  ['inet', `c << '0.0.0.0'::"pg_catalog"."inet"`],
+  ['int4', "c << '44'"],
+])('the right side of << beside a column of type %s is bound as %s', async (type, bound) => {
+  const bind = bindParams(columnStatsDriver({ t: ['c'] }, { 't.c': statsRow(type) }));
+
+  await expect(bind.replaceParameters('SELECT 1 FROM t WHERE c << $1')).resolves.toBe(`SELECT 1 FROM t WHERE ${bound}`);
+});
+
+test('a column behind a chain of 3000 CTEs is left unplaced instead of overflowing the stack', async () => {
+  const chain = Array.from({ length: 3000 }, (_, index) => `c${index + 1} AS (SELECT x FROM c${index})`).join(', ');
+  const sql = `WITH c0 AS (SELECT x FROM t), ${chain} SELECT 1 FROM c3000 WHERE x = $1`;
+
+  await expect(bindParams(noDatabase).replaceParameters(sql)).resolves.toBe(sql.replace('$1', "'44'"));
 });

@@ -45,7 +45,12 @@ test('a read-only driver wraps the query in a read-only transaction rolled back 
 
   const result = (await driver.executeResultSet('SELECT * FROM test')).rows;
 
-  expect(issued(fake)).toEqual(['BEGIN TRANSACTION READ ONLY', 'SELECT * FROM test', 'ROLLBACK']);
+  expect(issued(fake)).toEqual([
+    'SET standard_conforming_strings = on',
+    'BEGIN TRANSACTION READ ONLY',
+    'SELECT * FROM test',
+    'ROLLBACK',
+  ]);
   expect(result).toHaveLength(2);
   expect(result[0]?.id).toBe(1);
   expect(result[1]?.name).toBe('test2');
@@ -104,6 +109,7 @@ test('the session is reset on the same connection after a committed call and aft
     'COMMIT',
     DISCARD_ALL,
     HYPOPG_RESET_FUNCTIONS,
+    'SET standard_conforming_strings = on',
     'BEGIN TRANSACTION READ ONLY',
     'SELEC 1',
     'ROLLBACK',
@@ -192,9 +198,11 @@ test('a refused precheck rolls the call back before its query is sent and keeps 
   await driver.executeResultSet('SELECT 1', null, { precheck: { ...precheck, check: () => {} } });
 
   expect(issued(fake)).toEqual([
+    'SET standard_conforming_strings = on',
     'BEGIN TRANSACTION READ ONLY',
     'SELECT shadows',
     'ROLLBACK',
+    'SET standard_conforming_strings = on',
     'BEGIN TRANSACTION READ ONLY',
     'SELECT shadows',
     'SELECT 1',
@@ -212,7 +220,12 @@ test('a precheck that returns no result refuses the call, never sends the query 
     new CallRefusedError('The precheck query returned no result')
   );
 
-  expect(issued(fake)).toEqual(['BEGIN TRANSACTION READ ONLY', 'SELECT shadows', 'ROLLBACK']);
+  expect(issued(fake)).toEqual([
+    'SET standard_conforming_strings = on',
+    'BEGIN TRANSACTION READ ONLY',
+    'SELECT shadows',
+    'ROLLBACK',
+  ]);
   await expect.poll(() => fake.releases).toEqual([undefined, false]);
 });
 

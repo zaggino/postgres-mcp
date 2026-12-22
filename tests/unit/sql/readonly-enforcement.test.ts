@@ -59,13 +59,13 @@ test.each([
     name: 'a read-only driver',
     readOnly: true,
     run: (driver: SqlDriver) => driver.executeTable('VACUUM', { autocommit: true }),
-    sent: ['BEGIN TRANSACTION READ ONLY', 'VACUUM', 'ROLLBACK'],
+    sent: ['SET standard_conforming_strings = on', 'BEGIN TRANSACTION READ ONLY', 'VACUUM', 'ROLLBACK'],
   },
   {
     name: 'a read-only call',
     readOnly: false,
     run: (driver: SqlDriver) => driver.executeTable('VACUUM', { autocommit: true, readOnly: true }),
-    sent: ['BEGIN TRANSACTION READ ONLY', 'VACUUM', 'ROLLBACK'],
+    sent: ['SET standard_conforming_strings = on', 'BEGIN TRANSACTION READ ONLY', 'VACUUM', 'ROLLBACK'],
   },
   {
     name: 'executeResultSet',

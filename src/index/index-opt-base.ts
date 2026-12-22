@@ -1,7 +1,7 @@
 import { readFileSync } from 'node:fs';
 
 import { errorMessage, UsageError } from '../errors.ts';
-import { ExplainPlanTool } from '../explain/explain-plan.ts';
+import { ExplainPlanTool, MultipleStatementsError } from '../explain/explain-plan.ts';
 import { isJsonObject } from '../json.ts';
 import { log, logLine } from '../log.ts';
 import { SqlBindParams } from '../sql/bind-params.ts';
@@ -66,10 +66,12 @@ export interface SkippedQuery {
  */
 const TRANSIENT_SQLSTATE = /^(?:53|57|58|55P03$)/u;
 
-/** Whether an EXPLAIN failed because of its query: Postgres rejected it or restricted mode refused it. */
+/** Whether an EXPLAIN failed because of its query: it holds several statements, or Postgres or restricted mode refused it. */
 function isAboutQuery(error: unknown): boolean {
   return (
-    error instanceof QueryValidationError || (isStatementError(error) && !TRANSIENT_SQLSTATE.test(error.code ?? ''))
+    error instanceof MultipleStatementsError ||
+    error instanceof QueryValidationError ||
+    (isStatementError(error) && !TRANSIENT_SQLSTATE.test(error.code ?? ''))
   );
 }
 
@@ -280,7 +282,8 @@ export abstract class IndexTuningBase {
         continue;
       }
       const stmt = AstNode.from(stmts[0]?.stmt);
-      if (!(stmt && this.isAnalyzableStmt(stmt))) {
+      // Several statements are kept whatever the first one is: explaining them fails, which reports the query as skipped.
+      if (!stmt || (stmts.length === 1 && !this.isAnalyzableStmt(stmt))) {
         continue;
       }
 
@@ -290,8 +293,9 @@ export abstract class IndexTuningBase {
   }
 
   /**
-   * The queries that can be explained without hypothetical indexes. One that Postgres rejects or restricted mode
-   * refuses is added to `skipped`; any other failure is not about the query, so it ends the analysis.
+   * The queries that can be explained without hypothetical indexes. One that holds several statements, that Postgres
+   * rejects or that restricted mode refuses is added to `skipped`; any other failure is not about the query, so it ends
+   * the analysis.
    */
   private async explainableQueries(
     queryWeights: readonly QueryWeight[],

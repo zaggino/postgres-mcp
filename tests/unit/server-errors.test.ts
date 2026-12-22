@@ -333,6 +333,29 @@ test('analyze_query_indexes reports a query Postgres rejects in skipped_queries 
   });
 });
 
+test('analyze_query_indexes skips a query with several statements, whatever the first one is, and sends none of it', async () => {
+  const several = ['SELECT * FROM users; COMMIT; DELETE FROM users', 'COMMIT; DELETE FROM users'];
+  const sent: string[] = [];
+  const answer = withRecommendableIndex();
+  const { result } = await callTool(
+    'analyze_query_indexes',
+    { queries: [...several, "SELECT * FROM users WHERE name = 'x'"] },
+    (query) => {
+      sent.push(query.text);
+      return answer(query);
+    }
+  );
+
+  expect(result.structuredContent).toMatchObject({
+    summary: { total_recommendations: 1 },
+    skipped_queries: [
+      { query: several[0], error: 'Only one statement can be explained, but the SQL has 3' },
+      { query: several[1], error: 'Only one statement can be explained, but the SQL has 2' },
+    ],
+  });
+  expect(sent.filter((text) => text.includes('DELETE'))).toEqual([]);
+});
+
 test('analyze_query_indexes fails with the error of the first query when none can be explained', async () => {
   const { result } = await callTool(
     'analyze_query_indexes',

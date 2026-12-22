@@ -1,8 +1,9 @@
 import { afterEach, beforeEach, expect, test } from 'vitest';
 
 import { ErrorResult, ExplainPlanArtifact, HypotheticalPlanComparison } from '../../src/artifacts.ts';
-import { ExplainPlanTool } from '../../src/explain/explain-plan.ts';
+import { ExplainPlanTool, MultipleStatementsError } from '../../src/explain/explain-plan.ts';
 import * as cell from '../../src/sql/cells.ts';
+import { AccessMode, getSqlDriver } from '../../src/sql/driver-factory.ts';
 import { IndexDefinition } from '../../src/sql/index-definition.ts';
 import { queryRows } from '../../src/sql/safe-sql.ts';
 import { SqlDriver } from '../../src/sql/sql-driver.ts';
@@ -229,6 +230,46 @@ describeWithPostgres('explain plan with a real database', (postgres) => {
     expect(result).toBeInstanceOf(ErrorResult);
     expect(result.value.toLowerCase()).toMatch(RELATION_NOT_EXIST);
   });
+
+  /** The driver of a read-only tool in unrestricted mode, as the registry builds it. */
+  const readOnlyTool = (driver: SqlDriver) =>
+    new ExplainPlanTool(
+      getSqlDriver(AccessMode.UNRESTRICTED, driver.connect(), {
+        statementTimeoutSeconds: 0,
+        trustedRoles: [],
+        readOnly: true,
+      })
+    );
+
+  test('does not run a second statement that would end the read-only transaction and write', async () => {
+    const result = await readOnlyTool(sqlDriver).explain('SELECT 1; COMMIT; DELETE FROM test_orders');
+
+    await expect(queryRows(sqlDriver, 'SELECT count(*) AS n FROM test_orders')).resolves.toEqual([{ n: 1000 }]);
+    expect(result).toHaveProperty('cause', expect.any(MultipleStatementsError));
+  });
+
+  // PostgreSQL 19 refuses `standard_conforming_strings = off`.
+  test.skipIf(postgres.major >= 19)(
+    'does not run a second statement hidden in a literal the database reads with backslash escapes',
+    async () => {
+      const uri = new URL(postgres.connectionString());
+      uri.pathname = '/explain_escapes';
+      await sqlDriver.executeTable('CREATE DATABASE explain_escapes', { autocommit: true });
+      const escapes = new SqlDriver({ engineUrl: uri.toString() });
+      try {
+        await queryRows(sqlDriver, 'ALTER DATABASE explain_escapes SET standard_conforming_strings = off');
+        await queryRows(escapes, 'CREATE TABLE kept AS SELECT 1 AS id');
+
+        const result = await readOnlyTool(escapes).explain(String.raw`SELECT 'a\', ' ; COMMIT; DELETE FROM kept; --'`);
+
+        await expect(queryRows(escapes, 'SELECT id FROM kept')).resolves.toEqual([{ id: 1 }]);
+        expect(result).toBeInstanceOf(ExplainPlanArtifact);
+      } finally {
+        await escapes.conn?.close();
+        await sqlDriver.executeTable('DROP DATABASE explain_escapes WITH (FORCE)', { autocommit: true });
+      }
+    }
+  );
 
   const backendPid = async () =>
     cell.integer(cell.single(await queryRows(sqlDriver, 'SELECT pg_backend_pid() AS pid')), 'pid');

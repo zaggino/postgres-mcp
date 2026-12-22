@@ -1,10 +1,8 @@
 import { errorMessage } from '../errors.ts';
-import type { JsonObject } from '../json.ts';
-import { isJsonObject } from '../json.ts';
 import { ALLOWED_FUNCTIONS, ALLOWED_NODE_TYPES, ALLOWED_STMT_TYPES } from './allowlists.ts';
 import { parseIndexStmt } from './index-stmt.ts';
 import type { AstValue, RawStmtJson } from './pg-ast.ts';
-import { asWrappedNode, classifyField, classifyValue, parseSql, SqlParseError } from './pg-ast.ts';
+import { AstNode, classifyField, classifyValue, parseSql, SqlParseError } from './pg-ast.ts';
 import { CallRefusedError } from './sql-driver.ts';
 
 const STMT_NOT_ALLOWED = 'Only SELECT, ANALYZE, EXPLAIN, SHOW and other read-only statements are allowed. Received';
@@ -38,31 +36,33 @@ export interface UsedNames {
   readonly types: ReadonlySet<string>;
 }
 
+/** The node a list item is, or undefined. */
+function itemNode(item: AstValue | undefined): AstNode | undefined {
+  return item?.kind === 'node' ? item.node : undefined;
+}
+
 /**
  * The parts of a function or operator name (a list of String nodes), exactly as the parser produced them: it has
  * already folded unquoted identifiers, so a quoted part such as `"LOWER"` or `"pg_catalog.lower"` stays distinct.
+ * Reads every item, because `AstNode.strings` would drop a part that is not a String and let the rest of the name pass.
  */
-function nameParts(list: unknown, what: string): string[] {
-  if (!Array.isArray(list)) {
-    return [];
-  }
-  return list.map((part) => {
-    const node = asWrappedNode(part);
-    if (node?.type !== 'String' || typeof node.fields.sval !== 'string') {
+function nameParts(node: AstNode, field: string, what: string): string[] {
+  return node.items(field).map((item) => {
+    const part = itemNode(item);
+    const text = part?.is('String') ? part.string('sval') : undefined;
+    if (text === undefined) {
       throw new Error(`${what} name part is not a string`);
     }
-    return node.fields.sval;
+    return text;
   });
 }
 
 /** The text of each String node in a list, skipping the others (`A_Star`, subscripts). */
-function stringParts(list: unknown): string[] {
-  if (!Array.isArray(list)) {
-    return [];
-  }
-  return list.flatMap((part) => {
-    const node = asWrappedNode(part);
-    return node?.type === 'String' && typeof node.fields.sval === 'string' ? [node.fields.sval] : [];
+function stringParts(items: readonly AstValue[]): string[] {
+  return items.flatMap((item) => {
+    const part = itemNode(item);
+    const text = part?.is('String') ? part.string('sval') : undefined;
+    return text === undefined ? [] : [text];
   });
 }
 
@@ -79,8 +79,12 @@ function catalogName(parts: readonly string[]): { name: string; unqualified: boo
 }
 
 /** A name only `pg_catalog` may qualify, resolved, with its text as written; throws `<what> a.b is not allowed` otherwise. */
-function requireCatalogName(list: unknown, what: string): { name: string; unqualified: boolean; text: string } {
-  const parts = nameParts(list, what);
+function requireCatalogName(
+  node: AstNode,
+  field: string,
+  what: string
+): { name: string; unqualified: boolean; text: string } {
+  const parts = nameParts(node, field, what);
   const text = parts.join('.');
   const resolved = catalogName(parts);
   if (!resolved) {
@@ -89,35 +93,27 @@ function requireCatalogName(list: unknown, what: string): { name: string; unqual
   return { ...resolved, text };
 }
 
-/** The text of a string constant, or undefined when the value is not one. */
-function stringConstant(value: unknown): string | undefined {
-  const node = asWrappedNode(value);
-  return node?.type === 'A_Const' && isJsonObject(node.fields.sval) && typeof node.fields.sval.sval === 'string'
-    ? node.fields.sval.sval
-    : undefined;
+/** The text of a string constant, or undefined when the node is not one. */
+function stringConstant(node: AstNode | undefined): string | undefined {
+  return node?.is('A_Const') ? node.node('sval')?.string('sval') : undefined;
 }
 
-function isStringConstant(value: unknown): boolean {
-  return stringConstant(value) !== undefined;
-}
-
-function checkLikePattern(fields: JsonObject): void {
-  if ((fields.kind === 'AEXPR_LIKE' || fields.kind === 'AEXPR_ILIKE') && !isStringConstant(fields.rexpr)) {
+function checkLikePattern(expr: AstNode): void {
+  const kind = expr.string('kind');
+  if ((kind === 'AEXPR_LIKE' || kind === 'AEXPR_ILIKE') && stringConstant(expr.node('rexpr')) === undefined) {
     throw new Error('LIKE pattern must be a constant string');
   }
 }
 
 /** The string constant a call argument is, also when passed by name (`sql_order => '...'`), or undefined. */
-function constantStringArgument(arg: unknown): string | undefined {
-  const node = asWrappedNode(arg);
-  return stringConstant(node?.type === 'NamedArgExpr' ? node.fields.arg : arg);
+function constantStringArgument(arg: AstNode | undefined): string | undefined {
+  return stringConstant(arg?.is('NamedArgExpr') ? arg.node('arg') : arg);
 }
 
-function checkExplain(fields: JsonObject): void {
-  const options = Array.isArray(fields.options) ? fields.options : [];
-  for (const option of options) {
-    const node = asWrappedNode(option);
-    if (node?.type === 'DefElem' && node.fields.defname === 'analyze') {
+function checkExplain(explain: AstNode): void {
+  for (const item of explain.items('options')) {
+    const option = itemNode(item);
+    if (option?.is('DefElem') && option.string('defname') === 'analyze') {
       throw new Error('EXPLAIN ANALYZE is not supported');
     }
   }
@@ -173,9 +169,9 @@ export class QueryValidator {
    * it must be one constant CREATE INDEX on a table (see parseIndexStmt), and the expressions of its elements and
    * INCLUDE columns and its predicate pass the same allowlists as the statement around it.
    */
-  #checkHypotheticalIndexDefinition(args: unknown): void {
-    const list: readonly unknown[] = Array.isArray(args) ? args : [];
-    const definition = list.length === 1 ? constantStringArgument(list[0]) : undefined;
+  #checkHypotheticalIndexDefinition(call: AstNode): void {
+    const args = call.items('args');
+    const definition = args.length === 1 ? constantStringArgument(itemNode(args[0])) : undefined;
     if (definition === undefined) {
       throw new Error('hypopg_create_index takes one constant CREATE INDEX');
     }
@@ -186,14 +182,14 @@ export class QueryValidator {
     this.#validateValue(classifyValue(whereClause));
   }
 
-  #checkFunctionCall(fields: JsonObject): void {
-    const resolved = requireCatalogName(fields.funcname, 'Function');
+  #checkFunctionCall(call: AstNode): void {
+    const resolved = requireCatalogName(call, 'funcname', 'Function');
     if (!ALLOWED_FUNCTIONS.has(resolved.name)) {
       throw new Error(`Function ${resolved.text} is not allowed`);
     }
     this.#recordCallable(resolved.name, resolved.unqualified);
     if (resolved.name === HYPOPG_CREATE_INDEX) {
-      this.#checkHypotheticalIndexDefinition(fields.args);
+      this.#checkHypotheticalIndexDefinition(call);
     }
   }
 
@@ -201,11 +197,11 @@ export class QueryValidator {
    * Only `pg_catalog` may qualify an operator, since the allowlists know functions by name and say nothing about
    * operators; an unqualified name is recorded so the call can be refused when a schema on the search path shadows it.
    */
-  #checkOperatorName(list: unknown): void {
-    if (!Array.isArray(list) || list.length === 0) {
+  #checkOperatorName(node: AstNode, field: string): void {
+    if (node.items(field).length === 0) {
       return;
     }
-    const resolved = requireCatalogName(list, 'Operator');
+    const resolved = requireCatalogName(node, field, 'Operator');
     if (resolved.unqualified) {
       this.#operators.add(resolved.name);
     }
@@ -217,8 +213,8 @@ export class QueryValidator {
    * allowlist also for the precheck that refuses a name a function off the allowlist could answer to; they are never
    * rejected here, because the parser cannot tell a column from a function and a column is the common case.
    */
-  #recordAttributeNames(list: unknown): void {
-    const names = stringParts(list);
+  #recordAttributeNames(items: readonly AstValue[]): void {
+    const names = stringParts(items);
     // Postgres runs `(x).f` as `f(x)` for any one-argument function, which would skip the argument check that runs
     // only for a FuncCall.
     const checked = names.find((name) => FUNCTIONS_WITH_ARGUMENT_CHECKS.has(name));
@@ -249,67 +245,67 @@ export class QueryValidator {
    * `pg_catalog`; every name is recorded for the precheck, which refuses a type a cast function no trusted owner owns
    * can target. Domain CHECKs are checked whatever the SQL names.
    */
-  #checkTypeName(list: unknown): void {
-    this.#types.add(requireCatalogName(list, 'Type').name);
+  #checkTypeName(typeName: AstNode): void {
+    this.#types.add(requireCatalogName(typeName, 'names', 'Type').name);
   }
 
   /** A TABLESAMPLE method resolves through the search path to a handler function, so it is checked as a function name. */
-  #checkTableSampleMethod(list: unknown): void {
-    const resolved = requireCatalogName(list, 'TABLESAMPLE method');
+  #checkTableSampleMethod(sample: AstNode): void {
+    const resolved = requireCatalogName(sample, 'method', 'TABLESAMPLE method');
     if (resolved.unqualified) {
       this.#functions.add(resolved.name);
     }
   }
 
-  #checkNodeRules(type: string, fields: JsonObject): void {
-    switch (type) {
+  #checkNodeRules(node: AstNode): void {
+    switch (node.type) {
       case 'TypeName': {
-        this.#checkTypeName(fields.names);
+        this.#checkTypeName(node);
         break;
       }
       case 'RangeTableSample': {
-        this.#checkTableSampleMethod(fields.method);
+        this.#checkTableSampleMethod(node);
         break;
       }
       case 'A_Expr': {
-        checkLikePattern(fields);
-        this.#checkOperatorName(fields.name);
+        checkLikePattern(node);
+        this.#checkOperatorName(node, 'name');
         break;
       }
       case 'SubLink': {
-        this.#checkOperatorName(fields.operName);
+        this.#checkOperatorName(node, 'operName');
         break;
       }
       case 'SortBy': {
-        this.#checkOperatorName(fields.useOp);
+        this.#checkOperatorName(node, 'useOp');
         break;
       }
       case 'FuncCall': {
-        this.#checkFunctionCall(fields);
+        this.#checkFunctionCall(node);
         break;
       }
       case 'ColumnRef': {
-        const refFields: readonly unknown[] = Array.isArray(fields.fields) ? fields.fields : [];
-        this.#recordAttributeNames(refFields.length >= 2 ? refFields.slice(-1) : []);
+        const parts = node.items('fields');
+        this.#recordAttributeNames(parts.length >= 2 ? parts.slice(-1) : []);
         break;
       }
       case 'A_Indirection': {
-        this.#recordAttributeNames(fields.indirection);
+        this.#recordAttributeNames(node.items('indirection'));
         break;
       }
       case 'SelectStmt': {
-        if (Array.isArray(fields.lockingClause) && fields.lockingClause.length) {
+        if (node.items('lockingClause').length > 0) {
           throw new Error('Locking clause on select is prohibited');
         }
         break;
       }
       case 'ExplainStmt': {
-        checkExplain(fields);
+        checkExplain(node);
         break;
       }
       case 'VacuumStmt': {
         // ANALYZE runs in a read-only transaction; VACUUM cannot run inside any transaction block.
-        if (fields.is_vacuumcmd === true) {
+        if (node.fields.is_vacuumcmd === true) {
           throw new Error('VACUUM cannot run in restricted mode; ANALYZE can');
         }
         break;
@@ -320,13 +316,14 @@ export class QueryValidator {
     }
   }
 
-  #validateNode(type: string, fields: JsonObject): void {
+  #validateNode(node: AstNode): void {
+    const { fields, type } = node;
     // pglast models a List as a plain tuple, so it is traversed, not allowlisted.
     if (type !== 'List') {
       if (!ALLOWED_NODE_TYPES.has(type)) {
         throw new Error(`Node type ${type} is not allowed`);
       }
-      this.#checkNodeRules(type, fields);
+      this.#checkNodeRules(node);
     }
     for (const [name, value] of Object.entries(fields)) {
       this.#validateValue(classifyField(type, name, value));
@@ -343,17 +340,17 @@ export class QueryValidator {
         this.#validateValue(item);
       }
     } else if (classified.kind === 'node') {
-      this.#validateNode(classified.node.type, classified.node.fields);
+      this.#validateNode(classified.node);
     } else if (classified.kind === 'struct') {
       throw new Error('Unrecognised structure in parse tree');
     }
   }
 
   #validateStatement(raw: RawStmtJson): void {
-    const inner = asWrappedNode(raw.stmt);
+    const inner = AstNode.from(raw.stmt);
     if (!(inner && ALLOWED_STMT_TYPES.has(inner.type))) {
       throw new Error(`${STMT_NOT_ALLOWED} statement type: ${inner?.type ?? 'unknown'}`);
     }
-    this.#validateNode('RawStmt', raw);
+    this.#validateNode(new AstNode('RawStmt', raw));
   }
 }

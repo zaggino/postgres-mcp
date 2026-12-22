@@ -209,10 +209,15 @@ export class AstNode {
     return classified.kind === 'node' ? classified.node : undefined;
   }
 
+  /** Every item of a list field, none dropped; empty when the field is no list. */
+  items(name: string): readonly AstValue[] {
+    const classified = this.classified(name);
+    return classified.kind === 'list' ? classified.items : [];
+  }
+
   /** The nodes of a list field; empty when the field is absent. */
   nodes(name: string): AstNode[] {
-    const classified = this.classified(name);
-    return classified.kind === 'list' ? listNodes(classified.items) : [];
+    return listNodes(this.items(name));
   }
 
   /** The `sval`s of the String nodes of a list field. */

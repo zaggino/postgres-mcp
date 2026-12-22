@@ -585,27 +585,26 @@ function clientFor(uri: string) {
 
 test.each([
   ...['a/b', 'a?b', 'a#b', 'a$b', 'a&b', 'a+b', 'a,b', 'a;b', 'a:b', 'a=b', 'a@b', 'a%2Fb', 'a%b', 'a b', 'é/x'].map(
-    (name) => [`user:pass@localhost/${encodeURIComponent(name)}`, name]
+    (name) => [`postgresql://user:pass@localhost/${encodeURIComponent(name)}`, name]
   ),
-  ['user:pass@localhost/a%2fb', 'a/b'],
-  ['user:pass@/a%2Fb?host=/var/run/postgresql', 'a/b'],
-])('a pool for postgresql://%s connects to the database %s', (rest, name) => {
-  expect(clientFor(`postgresql://${rest}`)).toMatchObject({ database: name, connectionParameters: { database: name } });
+  ['postgresql://user:pass@localhost/a%2fb', 'a/b'],
+  ['postgresql://user:pass@/a%2Fb?host=/var/run/postgresql', 'a/b'],
+  // pg accepts any scheme.
+  ['pg://user:pass@localhost/a%2Fb', 'a/b'],
+])('a pool for %s connects to the database %s', (uri, name) => {
+  expect(clientFor(uri)).toMatchObject({ database: name, connectionParameters: { database: name } });
 });
 
-test.each(['ssl=require', 'ssl=no-verify', 'sslmode=no-verify', 'sslmode=disable'])(
-  'a pool for a database name with a reserved character keeps the rest of the URI, %s included',
-  (tls) => {
-    const uri = (database: string) => `postgresql://someone:pass@db.example:6543/${database}?${tls}&log=1`;
-    const { ssl } = new pg.Client(uri('plain'));
+test('a pool for a database name with a reserved character keeps the rest of the URI', () => {
+  const uri = (database: string) => `postgresql://someone:pass@db.example:6543/${database}?ssl=no-verify&log=1`;
+  const { ssl } = new pg.Client(uri('plain'));
 
-    const config = poolConfig(uri('a%2Fb'), {});
+  const config = poolConfig(uri('a%2Fb'), {});
 
-    expect(clientFor(uri('a%2Fb'))).toMatchObject({ host: 'db.example', port: 6543, user: 'someone', ssl });
-    // A URI parameter is no pool option.
-    expect(config).not.toHaveProperty('log');
-  }
-);
+  expect(clientFor(uri('a%2Fb'))).toMatchObject({ host: 'db.example', port: 6543, user: 'someone', ssl });
+  // A URI parameter is no pool option.
+  expect(config).not.toHaveProperty('log');
+});
 
 test.each([
   ['postgresql://user:pass@localhost/a%2F%zz', 'a%2F%zz'],

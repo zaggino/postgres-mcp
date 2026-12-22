@@ -4,7 +4,6 @@ import tls from 'node:tls';
 import pg from 'pg';
 
 import { errorMessage } from '../errors.ts';
-import { isJsonObject } from '../json.ts';
 import { log, logLine } from '../log.ts';
 import type { QueuedPool } from './connection-queue.ts';
 import { PoolClosedError, queuedPool } from './connection-queue.ts';
@@ -253,9 +252,12 @@ const POOL_MAX = 5;
  */
 const CONNECT_TIMEOUT_MS = 10_000;
 
-/** The database a postgres URL names, decoded in full; undefined when it names none or its path cannot be decoded. */
+/**
+ * The database a connection URL names, decoded in full; undefined when it names none or its path cannot be decoded. The
+ * path of a `socket:` URL is the socket's, and pg accepts any other scheme.
+ */
 function databaseName({ protocol, pathname }: URL): string | undefined {
-  if (protocol !== 'postgres:' && protocol !== 'postgresql:') {
+  if (protocol === 'socket:') {
     return undefined;
   }
   try {
@@ -272,13 +274,12 @@ function databaseName({ protocol, pathname }: URL): string | undefined {
  */
 function clientOfDatabase(name: string): new (config?: pg.ClientConfig) => pg.Client {
   return class extends pg.Client {
+    /** The startup message takes the name from here. The field is missing from @types/pg. */
+    declare connectionParameters: { database: string };
+
     constructor(config?: pg.ClientConfig) {
       super(config);
-      // The startup message takes the name from `connectionParameters`, which is missing from @types/pg.
-      if (!('connectionParameters' in this && isJsonObject(this.connectionParameters))) {
-        throw new Error('pg has no connectionParameters to set the database name on');
-      }
-      Object.assign(this.connectionParameters, { database: name });
+      this.connectionParameters.database = name;
       this.database = name;
     }
   };

@@ -171,6 +171,11 @@ test.each([
     'SELECT round(n, $1) FROM s GROUP BY 1 HAVING EXISTS (SELECT 1 FROM (SELECT 1 AS n) AS d WHERE round(n, $2) > 0)',
     'SELECT round(n, $1) FROM s GROUP BY 1 HAVING EXISTS (SELECT 1 FROM (SELECT 1 AS n) AS d WHERE round(n, $2) > 0)',
   ],
+  [
+    'a column of a table beside a join with an alias shares the number with and without its qualifier',
+    'SELECT to_char(s.created, $1) FROM (u JOIN u AS v ON true) AS j, s GROUP BY to_char(created, $2)',
+    'SELECT to_char(s.created, $1) FROM (u JOIN u AS v ON true) AS j, s GROUP BY to_char(created, $1)',
+  ],
 ])('%s', async (_what, sql, asked) => {
   await expect(askedText(sql, { s: ['created', 'n', 'k'], u: ['k'] })).resolves.toBe(asked);
 });
@@ -199,6 +204,11 @@ test.each([
     'SELECT count(*) FROM s',
     'FROM (SELECT 1 AS created) AS d(x)',
   ],
+  [
+    'a column of the outer query, past outputs without a written name',
+    'SELECT count(*) FROM s',
+    'FROM (SELECT count(*), k::text, 1::int, 2, 3 + 4 FROM u GROUP BY k) AS d, (VALUES (1)) AS v',
+  ],
 ])('an outer column copied into a subquery shares the number: %s', async (_what, head, inner) => {
   await expect(askedText(outerCopy(head, inner, '$2'), { s: ['created'], u: ['k'] })).resolves.toBe(
     outerCopy(head, inner, '$1')
@@ -226,6 +236,23 @@ test.each([
     'an outer column and one that the SEARCH clause of a CTE adds',
     'WITH RECURSIVE c AS (SELECT 1 AS x UNION ALL SELECT x + 1 FROM c) SEARCH DEPTH FIRST BY x SET created SELECT to_char(created, $1) FROM s GROUP BY 1 HAVING EXISTS (SELECT 1 FROM c WHERE to_char(created, $2) IS NOT NULL)',
   ],
+  [
+    'an outer column and one that the CYCLE clause of a CTE adds',
+    'WITH RECURSIVE c AS (SELECT 1 AS x UNION ALL SELECT x + 1 FROM c) CYCLE x SET created USING path SELECT to_char(created, $1) FROM s GROUP BY 1 HAVING EXISTS (SELECT 1 FROM c WHERE to_char(created, $2) IS NOT NULL)',
+  ],
+  ...[
+    ['a set operation', '(SELECT 1 AS created UNION SELECT 2) AS d'],
+    ['a VALUES list', '(VALUES (1)) AS d(created)'],
+    ['a star', '(SELECT * FROM x) AS d'],
+    ['a function call', '(SELECT created(k) FROM u) AS d'],
+    ['a cast', '(SELECT 1::int::created) AS d'],
+    ['a cast of a column', '(SELECT created::text::int FROM x) AS d'],
+    ['an expression without a predictable name', '(SELECT CASE WHEN true THEN 1 END) AS d'],
+    ['an output after the renamed ones', '(SELECT 1 AS created, 2 AS created) AS d(x)'],
+  ].map(([what, item]) => [
+    `an outer column and one that ${what} may name`,
+    `SELECT to_char(created, $1) FROM s GROUP BY 1 HAVING EXISTS (SELECT 1 FROM ${item} WHERE to_char(created, $2) IS NOT NULL)`,
+  ]),
 ])('%s keep their own parameter numbers', async (_what, sql) => {
   await expect(askedText(sql, { s: ['created', 'n'] })).resolves.toBe(sql);
 });
@@ -253,6 +280,22 @@ test('a GROUP BY with 200 nested subqueries around 4000 calls is bound instead o
   const { written, linked } = nestedCopies(200, 4000);
 
   await expect(askedText(written, { s: ['n'], u: ['k'] })).resolves.toBe(linked);
+});
+
+// Reading the outputs of the CTE again for each reference to it times out.
+test('a CTE with 12000 outputs that 8000 subqueries read is bound instead of blocking the server', async () => {
+  const outputs = Array.from({ length: 12_000 }, (_, index) => `1 AS c${index}`).join(', ');
+  const sql = (copy: (index: number) => number) => {
+    const reads = Array.from({ length: 8000 }, (_, index) => `(SELECT round(n, $${copy(index)}) FROM c)`).join(', ');
+    return `WITH c AS (SELECT ${outputs}) SELECT ${reads} FROM s GROUP BY round(n, $${copy(8000)})`;
+  };
+
+  await expect(
+    askedText(
+      sql((index) => index + 1),
+      { s: ['n'] }
+    )
+  ).resolves.toBe(sql(() => 1));
 });
 
 test('a GROUP BY item that is only a parameter links no parameters', async () => {

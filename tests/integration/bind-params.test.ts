@@ -218,7 +218,7 @@ function subqueryCopies({ from, qualifier, first, copy }: Copies): string[] {
   return [
     `SELECT (SELECT ${copy}) FROM ${from} GROUP BY ${first}`,
     `${grouped} (SELECT 1 FROM ${inner} WHERE ${copy} IS NOT NULL)`,
-    `${grouped} (SELECT 1 FROM (SELECT c_text FROM bind_types) AS d WHERE ${copy} IS NOT NULL)`,
+    `${grouped} (SELECT 1 FROM (SELECT c_text, lower(c_text), 1, 2::text FROM bind_types) AS d WHERE ${copy} IS NOT NULL)`,
     `WITH c AS (SELECT 1 AS x) ${grouped} (SELECT 1 FROM c WHERE ${copy} IS NOT NULL)`,
   ];
 }

@@ -1,5 +1,39 @@
 # Changelog
 
+## [1.2.0](https://github.com/zaggino/postgres-mcp/compare/v1.1.1...v1.2.0) (2026-12-22)
+
+
+### Features
+
+* **advisor:** order index columns by query weight and selectivity ([#94](https://github.com/zaggino/postgres-mcp/issues/94)) ([2755597](https://github.com/zaggino/postgres-mcp/commit/27555973e7fef3315f085178aa087b9a6bf34cda))
+* **explain:** compare the current plan with the hypothetical one ([#72](https://github.com/zaggino/postgres-mcp/issues/72)) ([8b35d7c](https://github.com/zaggino/postgres-mcp/commit/8b35d7cc0c08dc2b1769e7fdd0da1e04fc776de9))
+* **sql:** run CALL and DO blocks that commit in unrestricted mode ([#89](https://github.com/zaggino/postgres-mcp/issues/89)) ([b3e16e5](https://github.com/zaggino/postgres-mcp/commit/b3e16e58b9ced4bece408c77eb71fd1d57969d67))
+* **sql:** run statements that cannot run in a transaction ([#79](https://github.com/zaggino/postgres-mcp/issues/79)) ([c88aaf5](https://github.com/zaggino/postgres-mcp/commit/c88aaf50cb5bb6d3c6d47822963431f4422ee9a2))
+* **tools:** report MAINTAIN and column-level privileges in object listings ([#90](https://github.com/zaggino/postgres-mcp/issues/90)) ([1446528](https://github.com/zaggino/postgres-mcp/commit/1446528f5b86ccf280eca2d376e99fc6d0747c08))
+
+
+### Bug Fixes
+
+* **advisor:** bind query parameters from the parse tree ([#82](https://github.com/zaggino/postgres-mcp/issues/82)) ([c2d368d](https://github.com/zaggino/postgres-mcp/commit/c2d368d6f1b3fc3b865365a16007419c4110691b))
+* **advisor:** skip workload queries that cannot be explained ([#83](https://github.com/zaggino/postgres-mcp/issues/83)) ([46d590e](https://github.com/zaggino/postgres-mcp/commit/46d590e5e7c94247224d2aa7afb9b5c97fb4324c))
+* **explain:** count index scans by plan node type ([#75](https://github.com/zaggino/postgres-mcp/issues/75)) ([96ccf1a](https://github.com/zaggino/postgres-mcp/commit/96ccf1acdb17cd7c46e105e82e95fd7f4c4df13e))
+* **explain:** refuse more than one statement in explain and advisor queries ([#84](https://github.com/zaggino/postgres-mcp/issues/84)) ([46d9041](https://github.com/zaggino/postgres-mcp/commit/46d904185a85696a268f6ad1a022ea83d23db28b))
+* **registry:** connect to databases with reserved characters in their names ([#93](https://github.com/zaggino/postgres-mcp/issues/93)) ([935fca9](https://github.com/zaggino/postgres-mcp/commit/935fca985f87aa6bd03a0e9adc64fa2f1c5521a1))
+* **sql:** infer each parameter's type separately when one has none ([#87](https://github.com/zaggino/postgres-mcp/issues/87)) ([da08c27](https://github.com/zaggino/postgres-mcp/commit/da08c27937dd47b1984230d2f357f18230b5ace8))
+* **sql:** infer parameter types in mixed and repeated expressions ([#95](https://github.com/zaggino/postgres-mcp/issues/95)) ([4005fa8](https://github.com/zaggino/postgres-mcp/commit/4005fa87ce55e87d74950c5b6972a64fe9d82984))
+* **sql:** infer types in the remaining mixed and repeated expressions ([#100](https://github.com/zaggino/postgres-mcp/issues/100)) ([bab7c1c](https://github.com/zaggino/postgres-mcp/commit/bab7c1c371150c1818a042be7397085ef3d7f570))
+* **sql:** make SafeSqlDriver force read-only transactions itself ([#74](https://github.com/zaggino/postgres-mcp/issues/74)) ([d0ffae0](https://github.com/zaggino/postgres-mcp/commit/d0ffae04473cd3cdeb06f6d537e5305a829b0827))
+* **sql:** take the type of an untyped parameter from Postgres ([#86](https://github.com/zaggino/postgres-mcp/issues/86)) ([97c6add](https://github.com/zaggino/postgres-mcp/commit/97c6add5968a668605db4b1aa2ec85db3837fb78))
+* **sql:** walk each expression that ORDER BY names once ([#88](https://github.com/zaggino/postgres-mcp/issues/88)) ([51fed65](https://github.com/zaggino/postgres-mcp/commit/51fed6598d3533100189702b8f3c64c51cd1f999))
+* **tools:** return rows for a zero-column SELECT ([#96](https://github.com/zaggino/postgres-mcp/issues/96)) ([c87d30a](https://github.com/zaggino/postgres-mcp/commit/c87d30abdb8f1e742979145536b52a1bcb3e0165))
+
+
+### Performance Improvements
+
+* **advisor:** generate candidates from condition columns only ([#78](https://github.com/zaggino/postgres-mcp/issues/78)) ([c3a6f8c](https://github.com/zaggino/postgres-mcp/commit/c3a6f8cdb4d9fcef0765a007d66ab0a38dc9761c))
+* **registry:** answer unknown database names from a recent discovery ([#80](https://github.com/zaggino/postgres-mcp/issues/80)) ([1873772](https://github.com/zaggino/postgres-mcp/commit/1873772115669e4c4ce90813ec9a7149f617ded0))
+* **sql:** reset the session after the call returns ([#81](https://github.com/zaggino/postgres-mcp/issues/81)) ([ded2b82](https://github.com/zaggino/postgres-mcp/commit/ded2b82f4e72682708e3a5f124dedebe7ef12b54))
+
 ## [1.1.1](https://github.com/zaggino/postgres-mcp/compare/v1.1.0...v1.1.1) (2026-12-10)
 
 

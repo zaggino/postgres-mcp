@@ -117,7 +117,7 @@ Add the retirement and listing cases to `tests/unit/database-registry.test.ts` a
 
 ## 2026-12-21 · Minor · Feature · Statements newer than the parser always run in a transaction
 
-`standaloneStatement` (`src/sql/standalone.ts`) treats SQL that `libpg-query` 18 cannot parse as an ordinary statement, so one that PostgreSQL 19 added and refuses inside a transaction, such as `REPACK`, fails in unrestricted `execute_sql`. Add its node type once the parser knows it. For the same reason `explain_query` refuses a query with PostgreSQL 19-only syntax (`requireOneStatement` in `src/sql/one-statement.ts`), which a parser upgrade alone fixes.
+`standaloneStatement` (`src/sql/standalone.ts`) treats SQL that `libpg-query` 18 cannot parse as an ordinary statement, so one that PostgreSQL 19 added and refuses inside a transaction, such as `REPACK`, fails in unrestricted `execute_sql`. Add its node type once the parser knows it. For the same reason `explain_query` refuses a query with PostgreSQL 19-only syntax (`requireOneStatement` in `src/sql/one-statement.ts`), which a parser upgrade alone fixes. `endsTransaction` (`src/sql/standalone.ts`) does not see a `COMMIT` in SQL the parser cannot read either, so when the array-type lookup then fails, `execute_sql` says that the statement was rolled back although the work before the `COMMIT` remains.
 
 ## 2026-12-22 · Minor · Refactor · A column's type is modelled in two ways
 

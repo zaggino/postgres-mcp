@@ -81,6 +81,12 @@ describeWithPostgres('statements that cannot run in a transaction', ({ connectio
     await expect(execute('SELECT a FROM standalone_t WHERE a > 1 ORDER BY a')).resolves.toBe('[{"a":2},{"a":3}]');
   });
 
+  test('SQL that commits returns an array of a type only its session has as a JSON array', async () => {
+    await expect(
+      execute('CREATE TEMP TABLE standalone_tmp (x int); COMMIT; SELECT ARRAY[ROW(1)::standalone_tmp] AS v')
+    ).resolves.toBe('[{"v":["(1)"]}]');
+  });
+
   test('a DO that fails after its COMMIT says that the committed work remains, and it does', async () => {
     const result = await execute(`DO $$
       BEGIN

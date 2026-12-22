@@ -128,16 +128,12 @@ function formatTable({ columns, rows }: Table): CallToolResult {
 }
 
 /**
- * The result of SQL that has taken effect, so no failure here may fail the call: the caller could run the SQL again.
- * When the array types cannot be looked up, the arrays stay text and a second content item says so.
+ * The result of SQL that has taken effect when the lookup of its array types failed. It is no error, because the caller
+ * could then run the SQL again: the arrays stay text and a second content item says so.
  */
-async function formatCommitted(sqlDriver: SqlExecutor, table: Table): Promise<CallToolResult> {
-  try {
-    return formatTable(await decodeArrayColumns(table, sqlDriver));
-  } catch (error) {
-    const warning = `Warning: array values are shown as Postgres text because looking up their types failed: ${errorMessage(error)}. The SQL has already run; do not run it again because of this.`;
-    return { content: [...formatTable(table).content, { type: 'text', text: warning }] };
-  }
+function formatUndecoded(table: Table, error: unknown): CallToolResult {
+  const warning = `Warning: array values are shown as Postgres text because looking up their types failed: ${errorMessage(error)}. The SQL has already run; do not run it again because of this.`;
+  return { content: [...formatTable(table).content, { type: 'text', text: warning }] };
 }
 
 const executeSqlInput = {
@@ -160,6 +156,27 @@ export async function executeSql(
   return formatTable(decoded);
 }
 
+/** Runs SQL that ends the call's transaction itself. */
+async function executeCommittingSql(sqlDriver: SqlExecutor, sql: string): Promise<CallToolResult> {
+  const committed: { table: Table | null } = { table: null };
+  try {
+    const decoded = await sqlDriver.transaction(async (tx) => {
+      const table = await tx.executeTable(sql);
+      // The SQL may have opened another transaction, which a failed lookup would roll back. The lookup stays on this
+      // connection because the session reset drops the types of temporary tables.
+      await tx.executeTable('COMMIT');
+      committed.table = table;
+      return await decodeArrayColumns(table, tx);
+    });
+    return formatTable(decoded);
+  } catch (error) {
+    if (committed.table) {
+      return formatUndecoded(committed.table, error);
+    }
+    throw error;
+  }
+}
+
 /**
  * The body in unrestricted mode, which also runs the statements Postgres refuses inside a transaction, and SQL that
  * ends the call's transaction itself.
@@ -168,7 +185,7 @@ async function executeAnySql(sqlDriver: SqlExecutor, args: ToolArgs<typeof execu
   const standalone = await standaloneStatement(args.sql);
   if (!standalone) {
     return (await endsTransaction(args.sql))
-      ? await formatCommitted(sqlDriver, await sqlDriver.executeTable(args.sql))
+      ? await executeCommittingSql(sqlDriver, args.sql)
       : await executeSql(sqlDriver, args);
   }
   let table: Table;
@@ -180,7 +197,11 @@ async function executeAnySql(sqlDriver: SqlExecutor, args: ToolArgs<typeof execu
     }
     throw error;
   }
-  return await formatCommitted(sqlDriver, table);
+  try {
+    return formatTable(await decodeArrayColumns(table, sqlDriver));
+  } catch (error) {
+    return formatUndecoded(table, error);
+  }
 }
 
 /** Described and annotated by the access mode: only unrestricted mode can write. */

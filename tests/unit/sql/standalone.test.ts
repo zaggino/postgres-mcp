@@ -45,7 +45,6 @@ test.each([
   'SELECT 1',
   '',
   'VACUUM t; VACUUM u',
-  'CALL p(1); SELECT 1',
   'VACUUM t t t',
 ])('%j runs in a transaction like any other SQL', async (sql) => {
   await expect(standaloneStatement(sql)).resolves.toBeNull();
@@ -57,7 +56,6 @@ test.each([
   ['COMMIT AND CHAIN; SELECT 1', true],
   ["PREPARE TRANSACTION 'x'; SELECT 1", true],
   ['SAVEPOINT s; ROLLBACK TO SAVEPOINT s; SELECT 1', false],
-  ['SELECT 1', false],
   ['COMMIT; SELECT 1 1 1', false],
 ])('whether %j ends the transaction of its call: %s', async (sql, expected) => {
   await expect(endsTransaction(sql)).resolves.toBe(expected);

@@ -137,8 +137,8 @@ test('execute_sql fails with the cancellation when the call is cancelled during 
 const lookupWarning = (reason: string) =>
   `Warning: array values are shown as Postgres text because looking up their types failed: ${reason}. The SQL has already run; do not run it again because of this.`;
 
-test('a failed array-type lookup after SQL that committed itself returns the rows with a warning', async () => {
-  const { registry } = createTestRegistry(['a'], {
+test('a failed array-type lookup after SQL that committed itself undoes nothing and returns the rows with a warning', async () => {
+  const { registry, fakes } = createTestRegistry(['a'], {
     handler: handlerWith(() => {
       throw databaseError('permission denied for table pg_type', '42501');
     }),
@@ -155,6 +155,10 @@ test('a failed array-type lookup after SQL that committed itself returns the row
       { type: 'text', text: lookupWarning('permission denied for table pg_type') },
     ],
   });
+  // What the SQL left open is committed before the lookup, whose failure rolls back.
+  const sent = fakes.get('a')?.queries.map((query) => query.text) ?? [];
+  expect(sent.indexOf('COMMIT')).toBeGreaterThan(sent.findIndex(isStatement));
+  expect(sent.findIndex(isLookup)).toBeGreaterThan(sent.indexOf('COMMIT'));
 });
 
 test('a CALL cancelled during the type lookup still returns its row, with a warning', async () => {

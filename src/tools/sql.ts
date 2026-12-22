@@ -11,7 +11,8 @@ import { decodeArrayColumns } from '../sql/array-types.ts';
 import { AccessMode } from '../sql/driver-factory.ts';
 import { requireHypopg } from '../sql/extension-utils.ts';
 import type { SqlExecutor } from '../sql/safe-sql.ts';
-import { standaloneStatement } from '../sql/standalone.ts';
+import type { Table } from '../sql/sql-driver.ts';
+import { endsTransaction, standaloneStatement } from '../sql/standalone.ts';
 import type { ToolArgs } from './define.ts';
 import { DatabaseTool } from './define.ts';
 import { formatError, formatTextResponse } from './result.ts';
@@ -117,6 +118,28 @@ class ResultProcessingError extends Error {
   }
 }
 
+function formatTable({ columns, rows }: Table): CallToolResult {
+  if (columns.length === 0) {
+    return formatTextResponse('No results');
+  }
+  const keys = uniqueColumnKeys(columns.map((column) => column.name));
+  const objects = rows.map((row) => Object.fromEntries(keys.map((key, index) => [key, row[index]])));
+  return formatTextResponse(toJson(objects));
+}
+
+/**
+ * The result of SQL that has taken effect, so no failure here may fail the call: the caller could run the SQL again.
+ * When the array types cannot be looked up, the arrays stay text and a second content item says so.
+ */
+async function formatCommitted(sqlDriver: SqlExecutor, table: Table): Promise<CallToolResult> {
+  try {
+    return formatTable(await decodeArrayColumns(table, sqlDriver));
+  } catch (error) {
+    const warning = `Warning: array values are shown as Postgres text because looking up their types failed: ${errorMessage(error)}. The SQL has already run; do not run it again because of this.`;
+    return { content: [...formatTable(table).content, { type: 'text', text: warning }] };
+  }
+}
+
 const executeSqlInput = {
   sql: z.string().describe('SQL to run'),
 };
@@ -126,7 +149,7 @@ export async function executeSql(
   sqlDriver: SqlExecutor,
   { sql }: ToolArgs<typeof executeSqlInput>
 ): Promise<CallToolResult> {
-  const { columns, rows } = await sqlDriver.transaction(async (tx) => {
+  const decoded = await sqlDriver.transaction(async (tx) => {
     const table = await tx.executeTable(sql);
     try {
       return await decodeArrayColumns(table, tx);
@@ -134,30 +157,30 @@ export async function executeSql(
       throw new ResultProcessingError(error);
     }
   });
-  if (columns.length === 0) {
-    return formatTextResponse('No results');
-  }
-  const keys = uniqueColumnKeys(columns.map((column) => column.name));
-  const objects = rows.map((row) => Object.fromEntries(keys.map((key, index) => [key, row[index]])));
-  return formatTextResponse(toJson(objects));
+  return formatTable(decoded);
 }
 
-/** The body in unrestricted mode, which also runs the statements Postgres refuses inside a transaction. */
+/**
+ * The body in unrestricted mode, which also runs the statements Postgres refuses inside a transaction, and SQL that
+ * ends the call's transaction itself.
+ */
 async function executeAnySql(sqlDriver: SqlExecutor, args: ToolArgs<typeof executeSqlInput>): Promise<CallToolResult> {
   const standalone = await standaloneStatement(args.sql);
   if (!standalone) {
-    return await executeSql(sqlDriver, args);
+    return (await endsTransaction(args.sql))
+      ? await formatCommitted(sqlDriver, await sqlDriver.executeTable(args.sql))
+      : await executeSql(sqlDriver, args);
   }
+  let table: Table;
   try {
-    await sqlDriver.executeTable(args.sql, { autocommit: true });
+    table = await sqlDriver.executeTable(args.sql, { autocommit: true });
   } catch (error) {
     if (standalone.failureHint !== null) {
       return formatError(new ErrorResult(`${errorMessage(error)}\n${standalone.failureHint}`, { cause: error }));
     }
     throw error;
   }
-  // None of these statements returns rows.
-  return formatTextResponse('No results');
+  return await formatCommitted(sqlDriver, table);
 }
 
 /** Described and annotated by the access mode: only unrestricted mode can write. */
@@ -167,7 +190,7 @@ export function executeSqlTool(accessMode: AccessMode): DatabaseTool {
     ...(accessMode === AccessMode.UNRESTRICTED
       ? {
           description:
-            'Execute any SQL query. Send a statement that cannot run in a transaction (VACUUM, CREATE INDEX CONCURRENTLY, CREATE DATABASE, ...) on its own, not with others.',
+            'Execute any SQL query. Send a statement that cannot run in a transaction (VACUUM, CREATE INDEX CONCURRENTLY, CREATE DATABASE, a CALL or DO that commits, ...) on its own, not with others.',
           annotations: { title: 'Execute SQL', destructiveHint: true },
           body: executeAnySql,
         }

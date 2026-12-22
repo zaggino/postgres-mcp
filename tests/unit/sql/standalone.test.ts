@@ -1,6 +1,6 @@
 import { expect, test } from 'vitest';
 
-import { standaloneStatement } from '../../../src/sql/standalone.ts';
+import { endsTransaction, standaloneStatement } from '../../../src/sql/standalone.ts';
 
 test.each([
   'VACUUM',
@@ -28,6 +28,8 @@ test.each([
   ['REINDEX (CONCURRENTLY) TABLE t', 'an invalid index may remain'],
   ['DROP INDEX CONCURRENTLY i', 'run the same DROP INDEX CONCURRENTLY again'],
   ['ALTER TABLE p DETACH PARTITION c CONCURRENTLY', 'DETACH PARTITION ... FINALIZE'],
+  ['CALL p(1)', 'the work before its last COMMIT remains'],
+  ['DO $$ BEGIN COMMIT; END $$', 'the work before its last COMMIT remains'],
 ])('%s has to run outside a transaction, and its failure hint says: %s', async (sql, hint) => {
   const standalone = await standaloneStatement(sql);
 
@@ -43,7 +45,20 @@ test.each([
   'SELECT 1',
   '',
   'VACUUM t; VACUUM u',
+  'CALL p(1); SELECT 1',
   'VACUUM t t t',
 ])('%j runs in a transaction like any other SQL', async (sql) => {
   await expect(standaloneStatement(sql)).resolves.toBeNull();
+});
+
+test.each([
+  ['COMMIT; SELECT 1', true],
+  ['ROLLBACK; SELECT 1', true],
+  ['COMMIT AND CHAIN; SELECT 1', true],
+  ["PREPARE TRANSACTION 'x'; SELECT 1", true],
+  ['SAVEPOINT s; ROLLBACK TO SAVEPOINT s; SELECT 1', false],
+  ['SELECT 1', false],
+  ['COMMIT; SELECT 1 1 1', false],
+])('whether %j ends the transaction of its call: %s', async (sql, expected) => {
+  await expect(endsTransaction(sql)).resolves.toBe(expected);
 });

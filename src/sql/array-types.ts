@@ -82,7 +82,7 @@ export async function decodeArrayColumns(table: Table, executor: QueryExecutor):
     return array ? arrayLiteralParser(array.elementOid, array.delimiter) : null;
   });
   return {
-    columns: table.columns,
+    ...table,
     rows: table.rows.map((row) =>
       row.map((value, index) => {
         const decode = decoders[index];

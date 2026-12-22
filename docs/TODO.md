@@ -6,10 +6,6 @@ Follow-ups for this repository. Each entry is a heading of the form `## YYYY-MM-
 
 Its agent instructions require the file itself to be updated in the same change that makes a statement in it wrong, and a lesson to be recorded for any non-obvious pitfall, not only after a correction from the user. Its tests follow "one test file per behaviour". Decide which of these to adopt in `AGENTS.md`.
 
-## 2026-11-26 · Minor · Bug · A zero-column SELECT is reported as "no result set"
-
-`executeResultSet` and `executeTable` in `src/sql/sql-driver.ts` both report a result with no columns and a statement without a result set as `columns: []`, so `execute_sql` answers "No results" for `SELECT FROM t`. Telling them apart needs the statement's command tag, which `QueryResultLike` does not carry yet.
-
 ## 2026-11-26 · Minor · Tooling · `promise-function-async` and `strict-boolean-expressions` are switched off
 
 `oxlint.config.ts` switches off `typescript/promise-function-async` (50 findings) and `typescript/strict-boolean-expressions` (40) because some of their fixes change behaviour.
@@ -114,3 +110,7 @@ The walk in `src/sql/column-collector.ts` has no scope for the target table of a
 ## 2026-12-22 · Minor · Bug · Some repeated or mixed expressions still leave untyped parameters guessed
 
 A number addend such as `$1 + $2 > 0` beside an interval addend has no common stand-in: `findStandIn` in `src/sql/type-inference.ts` writes the addends it does not ask about all as NULL, all as their guessed values or all as intervals. When Postgres accepts none of these, all of the query's untyped parameters can be guessed. `repeatedParameters` in `src/sql/repeated-expressions.ts` still numbers apart two copies that Postgres takes as one, and Postgres can then reject the statement, when a qualifier names no FROM item by its own name (a join alias, or a schema the FROM item does not write), when a subquery with its own FROM names an outer column without a qualifier, when a repeated expression that contains a subquery is copied into a deeper one, and when the copies differ in another way, such as `pg_catalog.text` beside `text` in a cast.
+
+## 2026-12-22 · Minor · Bug · An empty result without columns from EXECUTE, FETCH or RETURNING says "No results"
+
+`execute_sql` answers "No results" when an `EXECUTE`, a `FETCH` or a `RETURNING t.*` gives no columns and no rows, although the statement returned a result set; a SELECT gives `[]`. `ClientExecutor.executeTable` (`src/sql/sql-driver.ts`) decides `hasResultSet` from the columns, the rows and, when both are empty, `endsWithSelect` (`src/sql/standalone.ts`), which knows only a SELECT. `pg` does tell the cases apart, in a private field: `_prebuiltEmptyResultObject` of its `Result` stays null unless Postgres sent a RowDescription. Reading it in `pgPool.queryArrays` would cover every statement and make `endsWithSelect` unnecessary, at the price of depending on a field `@types/pg` does not declare.

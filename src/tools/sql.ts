@@ -118,8 +118,8 @@ class ResultProcessingError extends Error {
   }
 }
 
-function formatTable({ columns, rows }: Table): CallToolResult {
-  if (columns.length === 0) {
+function formatTable({ columns, rows, hasResultSet }: Table): CallToolResult {
+  if (!hasResultSet) {
     return formatTextResponse('No results');
   }
   const keys = uniqueColumnKeys(columns.map((column) => column.name));

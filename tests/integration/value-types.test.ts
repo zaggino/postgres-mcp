@@ -189,6 +189,19 @@ describeWithPostgres('execute_sql value types', ({ connectionString }) => {
     expect(result).toEqual({ text: expected, isError: false });
   });
 
+  test.for([
+    { sql: 'SELECT FROM generate_series(1,2)', expected: '[{},{}]' },
+    { sql: 'SELECT WHERE false', expected: '[]' },
+    { sql: 'CREATE TEMP TABLE z AS SELECT', expected: 'No results' },
+  ])('answers $sql with $expected', async ({ sql, expected }) => {
+    if (!client) {
+      throw new Error('Client was not set up');
+    }
+    const result = toolResult(await client.callTool({ name: 'execute_sql', arguments: { database: 'app', sql } }));
+
+    expect(result).toEqual({ text: expected, isError: false });
+  });
+
   test('renames a later duplicate column name to the lowest free suffix', async () => {
     if (!client) {
       throw new Error('Client was not set up');

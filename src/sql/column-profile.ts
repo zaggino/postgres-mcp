@@ -28,7 +28,6 @@ const PROFILE_QUERY = `
                    t.typname AS type_name,
                    t.typcategory = 'S' AS is_string,
                    t.typtype = 'e' AS is_enum,
-                   t.typtype IN ('r', 'm') AS is_range,
                    e.typname AS element_type,
                    s.most_common_vals AS common_vals,
                    s.most_common_freqs AS common_freqs,
@@ -52,8 +51,6 @@ export interface ColumnProfile {
   readonly typeName: string;
   /** The element type's name in `pg_type` for an array type, else null. */
   readonly elementType: string | null;
-  /** A range or multirange type. */
-  readonly isRange: boolean;
   /** The cast to the column's type; undefined for a type outside `pg_catalog`, which restricted mode refuses to name. */
   readonly cast: string | undefined;
   /** Raw text of each element; null is a NULL element. */
@@ -82,25 +79,6 @@ export function integerRange(typeName: string): readonly [bigint, bigint] {
     }
   }
 }
-
-/** The types an interval can be added to or subtracted from; a date takes a number of days, which keeps it a date. */
-export const INTERVAL_SHIFTED_TYPES: ReadonlySet<string> = new Set([
-  'timestamp',
-  'timestamptz',
-  'time',
-  'timetz',
-  'interval',
-]);
-
-/** The kinds whose histogram bounds may be written into a query, besides enums and uuid. */
-const HISTOGRAM_KINDS: ReadonlySet<ColumnKind> = new Set([
-  'integer',
-  'float',
-  'interval',
-  'temporal',
-  'timeOfDay',
-  'boolean',
-]);
 
 /** The kind of a column, by its type's name in `pg_type`. */
 export function columnKind(typeName: string): ColumnKind {
@@ -143,6 +121,12 @@ export function columnKind(typeName: string): ColumnKind {
   }
 }
 
+/** Whether two values of a type are an interval apart, or a number of days for a date. */
+export function isTemporal(typeName: string): boolean {
+  const kind = columnKind(typeName);
+  return kind === 'temporal' || kind === 'timeOfDay' || kind === 'interval';
+}
+
 function isStatList(value: unknown): value is (string | null)[] {
   return Array.isArray(value) && value.every((item) => item === null || typeof item === 'string');
 }
@@ -170,13 +154,13 @@ function toColumnProfile(row: Row): ColumnProfile {
   const kind = cell.boolean(row, 'is_string') ? 'text' : columnKind(typeName);
   // A histogram bound is one row's value and ends up in the advisor's output. Text, JSON and binary bounds are dropped
   // because they are often an email, a token or a document. Number, date and uuid bounds are row values too and are
-  // kept because the plan depends on them.
-  const keepsHistogram = HISTOGRAM_KINDS.has(kind) || typeName === 'uuid' || cell.boolean(row, 'is_enum');
+  // kept because the plan depends on them. Common values of every type, JSON and binary included, are written into the
+  // query: they are values many rows share.
+  const keepsHistogram = (kind !== 'text' && kind !== 'other') || typeName === 'uuid' || cell.boolean(row, 'is_enum');
   return {
     kind,
     typeName,
     elementType: cell.nullableText(row, 'element_type'),
-    isRange: cell.boolean(row, 'is_range'),
     cast: typeSchema === 'pg_catalog' ? `::${identifier(typeSchema, typeName).toSql()}` : undefined,
     commonVals: parseStatList(cell.nullableText(row, 'common_vals')),
     commonFreqs: cell.nullableNumberArray(row, 'common_freqs'),

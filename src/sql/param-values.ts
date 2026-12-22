@@ -1,7 +1,7 @@
 import type { ColumnKind, ColumnProfile } from './column-profile.ts';
-import { columnKind, integerRange, INTERVAL_SHIFTED_TYPES } from './column-profile.ts';
+import { columnKind, integerRange, isTemporal } from './column-profile.ts';
 import { identifier, literal } from './literal.ts';
-import type { ParameterRole, ParameterUse } from './parameter-uses.ts';
+import type { ParameterUseKind, ParameterUse } from './parameter-uses.ts';
 
 function includesAny(text: string, needles: readonly string[]): boolean {
   return needles.some((needle) => text.includes(needle));
@@ -47,13 +47,18 @@ const OTHER_CONSTANTS: ReadonlyMap<string, string> = new Map([
   ['money', SAMPLE_NUMBER],
   ['bytea', ''],
   ['citext', SAMPLE_TEXT],
+  ['oid', '0'],
+  ['macaddr', '00:00:00:00:00:00'],
+  ['macaddr8', '00:00:00:00:00:00:00:00'],
+  ['bit', '0'],
+  ['varbit', '0'],
   ...EMPTY_RANGES,
 ]);
 
 /** The uses that compare or bound, which a column or a type has a value for. */
 type DefaultUse = 'equality' | 'range' | 'lower' | 'upper';
 
-function isDefaultUse(use: ParameterRole): use is DefaultUse {
+function isDefaultUse(use: ParameterUseKind): use is DefaultUse {
   return use === 'equality' || use === 'range' || use === 'lower' || use === 'upper';
 }
 
@@ -168,7 +173,25 @@ function statisticsText(profile: ColumnProfile, use: DefaultUse): string | undef
 
 /** The unquoted value for a column: from the statistics, else the type's constant, else undefined. */
 function columnText(profile: ColumnProfile, use: DefaultUse): string | undefined {
-  return statisticsText(profile, use) ?? constantOf(profile.kind, profile.typeName, use);
+  const constant = profile.elementType === null ? constantOf(profile.kind, profile.typeName, use) : '{}';
+  return statisticsText(profile, use) ?? constant;
+}
+
+/** Whether a value of the column's type can be written under a cast to `castType`, which ends in `[]` for an array. */
+function accepts(castType: string, profile: ColumnProfile, text: string | undefined): boolean {
+  const typeName = castType.endsWith('[]') ? `_${castType.slice(0, -2)}` : castType;
+  const kind = columnKind(typeName);
+  const compatible = typeName === profile.typeName || kind === 'text' || (kind !== 'other' && kind === profile.kind);
+  if (!compatible || kind !== 'integer') {
+    return compatible;
+  }
+  // A wider integer column can hold a value that is out of range for the cast.
+  if (text === undefined || !INTEGER_PATTERN.test(text)) {
+    return false;
+  }
+  const [min, max] = integerRange(typeName);
+  const value = BigInt(text);
+  return value >= min && value <= max;
 }
 
 /** An array of one value of the column's type, to compare the column with. */
@@ -195,17 +218,60 @@ function elementValue({ typeName, elementType, cast }: ColumnProfile): string {
   return `${castValue(element, 'equality')}${elementCast}`;
 }
 
+const NUMBER_WORDS: readonly string[] = [
+  'amount',
+  'price',
+  'cost',
+  'count',
+  'num',
+  'number',
+  'qty',
+  'quantity',
+  'total',
+  'sum',
+  'avg',
+  'value',
+  'id',
+];
+const DATE_WORDS: readonly string[] = ['date', 'time', 'timestamp', 'created', 'updated', 'day'];
+const STATUS_WORDS: readonly string[] = ['status', 'type', 'state'];
+/** Searched for inside a name without `_`, such as `orderdate`. `day` is left out, as `holiday` holds it. */
+const RUN_TOGETHER_DATE_WORDS: readonly string[] = ['date', 'time', 'created', 'updated'];
+
+/** What a column's name says it holds; its `_` parts are compared whole, so `lifetime_value` is no time. */
+function guessedContent(columnName: string): 'number' | 'date' | 'status' {
+  const name = columnName.toLowerCase();
+  const parts = name.split('_');
+  const hasPart = (words: readonly string[]) => parts.some((part) => words.includes(part));
+  const runTogether = parts.length === 1;
+  // Ids go first: a name such as `candidateid` contains `date`.
+  if (hasPart(NUMBER_WORDS) || name.endsWith('id')) {
+    return 'number';
+  }
+  if (
+    hasPart(DATE_WORDS) ||
+    name.endsWith('_at') ||
+    name.endsWith('_on') ||
+    (runTogether && includesAny(name, RUN_TOGETHER_DATE_WORDS))
+  ) {
+    return 'date';
+  }
+  return hasPart(STATUS_WORDS) || (runTogether && includesAny(name, STATUS_WORDS)) ? 'status' : 'number';
+}
+
 /** A value guessed from the column's name, quoted so Postgres reads it as the type of the other operand. */
-function guessedValue(columnName: string | undefined): string {
-  const name = columnName?.toLowerCase() ?? '';
-  // Ids go first: a name such as `candidate_id` contains `date`.
-  if (name.endsWith('id')) {
-    return QUOTED_SAMPLE_NUMBER;
+function guessedValue(columnName: string | undefined, use: DefaultUse): string {
+  const content = guessedContent(columnName ?? '');
+  if (content === 'status') {
+    return "'active'";
   }
-  if (includesAny(name, ['date', 'time', 'created', 'updated'])) {
-    return literal(SAMPLE_DATE);
+  if (content === 'date') {
+    return literal(use === 'upper' ? KIND_DEFAULTS.temporal.upper : SAMPLE_DATE);
   }
-  return includesAny(name, ['status', 'type', 'state']) ? "'active'" : QUOTED_SAMPLE_NUMBER;
+  if (use === 'lower') {
+    return "'10'";
+  }
+  return use === 'upper' ? "'100'" : QUOTED_SAMPLE_NUMBER;
 }
 
 /** The value for one use of a parameter. */
@@ -219,23 +285,18 @@ function uncast(value: (profile: ColumnProfile | null) => string): UseValue {
 /** A use that compares the parameter with a column, or bounds it. */
 function compared(use: DefaultUse): UseValue {
   return ({ column, cast }, profile) => {
-    // Beside a range column the cast names the type of an element, which the column's statistics do not hold, and a
-    // range cast beside a scalar column takes no value of that column.
-    if (cast && (!profile || profile.isRange || EMPTY_RANGES.has(cast.type))) {
-      // Only the two bounds of a BETWEEN need values that differ.
-      return castValue(cast.type, use === 'range' ? 'equality' : use);
-    }
     if (profile) {
-      return columnLiteral(columnText(profile, use), profile);
+      const text = columnText(profile, use);
+      if (!cast || accepts(cast.type, profile, text)) {
+        return columnLiteral(text, profile);
+      }
     }
-    if (use === 'lower' || use === 'upper') {
-      return use === 'lower' ? "'10'" : "'100'";
-    }
-    return guessedValue(column?.name);
+    // Only the two bounds of a BETWEEN need values that differ.
+    return cast ? castValue(cast.type, use === 'range' ? 'equality' : use) : guessedValue(column?.name, use);
   };
 }
 
-const USE_VALUES: Readonly<Record<ParameterRole, UseValue>> = {
+const USE_VALUES: Readonly<Record<ParameterUseKind, UseValue>> = {
   equality: compared('equality'),
   range: compared('range'),
   lower: compared('lower'),
@@ -246,15 +307,12 @@ const USE_VALUES: Readonly<Record<ParameterRole, UseValue>> = {
   array: (_parameter, profile) => (profile ? arrayValue(profile) : "'{}'"),
   pattern: () => SAMPLE_PATTERN,
   // The column is the other operand, so a cast on the parameter says more about its type.
+  // A date takes a number of days, which keeps it a date.
   shift: uncast((profile) =>
-    profile && INTERVAL_SHIFTED_TYPES.has(profile.typeName) ? SAMPLE_INTERVAL : SAMPLE_NUMBER
+    profile && profile.typeName !== 'date' && isTemporal(profile.typeName) ? SAMPLE_INTERVAL : SAMPLE_NUMBER
   ),
   // Postgres has no integer offset for a date frame.
-  distance: uncast((profile) =>
-    profile && (profile.typeName === 'date' || INTERVAL_SHIFTED_TYPES.has(profile.typeName))
-      ? SAMPLE_INTERVAL
-      : SAMPLE_NUMBER
-  ),
+  distance: uncast((profile) => (profile && isTemporal(profile.typeName) ? SAMPLE_INTERVAL : SAMPLE_NUMBER)),
   instant: uncast(() => `${literal(SAMPLE_DATE)}::timestamp`),
   duration: uncast(() => SAMPLE_INTERVAL),
   number: uncast(() => SAMPLE_NUMBER),
@@ -270,13 +328,16 @@ const USE_VALUES: Readonly<Record<ParameterRole, UseValue>> = {
   other: uncast(() => QUOTED_SAMPLE_NUMBER),
 };
 
-/** The unquoted value of a typed literal, which uses the statistics of a column of that type only. */
-function typedLiteralText(type: string, role: ParameterRole, profile: ColumnProfile | null): string | undefined {
-  const sameType = profile?.typeName === type ? profile : undefined;
-  if (isDefaultUse(role)) {
-    return sameType ? columnText(sameType, role) : constantOf(columnKind(type), type, role);
+/** The unquoted value of a typed literal, which takes a value of the column only when its type accepts one. */
+function typedLiteralText(type: string, use: ParameterUseKind, profile: ColumnProfile | null): string | undefined {
+  if (isDefaultUse(use)) {
+    const text = profile ? columnText(profile, use) : undefined;
+    return profile && accepts(type, profile, text) ? text : constantOf(columnKind(type), type, use);
   }
-  return constantOf(columnKind(type), type, 'equality') ?? (sameType && sampleOf(sameType));
+  const sample = profile ? sampleOf(profile) : undefined;
+  return (
+    constantOf(columnKind(type), type, 'equality') ?? (profile && accepts(type, profile, sample) ? sample : undefined)
+  );
 }
 
 /** The SQL to write in place of a parameter; `profile` is null when the column or its type is unknown. */

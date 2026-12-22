@@ -3,7 +3,7 @@ import type { ParameterUse } from './parameter-uses.ts';
 import { parameterUse, ParameterUses } from './parameter-uses.ts';
 import type { AstNode } from './pg-ast.ts';
 import type { Level } from './query-scope.ts';
-import { fromItemLevel, isCteReference, levelsOf, referenceAt, scopeOf, targetAt, withScope } from './query-scope.ts';
+import { isCteReference, levelsOf, referenceAt, targetAt, withScope } from './query-scope.ts';
 
 /**
  * What a statement does with a column, strongest first. `equality`: a WHERE, JOIN or HAVING condition compares it for
@@ -35,8 +35,7 @@ interface Found {
 
 /** The columns a statement uses, with unqualified ones placed by the catalog. */
 export async function collectColumns(stmt: AstNode, catalog: CatalogColumns): Promise<TableColumns> {
-  const walk = new ColumnWalk();
-  walk.statement(stmt);
+  const walk = walked(stmt);
   // Qualified references go first. The order of the tables is the order of the advisor's candidates.
   const found = walk.found.toSorted((a, b) => Number('scopes' in a.reference) - Number('scopes' in b.reference));
   const owners = await catalog.resolve(found.map(({ reference }) => reference));
@@ -56,8 +55,7 @@ export async function collectColumns(stmt: AstNode, catalog: CatalogColumns): Pr
 
 /** The parameters of a statement, one entry per location in ascending order, their columns placed by the catalog. */
 export async function collectParameters(stmt: AstNode, catalog: CatalogColumns): Promise<ParameterUse[]> {
-  const walk = new ColumnWalk();
-  walk.statement(stmt);
+  const walk = walked(stmt);
   const parameters = [...walk.parameters.found.values()].toSorted((a, b) => a.location - b.location);
   const owners = await catalog.resolve(parameters.flatMap((parameter) => parameter.column?.references ?? []));
   return parameters.map((parameter) => parameterUse(parameter, owners));
@@ -65,9 +63,14 @@ export async function collectParameters(stmt: AstNode, catalog: CatalogColumns):
 
 /** The relnames of the tables a statement reads, without the references to a CTE visible where they are written. */
 export function tablesRead(stmt: AstNode): ReadonlySet<string> {
+  return walked(stmt).tables;
+}
+
+/** The walk over a whole statement. */
+function walked(stmt: AstNode): ColumnWalk {
   const walk = new ColumnWalk();
   walk.statement(stmt);
-  return walk.tables;
+  return walk;
 }
 
 const OUTSIDE: Level = { scopes: [], ctes: new Map() };
@@ -162,8 +165,7 @@ class ColumnWalk {
 
   /** Walks the clauses of a SelectStmt, then its other fields, which only subqueries can be in. */
   private select(select: AstNode, outer: Level): void {
-    const { level, beside } = levelsOf(select, outer);
-    const fromItems = select.nodes('fromClause');
+    const { level, beside, items } = levelsOf(select, outer);
     const targets = select.nodes('targetList');
     const aliases = new Map<string, AstNode>();
     for (const target of targets) {
@@ -182,8 +184,9 @@ class ColumnWalk {
       return named ?? targetAt(targets, position(node)) ?? node;
     };
     this.walkAll([select.node('whereClause')], level, 'filter');
-    for (const [index, item] of fromItems.entries()) {
-      this.fromItem(item, level, beside, fromItems.slice(0, index));
+    const leaves = items.values();
+    for (const item of select.nodes('fromClause')) {
+      this.fromItem(item, level, leaves);
     }
     this.walkAll(select.nodes('groupClause'), level, 'used');
     this.walkAll(select.nodes('distinctClause').map(outputFirst), level, 'used');
@@ -202,24 +205,23 @@ class ColumnWalk {
   }
 
   /**
-   * A FROM item of `level`, after the FROM items `before` it. The ON condition of a join is a filter; the joined items
-   * are not.
+   * A FROM item of `level`. `leaves` gives the items that are no join, in FROM order, each with the level to walk it at.
+   * The ON condition of a join is a filter; the joined items are not.
    */
-  private fromItem(item: AstNode, level: Level, beside: Level, before: readonly AstNode[]): void {
+  private fromItem(item: AstNode, level: Level, leaves: Iterator<{ item: AstNode; level: Level }>): void {
     if (item.is('JoinExpr')) {
       this.parameters.claim(item, level);
-      const left = item.node('larg');
-      const right = item.node('rarg');
-      if (left) {
-        this.fromItem(left, level, beside, before);
-      }
-      if (right) {
-        this.fromItem(right, level, beside, left ? [...before, left] : before);
+      for (const joined of [item.node('larg'), item.node('rarg')]) {
+        if (joined) {
+          this.fromItem(joined, level, leaves);
+        }
       }
       this.walkAll([item.node('quals')], level, 'filter');
     } else {
-      const itemLevel = fromItemLevel(item, beside, () => scopeOf(before, beside));
-      this.walk(item, itemLevel, 'used');
+      const leaf = leaves.next();
+      if (!leaf.done) {
+        this.walk(leaf.value.item, leaf.value.level, 'used');
+      }
     }
   }
 

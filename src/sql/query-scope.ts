@@ -28,6 +28,12 @@ interface Scope {
   readonly opaque: boolean;
 }
 
+/** A FROM item that is no join, and the level it is walked at. */
+interface FromLeaf {
+  readonly item: AstNode;
+  readonly level: Level;
+}
+
 /** Where a walk is: the scopes of the query levels around it (innermost last) and the CTEs visible there. */
 export interface Level {
   readonly ctes: ReadonlyMap<string, Derived | undefined>;
@@ -76,25 +82,30 @@ export function isCteReference(rangeVar: AstNode, ctes: Level['ctes']): boolean 
 }
 
 /**
- * The level a FROM item is walked at, inside `beside`, the level the FROM clause is written in. `before` gives the scope
+ * The level a FROM item is walked at, inside `beside`, the level the FROM clause is written in. `before` is the scope
  * of the FROM items before it: a subquery not marked LATERAL sees none of them, a LATERAL one and a function do.
  */
-export function fromItemLevel(item: AstNode, beside: Level, before: () => Scope): Level {
+function fromItemLevel(item: AstNode, beside: Level, before: Scope): Level {
   return item.is('RangeSubselect') && item.fields.lateral !== true
     ? beside
-    : { scopes: [...beside.scopes, before()], ctes: beside.ctes };
+    : { scopes: [...beside.scopes, before], ctes: beside.ctes };
 }
 
 /**
- * The FROM items of a SelectStmt that a column can name or come from, in FROM order. Joins and TABLESAMPLE are entered.
- * `beside` is the level the items are written in. A `setOperation` scope is opaque from the start: its names are the
- * output columns of its arms.
+ * The scope of the FROM items of a SelectStmt that a column can name or come from, and the items that are no join, both
+ * in FROM order. Joins and TABLESAMPLE are entered for the scope. `beside` is the level the items are written in. A
+ * `setOperation` scope is opaque from the start: its names are the output columns of its arms.
  */
-export function scopeOf(fromItems: readonly AstNode[], beside: Level, setOperation = false): Scope {
+function scopeOf(
+  fromItems: readonly AstNode[],
+  beside: Level,
+  setOperation: boolean
+): { readonly scope: Scope; readonly items: readonly FromLeaf[] } {
   let opaque = setOperation;
+  const items: FromLeaf[] = [];
   const sources: Source[] = [];
   const scopeSoFar = (): Scope => ({ sources: [...sources], opaque });
-  const add = (item: AstNode | undefined): void => {
+  const addSource = (item: AstNode | undefined, level: Level): void => {
     if (item === undefined) {
       return;
     }
@@ -106,12 +117,7 @@ export function scopeOf(fromItems: readonly AstNode[], beside: Level, setOperati
       // Column aliases rename the item's columns, so a name of this level may be one the catalog does not show.
       opaque = true;
     }
-    if (item.is('JoinExpr')) {
-      add(item.node('larg'));
-      add(item.node('rarg'));
-    } else if (item.is('RangeTableSample')) {
-      add(item.node('relation'));
-    } else if (item.is('RangeVar') && relname !== undefined && !isCteReference(item, beside.ctes)) {
+    if (item.is('RangeVar') && relname !== undefined && !isCteReference(item, beside.ctes)) {
       const schema = item.string('schemaname');
       sources.push({
         name: aliasname ?? relname,
@@ -126,28 +132,49 @@ export function scopeOf(fromItems: readonly AstNode[], beside: Level, setOperati
         const cte = beside.ctes.get(relname);
         origin = cte && { ...cte, columns: [...columns, ...cte.columns.slice(columns.length)] };
       } else if (item.is('RangeSubselect')) {
-        origin = derivedFrom(item.node('subquery'), fromItemLevel(item, beside, scopeSoFar), columns);
+        origin = derivedFrom(item.node('subquery'), level, columns);
       }
       sources.push({ name: aliasname ?? relname, schema: undefined, origin });
     }
   };
+  const add = (item: AstNode | undefined): void => {
+    if (item === undefined) {
+      return;
+    }
+    if (item.is('JoinExpr')) {
+      add(item.node('larg'));
+      add(item.node('rarg'));
+      // Set after the joined items, whose levels the column aliases of their join do not change.
+      if ((item.node('alias')?.strings('colnames') ?? []).length > 0) {
+        opaque = true;
+      }
+      return;
+    }
+    const level = fromItemLevel(item, beside, scopeSoFar());
+    items.push({ item, level });
+    addSource(item.is('RangeTableSample') ? item.node('relation') : item, level);
+  };
   for (const item of fromItems) {
     add(item);
   }
-  return scopeSoFar();
+  return { scope: scopeSoFar(), items };
 }
 
 /**
  * The level a SelectStmt opens inside `outer`, and the one beside it: set-operation arms, VALUES and LIMIT see its
- * CTEs but not its FROM, and so do the subqueries in its FROM that are not LATERAL.
+ * CTEs but not its FROM, and so do the subqueries in its FROM that are not LATERAL. `items` are the FROM items that are
+ * no join, each with its own level.
  */
-export function levelsOf(select: AstNode, outer: Level): { readonly level: Level; readonly beside: Level } {
+export function levelsOf(
+  select: AstNode,
+  outer: Level
+): { readonly level: Level; readonly beside: Level; readonly items: readonly FromLeaf[] } {
   const withClause = select.node('withClause');
   const ctes = withClause ? withScope(withClause, outer).ctes : outer.ctes;
   const beside: Level = { scopes: outer.scopes, ctes };
   const setOperation = (select.string('op') ?? 'SETOP_NONE') !== 'SETOP_NONE';
-  const scope = scopeOf(select.nodes('fromClause'), beside, setOperation);
-  return { level: { scopes: [...outer.scopes, scope], ctes }, beside };
+  const { scope, items } = scopeOf(select.nodes('fromClause'), beside, setOperation);
+  return { level: { scopes: [...outer.scopes, scope], ctes }, beside, items };
 }
 
 /**
@@ -259,7 +286,8 @@ function followed({ select, level, columns }: Derived, name: string, seen: Seen)
   if (done.has(key)) {
     return [];
   }
-  seen.set(select.fields, done.add(key));
+  done.add(key);
+  seen.set(select.fields, done);
   let arm = select;
   let outer = level;
   for (let left = arm.node('larg'); left; left = left.node('larg')) {

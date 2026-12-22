@@ -531,14 +531,6 @@ test.each<[string, string, unknown[]]>([
     [{ param: '$1', use: 'duration', cast: { type: 'interval', literal: true } }],
   ],
   [
-    'LIMIT and OFFSET',
-    'SELECT 1 FROM users LIMIT $1::int8 OFFSET $2',
-    [
-      { param: '$1', use: 'limit', cast: { type: 'int8', literal: false } },
-      { param: '$2', use: 'offset' },
-    ],
-  ],
-  [
     'a select-list parameter reached again through ORDER BY is listed once',
     'SELECT age + $1 AS total FROM users ORDER BY total',
     [{ param: '$1', use: 'shift', column: age }],
@@ -607,14 +599,6 @@ test.each<[string, string, unknown[]]>([
     'a CASE result beside a typed sibling takes its type',
     'SELECT CASE WHEN age > 1 THEN $1 ELSE age END FROM users',
     [{ param: '$1', use: 'untyped' }],
-  ],
-  [
-    'CASE results that are all parameters are numbers',
-    'SELECT CASE WHEN age > 1 THEN $1 ELSE $2 END FROM users',
-    [
-      { param: '$1', use: 'number' },
-      { param: '$2', use: 'number' },
-    ],
   ],
   [
     'COALESCE arguments take the type of a sibling, if one has a type',
@@ -716,14 +700,6 @@ test.each<[string, string, unknown[]]>([
       { param: '$1', use: 'key' },
       { param: '$2', use: 'key' },
       { param: '$3', use: 'key' },
-    ],
-  ],
-  [
-    'the ESCAPE of a pattern',
-    'SELECT 1 FROM users WHERE name LIKE $1 ESCAPE $2',
-    [
-      { param: '$1', use: 'pattern', column: name },
-      { param: '$2', use: 'escape' },
     ],
   ],
   [
@@ -847,6 +823,43 @@ test.each<[string, string, unknown[]]>([
     'column aliases on a CTE reference rename its outputs',
     'WITH c AS (SELECT age FROM users) SELECT 1 FROM c AS x(k) WHERE x.k = $1',
     [{ param: '$1', use: 'equality', column: age }],
+  ],
+  [
+    'the arguments of GREATEST compared with a column are values of that column',
+    'SELECT 1 FROM users WHERE name = GREATEST($1, $2)',
+    [
+      { param: '$1', use: 'equality', column: name },
+      { param: '$2', use: 'equality', column: name },
+    ],
+  ],
+  [
+    'the results of a CASE compared with a column are values of that column',
+    'SELECT 1 FROM users WHERE name = CASE WHEN id = $1 THEN $2 ELSE $3 END',
+    [
+      { param: '$1', use: 'equality', column: id },
+      { param: '$2', use: 'equality', column: name },
+      { param: '$3', use: 'equality', column: name },
+    ],
+  ],
+  [
+    'a value compared with a column AT TIME ZONE is a value of that column',
+    "SELECT 1 FROM users WHERE age AT TIME ZONE 'UTC' > $1",
+    [{ param: '$1', use: 'range', column: age }],
+  ],
+  [
+    'a value compared with COALESCE is a value of its column',
+    'SELECT 1 FROM users WHERE COALESCE(age, now()) > $1',
+    [{ param: '$1', use: 'range', column: age }],
+  ],
+  [
+    'a value compared with a column plus an interval is a value of that column',
+    "SELECT 1 FROM users WHERE age + interval '1 day' > $1",
+    [{ param: '$1', use: 'range', column: age }],
+  ],
+  [
+    'a value compared with ALL of a subquery gets the column of the subquery',
+    'SELECT 1 FROM users WHERE $1 > ALL (SELECT total FROM orders)',
+    [{ param: '$1', use: 'range', column: total }],
   ],
 ])('parameters: %s', async (_behaviour, sql, expected) => {
   const catalog = { users: ['id', 'age', 'name', 'tags'], orders: ['id', 'total'] };

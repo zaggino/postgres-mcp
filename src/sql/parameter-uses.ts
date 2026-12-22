@@ -1,10 +1,11 @@
 import type { ColumnReference } from './catalog-columns.ts';
+import { isTemporal } from './column-profile.ts';
 import type { AstNode } from './pg-ast.ts';
 import type { ComparedColumn, Level } from './query-scope.ts';
 import { comparedColumnAt, levelsOf } from './query-scope.ts';
 
 /** What the statement does with a parameter. */
-export type ParameterRole =
+export type ParameterUseKind =
   /** Compared for equality, or assigned. */
   | 'equality'
   /** Compared with `<`, `>`, `<=` or `>=`. */
@@ -31,7 +32,7 @@ export type ParameterRole =
   | 'duration'
   /**
    * Multiplied, divided, counts the rows of a window frame, or is a CASE result or GREATEST or LEAST argument
-   * with no typed sibling.
+   * with no typed sibling and no column beside it.
    */
   | 'number'
   /** An operand of `%`. */
@@ -53,7 +54,7 @@ export type ParameterRole =
 export interface ParameterUse {
   /** `ParamRef.location`: a UTF-8 byte offset into the SQL. */
   readonly location: number;
-  readonly use: ParameterRole;
+  readonly use: ParameterUseKind;
   /**
    * The column the parameter is compared with or assigned to; `table` is set when the column can be placed, and `name`
    * is then the table's own, which a derived table may rename.
@@ -74,11 +75,11 @@ interface Operand {
 
 /** A parameter the walk recorded. */
 interface FoundParameter extends Operand {
-  readonly use: ParameterRole;
+  readonly use: ParameterUseKind;
   readonly column: ComparedColumn | undefined;
 }
 
-const COMPARISON_USES: ReadonlyMap<string, ParameterRole> = new Map([
+const COMPARISON_USES: ReadonlyMap<string, ParameterUseKind> = new Map([
   ['=', 'equality'],
   ['<>', 'equality'],
   ['<', 'range'],
@@ -96,7 +97,7 @@ const COMPARISON_USES: ReadonlyMap<string, ParameterRole> = new Map([
 ]);
 
 /** The A_Expr kinds, besides a plain operator, that compare their two operands. */
-const PAIRED_KIND_USES: ReadonlyMap<string, ParameterRole> = new Map([
+const PAIRED_KIND_USES: ReadonlyMap<string, ParameterUseKind> = new Map([
   ['AEXPR_DISTINCT', 'equality'],
   ['AEXPR_NOT_DISTINCT', 'equality'],
   ['AEXPR_NULLIF', 'equality'],
@@ -109,7 +110,7 @@ const PAIRED_KIND_USES: ReadonlyMap<string, ParameterRole> = new Map([
 const ARRAY_OPERATORS: ReadonlySet<string> = new Set(['=', '<>', '@>', '<@', '&&']);
 
 /** The uses whose value takes the type the other operand is cast to. */
-const TYPED_BY_OPERAND: ReadonlySet<ParameterRole> = new Set(['equality', 'range', 'lower', 'upper']);
+const TYPED_BY_OPERAND: ReadonlySet<ParameterUseKind> = new Set(['equality', 'range', 'lower', 'upper']);
 
 /** The functions and keywords that give the current timestamp. */
 const INSTANT_FUNCTIONS: ReadonlySet<string> = new Set([
@@ -130,10 +131,9 @@ const COLUMN_ARGUMENTS: ReadonlyMap<string, number> = new Map([
   ['min', 0],
   ['max', 0],
   ['date_trunc', 1],
+  // `x AT TIME ZONE zone`
+  ['timezone', 1],
 ]);
-
-/** The types whose values are an interval apart. */
-const TEMPORAL_TYPES: ReadonlySet<string> = new Set(['date', 'timestamp', 'timestamptz', 'time', 'timetz', 'interval']);
 
 /** The bit of `WindowDef.frameOptions` that marks a RANGE frame. */
 const FRAMEOPTION_RANGE = 0x00_00_02;
@@ -142,7 +142,7 @@ const FRAMEOPTION_RANGE = 0x00_00_02;
 const PATTERN_WRAPPERS: ReadonlySet<string> = new Set(['like_escape', 'similar_to_escape']);
 
 /** The use of the operands of an operator, by its possibly qualified name; an IN over a subquery has no name. */
-function useOfOperator(names: readonly string[]): ParameterRole {
+function useOfOperator(names: readonly string[]): ParameterUseKind {
   return COMPARISON_USES.get(names.at(-1) ?? '=') ?? 'other';
 }
 
@@ -160,19 +160,54 @@ function builtInName(call: AstNode): string | undefined {
   return names.length === 1 || names[0] === 'pg_catalog' ? names.at(-1) : undefined;
 }
 
+/** The values a CASE, COALESCE, GREATEST or LEAST chooses from; undefined for any other node. */
+function resultsOf(node: AstNode): readonly AstNode[] | undefined {
+  if (node.is('CaseExpr')) {
+    const results = [...node.nodes('args').map((when) => when.node('result')), node.node('defresult')];
+    return results.filter((result) => result !== undefined);
+  }
+  return node.is('CoalesceExpr') || node.is('MinMaxExpr') ? node.nodes('args') : undefined;
+}
+
+function isInterval(node: AstNode | undefined): boolean {
+  return node?.is('TypeCast') === true && castOf(node)?.type === 'interval';
+}
+
 /**
- * The column a compared operand stands for: itself, or the one under `min`, `max` or `date_trunc` (`COLUMN_ARGUMENTS`).
+ * The column whose values an expression has: a column itself, the one under a function of `COLUMN_ARGUMENTS`, that of
+ * the first result of a CASE, COALESCE, GREATEST or LEAST that has one, or the one an interval is added to or
+ * subtracted from.
  */
-function columnIn(operand: AstNode): AstNode | undefined {
+function columnIn(operand: AstNode | undefined): AstNode | undefined {
+  if (operand === undefined) {
+    return undefined;
+  }
   if (operand.is('ColumnRef')) {
     return operand;
   }
-  if (!operand.is('FuncCall')) {
-    return undefined;
+  if (operand.is('FuncCall')) {
+    const position = COLUMN_ARGUMENTS.get(builtInName(operand) ?? '');
+    return position === undefined ? undefined : columnIn(operand.nodes('args')[position]);
   }
-  const position = COLUMN_ARGUMENTS.get(builtInName(operand) ?? '');
-  const argument = position === undefined ? undefined : operand.nodes('args')[position];
-  return argument?.is('ColumnRef') ? argument : undefined;
+  if (operand.is('A_Expr')) {
+    const operator = operand.strings('name').at(-1);
+    if (operand.string('kind') !== 'AEXPR_OP' || (operator !== '+' && operator !== '-')) {
+      return undefined;
+    }
+    const left = operand.node('lexpr');
+    const right = operand.node('rexpr');
+    if (isInterval(right)) {
+      return columnIn(left);
+    }
+    return isInterval(left) ? columnIn(right) : undefined;
+  }
+  for (const result of resultsOf(operand) ?? []) {
+    const column = columnIn(result);
+    if (column) {
+      return column;
+    }
+  }
+  return undefined;
 }
 
 function isCurrentInstant(node: AstNode | undefined): boolean {
@@ -218,8 +253,8 @@ function holdsParameter(node: AstNode): boolean {
 }
 
 /** The type the other operand is cast to, when that cast holds no parameter of its own. */
-function operandCast(operand: AstNode | string | undefined): ParameterUse['cast'] {
-  if (typeof operand === 'string' || !operand?.is('TypeCast') || holdsParameter(operand)) {
+function operandCast(operand: AstNode | undefined): ParameterUse['cast'] {
+  if (!operand?.is('TypeCast') || holdsParameter(operand)) {
     return undefined;
   }
   const cast = castOf(operand);
@@ -229,6 +264,14 @@ function operandCast(operand: AstNode | string | undefined): ParameterUse['cast'
 /** Whether a node is the constant NULL, which has no type of its own. */
 function isNull(node: AstNode): boolean {
   return node.is('A_Const') && node.fields.isnull === true;
+}
+
+/** Whether no value branch has a type: each is NULL or a parameter without a cast. */
+function allUntyped(branches: readonly AstNode[]): boolean {
+  return branches.every((node) => {
+    const parameter = parameterIn(node);
+    return isNull(node) || (parameter !== undefined && parameter.cast === undefined);
+  });
 }
 
 /**
@@ -270,7 +313,8 @@ export class ParameterUses {
       }
     } else if (node.is('UpdateStmt') || node.is('OnConflictClause')) {
       for (const target of node.nodes('targetList')) {
-        this.record(target.node('val'), 'equality', level, target.string('name'));
+        const name = target.string('name');
+        this.add(target.node('val'), 'equality', name === undefined ? undefined : { name, references: [] });
       }
     } else if (node.is('TypeCast') || node.is('ParamRef')) {
       this.record(node, 'other', level);
@@ -289,8 +333,8 @@ export class ParameterUses {
     // oxlint-disable-next-line no-bitwise -- frameOptions is a bit set
     const isRange = ((window.number('frameOptions') ?? 0) & FRAMEOPTION_RANGE) !== 0;
     const column = isRange && order.length === 1 ? order[0]?.node('node') : undefined;
-    let use: ParameterRole = column ? 'distance' : 'number';
-    if (column?.is('TypeCast') && TEMPORAL_TYPES.has(castOf(column)?.type ?? '')) {
+    let use: ParameterUseKind = column ? 'distance' : 'number';
+    if (column?.is('TypeCast') && isTemporal(castOf(column)?.type ?? '')) {
       use = 'duration';
     }
     this.recordAll([window.node('startOffset'), window.node('endOffset')], use, level, column);
@@ -388,7 +432,7 @@ export class ParameterUses {
     select: AstNode,
     outer: Level,
     level: Level,
-    use: ParameterRole
+    use: ParameterUseKind
   ): void {
     const { level: inner, beside } = levelsOf(select, outer);
     for (const arm of [select.node('larg'), select.node('rarg')]) {
@@ -420,18 +464,12 @@ export class ParameterUses {
         this.record(when.node('expr'), 'condition', level);
       }
     }
-    this.branches([...whens.map((when) => when.node('result')), node.node('defresult')], level, 'number');
+    this.branches(resultsOf(node) ?? [], level, 'number');
   }
 
   /** Records the parameters among value branches; `alone` is their use when no branch has a type. */
-  private branches(nodes: readonly (AstNode | undefined)[], level: Level, alone: ParameterRole): void {
-    const present = nodes.filter((node) => node !== undefined);
-    const untypedParameter = (node: AstNode): boolean => {
-      const parameter = parameterIn(node);
-      return parameter !== undefined && parameter.cast === undefined;
-    };
-    const use = present.every((node) => isNull(node) || untypedParameter(node)) ? alone : 'untyped';
-    this.recordAll(present, use, level);
+  private branches(nodes: readonly AstNode[], level: Level, alone: ParameterUseKind): void {
+    this.recordAll(nodes, allUntyped(nodes) ? alone : 'untyped', level);
   }
 
   /** Records two compared operands, either of which may be the parameter; rows are compared by position. */
@@ -439,8 +477,8 @@ export class ParameterUses {
     left: AstNode | undefined,
     right: AstNode | undefined,
     level: Level,
-    use: ParameterRole,
-    rightUse: ParameterRole = use
+    use: ParameterUseKind,
+    rightUse: ParameterUseKind = use
   ): void {
     if (left?.is('RowExpr') && right?.is('RowExpr')) {
       const others = right.nodes('args');
@@ -449,15 +487,28 @@ export class ParameterUses {
       }
       return;
     }
-    const beside = (own: ParameterRole, other: AstNode | undefined): ParameterRole =>
-      own === 'shift' && other?.is('TypeCast') && castOf(other)?.type === 'interval' ? 'instant' : own;
-    this.record(left, beside(use, right), level, right);
-    this.record(right, beside(rightUse, left), level, left);
+    const beside = (own: ParameterUseKind, other: AstNode | undefined): ParameterUseKind =>
+      own === 'shift' && isInterval(other) ? 'instant' : own;
+    this.side(left, beside(use, right), level, right);
+    this.side(right, beside(rightUse, left), level, left);
+  }
+
+  /**
+   * Records one compared operand. Beside a column, the parameters of a CASE, COALESCE, GREATEST or LEAST with no typed
+   * result are compared with that column one by one.
+   */
+  private side(operand: AstNode | undefined, use: ParameterUseKind, level: Level, other: AstNode | undefined): void {
+    const results = operand && resultsOf(operand);
+    if (results && columnIn(other) && allUntyped(results)) {
+      this.recordAll(results, use, level, other);
+    } else {
+      this.record(operand, use, level, other);
+    }
   }
 
   private recordAll(
     operands: readonly (AstNode | undefined)[],
-    use: ParameterRole,
+    use: ParameterUseKind,
     level: Level,
     column?: AstNode
   ): void {
@@ -467,25 +518,35 @@ export class ParameterUses {
   }
 
   /**
-   * Records the parameter `operand` is, if it is one that is not recorded yet. `column` is what it goes with: the other
-   * operand, which counts when it stands for a column of `level` (`columnIn`) or is a cast, or the name an UPDATE SET
-   * assigns to. The first record wins: the outer node is walked first, and an ORDER BY alias walks its target a second
-   * time.
+   * Records the parameter `operand` is, if it is one. `other` is the operand it goes with, which counts when it stands for
+   * a column of `level` (`columnIn`) or is a cast.
    */
-  private record(operand: AstNode | undefined, use: ParameterRole, level: Level, column?: AstNode | string): void {
+  private record(operand: AstNode | undefined, use: ParameterUseKind, level: Level, other?: AstNode): void {
+    // Following the column is not worth it for an operand that is no parameter.
+    const reference = parameterIn(operand) && columnIn(other);
+    this.add(operand, use, reference && comparedColumnAt(reference, level), operandCast(other));
+  }
+
+  /**
+   * Records the parameter `operand` is, if it is one that is not recorded yet. `cast` is that of the other operand. The
+   * first record wins: the outer node is walked first, and an ORDER BY alias walks its target a second time.
+   */
+  private add(
+    operand: AstNode | undefined,
+    use: ParameterUseKind,
+    compared?: ComparedColumn,
+    cast?: ParameterUse['cast']
+  ): void {
     const parameter = parameterIn(operand);
     if (!parameter || this.found.has(parameter.location)) {
       return;
     }
-    let compared: ComparedColumn | undefined;
-    if (typeof column === 'string') {
-      compared = { name: column, references: [] };
-    } else if (column) {
-      const reference = columnIn(column);
-      compared = reference && comparedColumnAt(reference, level);
-    }
-    const cast = parameter.cast ?? (TYPED_BY_OPERAND.has(use) ? operandCast(column) : undefined);
-    this.found.set(parameter.location, { location: parameter.location, cast, use, column: compared });
+    this.found.set(parameter.location, {
+      location: parameter.location,
+      cast: parameter.cast ?? (TYPED_BY_OPERAND.has(use) ? cast : undefined),
+      use,
+      column: compared,
+    });
   }
 }
 

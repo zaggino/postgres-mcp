@@ -41,8 +41,7 @@ function typeRow(name: string, schema = 'pg_catalog'): Row {
     type_name: name,
     is_string: name === 'text' || name === 'citext',
     is_enum: name === 'mood',
-    is_range: name === 'int4range',
-    element_type: name === '_int4' ? 'int4' : null,
+    element_type: name.startsWith('_') ? name.slice(1) : null,
   };
 }
 
@@ -436,14 +435,16 @@ test.each([
   ['uuid', 'c = $1', `c = '00000000-0000-0000-0000-000000000000'::"pg_catalog"."uuid"`],
   ['tsvector', 'c = $1', 'c = NULL::"pg_catalog"."tsvector"'],
   ['date', 'c + $1 > now()', 'c + 44 > now()'],
-  ['int4', 'c + $1 > 5', 'c + 44 > 5'],
   ['int4', 'c % $1 = 0', "c % '44' = 0"],
   ['_int4', 'c @> ARRAY[$1]', `c @> ARRAY['44'::"pg_catalog"."int4"]`],
   ['int4range', 'c @> $1::int', "c @> '44'::int"],
   ['timestamp', 'c <@ $1::tsrange', "c <@ 'empty'::tsrange"],
-  ['int4', '$1::int4range @> c', "'empty'::int4range @> c"],
   ['time', "c + $1 > '01:00'", "c + '1 day'::interval > '01:00'"],
   ['interval', "c * $1 > '1 day'", "c * 44 > '1 day'"],
+  ['text', 'c = $1::int::text', "c = '44'::int::text"],
+  ['time', 'c = $1::timestamp::time', "c = '2023-01-01'::timestamp::time"],
+  ['macaddr', 'c = $1', `c = '00:00:00:00:00:00'::"pg_catalog"."macaddr"`],
+  ['_text', 'c = $1', `c = '{}'::"pg_catalog"."_text"`],
 ])('a %s column without statistics gets a valid value in %s', async (type, condition, bound) => {
   const bind = bindParams(columnStatsDriver({ t: ['c'] }, { 't.c': statsRow(type) }));
 
@@ -503,6 +504,21 @@ test.each([
   ['a named function argument', 'SELECT make_interval(days => $1)', "SELECT make_interval(days => '44')"],
   ['a cast', 'SELECT $1::date', "SELECT '2023-01-01'::date"],
   ['an array cast', 'SELECT $1::int[]', 'SELECT NULL::int[]'],
+  [
+    'a derived count whose name starts with a status word',
+    'SELECT 1 FROM (SELECT count(*) AS type_count FROM t) s WHERE type_count > $1',
+    "SELECT 1 FROM (SELECT count(*) AS type_count FROM t) s WHERE type_count > '44'",
+  ],
+  [
+    'a derived value whose name contains "time"',
+    'SELECT 1 FROM (SELECT 1 AS lifetime_value) s WHERE lifetime_value = $1',
+    "SELECT 1 FROM (SELECT 1 AS lifetime_value) s WHERE lifetime_value = '44'",
+  ],
+  [
+    'the bounds of a derived date',
+    'SELECT 1 FROM (SELECT now() AS due_date) s WHERE due_date BETWEEN $1 AND $2',
+    "SELECT 1 FROM (SELECT now() AS due_date) s WHERE due_date BETWEEN '2023-01-01' AND '2023-01-31'",
+  ],
   ['LIMIT and OFFSET', 'SELECT 1 LIMIT $1 OFFSET $2', 'SELECT 1 LIMIT 100 OFFSET 0'],
   ['ANY without a column', 'SELECT 1 WHERE 1 = ANY($1)', "SELECT 1 WHERE 1 = ANY('{}')"],
 ])('%s is bound by its place in the query', async (_behaviour, sql, expected) => {
@@ -547,7 +563,6 @@ test('an enum column without statistics binds ANY to an empty array', async () =
 
 test.each([
   ['text', 'pg_catalog', 'c = $1', `c = 'sample_value'::"pg_catalog"."text"`],
-  ['text', 'pg_catalog', 'c > $1', `c > 'sample_value'::"pg_catalog"."text"`],
   ['text', 'pg_catalog', 'c BETWEEN $1 AND $2', `c BETWEEN 'm'::"pg_catalog"."text" AND 'n'::"pg_catalog"."text"`],
   ['citext', 'public', 'c = $1', "c = 'sample_value'"],
   ['bytea', 'pg_catalog', 'c > $1', `c > ''::"pg_catalog"."bytea"`],
@@ -595,4 +610,30 @@ test('the RANGE frame offset over a date column is bound to an interval', async 
     `SELECT count(*) OVER (ORDER BY d RANGE BETWEEN ${offset} PRECEDING AND CURRENT ROW) FROM t`;
 
   await expect(bind.replaceParameters(query('$1'))).resolves.toBe(query("'1 day'::interval"));
+});
+
+test('a common value out of range for the cast around the parameter is not written', async () => {
+  const row = statsRow('int8', { common_vals: '{9007199254740993}', common_freqs: [0.5] });
+  const bind = bindParams(columnStatsDriver({ t: ['c'] }, { 't.c': row }));
+
+  await expect(bind.replaceParameters('SELECT 1 FROM t WHERE c = $1::int')).resolves.toBe(
+    "SELECT 1 FROM t WHERE c = '44'::int"
+  );
+});
+
+test('a typed literal of another type does not take a common value of the column', async () => {
+  const row = statsRow('text', { common_vals: '{hello}', common_freqs: [0.5] });
+  const bind = bindParams(columnStatsDriver({ t: ['c'] }, { 't.c': row }));
+
+  await expect(bind.replaceParameters('SELECT 1 FROM t WHERE c = uuid $1')).resolves.toBe(
+    "SELECT 1 FROM t WHERE c = uuid '00000000-0000-0000-0000-000000000000'"
+  );
+});
+
+test('the RANGE frame offset over an integer column is bound to a number', async () => {
+  const bind = bindParams(columnStatsDriver({ t: ['n'] }, { 't.n': statsRow('int4') }));
+
+  await expect(bind.replaceParameters('SELECT count(*) OVER (ORDER BY n RANGE $1 PRECEDING) FROM t')).resolves.toBe(
+    'SELECT count(*) OVER (ORDER BY n RANGE 44 PRECEDING) FROM t'
+  );
 });

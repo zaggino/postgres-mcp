@@ -1460,14 +1460,23 @@ describeWithPostgres('database tuning advisor', (postgres) => {
         'SELECT count(*) OVER (ORDER BY day RANGE BETWEEN $1 PRECEDING AND CURRENT ROW) FROM dta_bind',
         'SELECT count(*) OVER (ORDER BY created::date RANGE BETWEEN $1 PRECEDING AND CURRENT ROW) FROM dta_bind',
         'SELECT note FROM dta_bind WHERE created <@ tsrange $1',
+        'SELECT id FROM dta_bind WHERE note = greatest($1, $2)',
+        'SELECT id FROM dta_bind WHERE note = CASE WHEN int_col = $1 THEN $2 ELSE $3 END',
+        'SELECT note FROM dta_bind WHERE created AT TIME ZONE $1 > $2',
+        'SELECT note FROM dta_bind WHERE coalesce(created, now()) > $1',
+        "SELECT note FROM dta_bind WHERE created + interval '1 day' > $1",
+        'SELECT id FROM dta_bind WHERE note = $1::int::text',
+        'SELECT 1 FROM (SELECT count(*) AS type_count FROM dta_bind GROUP BY int_col) s WHERE type_count > $1',
+        "SELECT 1 FROM (SELECT created + interval '1 day' AS due_date FROM dta_bind) s WHERE due_date BETWEEN $1 AND $2",
+        'SELECT count(*) OVER (ORDER BY int_col RANGE $1 PRECEDING) FROM dta_bind',
       ];
 
       for (const driver of [sqlDriver, restrictedDriver(sqlDriver)]) {
         const bind = new SqlBindParams(driver, new CatalogColumns(driver));
         for (const query of queries) {
-          await expect(queryRows(driver, `EXPLAIN ${await bind.replaceParameters(query)}`)).resolves.not.toHaveLength(
-            0
-          );
+          const bound = await bind.replaceParameters(query);
+          // oxlint-disable-next-line vitest/valid-expect -- the message names the failing query
+          await expect(queryRows(driver, `EXPLAIN ${bound}`), query).resolves.not.toHaveLength(0);
         }
 
         await queryRows(sqlDriver, 'SELECT hypopg_reset()');

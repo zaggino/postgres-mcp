@@ -95,9 +95,18 @@ The walk in `src/sql/column-collector.ts` has no scope for the target table of a
 
 `PROFILE_QUERY` in `src/sql/column-profile.ts` takes either a type oid or a column, by which of its placeholders are NULL, and `ColumnProfiles.ofType` returns a `ColumnProfile` whose statistics are always null. Split it: add `atttypid` to the columns `src/sql/catalog-columns.ts` reads, look a type up by oid alone as a `TypeProfile`, and make `ColumnProfile` that plus the `pg_stats` row. The compiler then shows that no statistics reach the value of an inferred type. It costs one more cached query per distinct type.
 
-## 2026-12-22 · Minor · Bug · Some repeated or mixed expressions still leave untyped parameters guessed
+## 2026-12-22 · Minor · Bug · Rare mixed or repeated expressions still leave untyped parameters guessed
 
-A number addend such as `$1 + $2 > 0` beside an interval addend has no common stand-in: `findStandIn` in `src/sql/type-inference.ts` writes the addends it does not ask about all as NULL, all as their guessed values or all as intervals. When Postgres accepts none of these, all of the query's untyped parameters can be guessed. `repeatedParameters` in `src/sql/repeated-expressions.ts` still numbers apart two copies that Postgres takes as one, and Postgres can then reject the statement, when a qualifier names no FROM item by its own name (a join alias, or a schema the FROM item does not write), when a subquery with its own FROM names an outer column without a qualifier, when a repeated expression that contains a subquery is copied into a deeper one, and when the copies differ in another way, such as `pg_catalog.text` beside `text` in a cast.
+`inferTypes` (`src/sql/type-inference.ts`) finds no common stand-in when one query adds unknowns to a number column, a date and an interval (`max(n) + $1`, `max(day) + $2`, `age(x) + $3`), since a date refuses NULL, an interval refuses a number and a number refuses an interval. `repeatedParameters` (`src/sql/repeated-expressions.ts`) does not link these copies, so Postgres rejects the statement and the parameters are guessed:
+
+- A copy with an unqualified outer column, inside a subquery whose FROM may have outputs the syntax does not name: a star, a function, a table with column aliases, a CTE with SEARCH or CYCLE, or an output such as an unnamed CASE.
+- A copy with a reference to a whole outer row, inside a subquery.
+- A column qualified with the alias of `JOIN ... USING (...) AS x`, which `scopeOf` (`src/sql/query-scope.ts`) does not read.
+- An outer `s.created` inside a subquery that reads `(s JOIN u ON true) AS j`. The alias `j` hides the inner `s` everywhere but in the join's own ON clause, and `itemNamed` (`src/sql/query-scope.ts`) finds it all the same. The fix needs a level of its own for the ON clause, which `ColumnWalk.select` walks at the level of the whole query.
+
+## 2026-12-22 · Minor · Bug · A column qualified with a join alias or an unwritten schema can get the wrong table or none
+
+`sourceNamed` in `src/sql/query-scope.ts`, which places columns for the index advisor and for sample values, knows neither the alias of a join nor a schema that the FROM item leaves out. `SELECT 1 FROM orders AS j WHERE EXISTS (SELECT 1 FROM (a JOIN b ON true) AS j WHERE j.x = $1)` places `j.x` in `orders`, and `SELECT 1 FROM s WHERE public.s.n = $1` places `n` in no table. `itemNamed` there already reads both, for copies of an expression only. Let one lookup serve both callers.
 
 ## 2026-12-22 · Minor · Refactor · The advisor's plan fields are declared nullable but never null
 

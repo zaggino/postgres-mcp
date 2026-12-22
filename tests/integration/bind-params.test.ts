@@ -66,7 +66,15 @@ interface Position {
   readonly query: string;
   /** Whether Postgres infers a type for each parameter, so that no value is guessed. */
   readonly inferred?: boolean;
+  /** Set when no value is to be guessed, where some parameters take their values from a column instead. */
+  readonly unguessed?: boolean;
 }
+
+/** A guessed number as bound, bare or quoted and without a cast; `44` inside a column's value does not count. */
+const GUESSED_NUMBER = /(?<![\d{-])'?44'?(?![\d}:'-])/u;
+
+/** Postgres cannot type the parameter added to `max(day)`, so this is the one guess a mixed position may hold. */
+const DAY_ADDEND_GUESS = /max\(day\) \+ '?44'?/u;
 
 /** Conditions with a parameter that Postgres cannot type by itself; `?` marks a parameter. */
 const UNTYPEABLE: readonly string[] = [
@@ -92,8 +100,27 @@ const TYPEABLE: readonly string[] = [
   `${equalsColumn('date')} AND ${equalsColumn('uuid')}`,
 ];
 
-/** Its stand-in has to be a NULL or a number, and `INTERVAL_ADDEND` takes no number: nothing suits both. */
-const NUMBER_ADDEND = '? + ? > 0';
+/** Addends whose stand-ins differ: a number, a NULL or an interval suits some of them only. */
+const ADDENDS: readonly string[] = [
+  '? + ? > 0',
+  '? - ? > 0',
+  "max(day) + ? > '2020-01-01'",
+  INTERVAL_ADDEND,
+  `count(*) > (SELECT count(*) FROM (SELECT count(*) OVER (ORDER BY age(created) RANGE BETWEEN ? PRECEDING AND CURRENT ROW)
+    FROM bind_shapes) AS totals)`,
+];
+
+/** Pairs and triples of `ADDENDS`, without those that hold both pairs of parameters, which take the same stand-ins. */
+function addendGroups(): string[][] {
+  const groups = ADDENDS.reduce<string[][]>(
+    (subsets, addend) => subsets.flatMap((subset) => [subset, [...subset, addend]]),
+    [[]]
+  );
+  return groups.filter(
+    (group) =>
+      (group.length === 2 || group.length === 3) && !(group.includes('? + ? > 0') && group.includes('? - ? > 0'))
+  );
+}
 
 function numbered(condition: string): string {
   let count = 0;
@@ -103,13 +130,22 @@ function numbered(condition: string): string {
   });
 }
 
+function beside(part: string, companion: string): Position {
+  return {
+    label: `${part} beside ${companion}`,
+    query: `SELECT count(*) FROM bind_shapes HAVING ${numbered(`${part} AND ${companion}`)}`,
+  };
+}
+
 function mixedPositions(): Position[] {
-  return UNTYPEABLE.flatMap((part) =>
-    TYPEABLE.filter((companion) => companion !== INTERVAL_ADDEND || part !== NUMBER_ADDEND).map((companion) => ({
-      label: `${part} beside ${companion}`,
-      query: `SELECT count(*) FROM bind_shapes HAVING ${numbered(`${part} AND ${companion}`)}`,
+  const single = UNTYPEABLE.flatMap((part) => TYPEABLE.map((companion) => beside(part, companion)));
+  const addends = addendGroups().flatMap((group) =>
+    TYPEABLE.map((companion) => ({
+      ...beside(group.join(' AND '), companion),
+      unguessed: true,
     }))
   );
+  return [...single, ...addends];
 }
 
 /** Writes an expression with `schema` before its functions and `table` before its columns. */
@@ -119,7 +155,7 @@ type Spelled = (schema: string, table: string) => string;
 const REPEATED: readonly Spelled[] = [
   (schema, table) => `${schema}to_char(${table}created, ?)`,
   (schema, table) => `${schema}date_trunc('day', ${schema}age(${table}created) + ?)`,
-  (schema, table) => `${schema}round(${table}n, ?)`,
+  (schema, table) => `${schema}round(${table}n, ?)::${schema}text`,
 ];
 
 /** The FROM item of a query, and the qualifier its columns can take there. */
@@ -128,6 +164,8 @@ const COLUMN_SPELLINGS: readonly (readonly [string, string])[] = [
   ['bind_shapes AS s', 's.'],
   ['bind_shapes', 'bind_shapes.'],
   ['public.bind_shapes', 'public.bind_shapes.'],
+  ['bind_shapes', 'public.bind_shapes.'],
+  ['(bind_shapes JOIN bind_types ON true) AS j', 'j.'],
 ];
 
 const FUNCTION_SPELLINGS: readonly string[] = ['', 'pg_catalog.'];
@@ -174,17 +212,19 @@ function repeatingQueries({ from, first, copy }: Copies, having: string, where: 
 
 /** Queries that write the copy in a subquery, which Postgres accepts from 19. */
 function subqueryCopies({ from, qualifier, first, copy }: Copies): string[] {
+  // A bare column of the copy is the outer one only when the subquery reads a table without it.
+  const inner = qualifier ? 'bind_shapes AS i' : 'bind_types';
+  const grouped = `SELECT count(*) FROM ${from} GROUP BY ${first} HAVING EXISTS`;
   return [
     `SELECT (SELECT ${copy}) FROM ${from} GROUP BY ${first}`,
-    // The FROM of this subquery would take a bare column.
-    ...(qualifier
-      ? [
-          `SELECT count(*) FROM ${from} GROUP BY ${first}
-             HAVING EXISTS (SELECT 1 FROM bind_shapes AS i WHERE ${copy} IS NOT NULL)`,
-        ]
-      : []),
+    `${grouped} (SELECT 1 FROM ${inner} WHERE ${copy} IS NOT NULL)`,
+    `${grouped} (SELECT 1 FROM (SELECT c_text, lower(c_text), 1, 2::text FROM bind_types) AS d WHERE ${copy} IS NOT NULL)`,
+    `WITH c AS (SELECT 1 AS x) ${grouped} (SELECT 1 FROM c WHERE ${copy} IS NOT NULL)`,
   ];
 }
+
+/** A repeated subquery copied into deeper ones, which Postgres accepts from 19. */
+const NESTED_COPY = '(SELECT max(c_text) FROM bind_types WHERE length(c_text) > round(n, ?))';
 
 /** Aggregates whose ORDER BY has to repeat an argument of theirs, parameter numbers included. */
 const DISTINCT_AGGREGATES: readonly string[] = [
@@ -198,6 +238,7 @@ function repeatedPositions(major: number): Position[] {
       ...repeatingQueries(copies, '', ''),
       ...(major >= 19 ? subqueryCopies(copies) : []),
     ]),
+    ...(major >= 19 ? [`SELECT (SELECT ${NESTED_COPY}) FROM bind_shapes GROUP BY ${NESTED_COPY}`] : []),
     ...DISTINCT_AGGREGATES.map((aggregate) => `SELECT ${aggregate} FROM bind_shapes`),
   ];
   const mixed = spelledCopies().flatMap((copies) =>
@@ -243,12 +284,15 @@ function unrestrictedPositions(): Position[] {
 async function explainFailures(mode: string, driver: SqlExecutor, positions: readonly Position[]): Promise<string[]> {
   const bind = bindParams(driver);
   const failures: string[] = [];
-  for (const { label, query, inferred } of positions) {
+  for (const { label, query, inferred, unguessed } of positions) {
     try {
       const bound = await bind.replaceParameters(query);
       await queryRows(driver, `EXPLAIN ${bound}`);
       // Two copies with guessed values pass EXPLAIN, because the guesses are equal.
-      if (inferred && bound.split('::"pg_catalog".').length !== query.split('$').length) {
+      if (
+        (inferred && bound.split('::"pg_catalog".').length !== query.split('$').length) ||
+        (unguessed && GUESSED_NUMBER.test(bound.replace(DAY_ADDEND_GUESS, '')))
+      ) {
         failures.push(`${mode} ${label}: guessed a value in ${bound}`);
       }
     } catch (error) {

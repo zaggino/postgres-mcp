@@ -60,9 +60,18 @@ export interface CandidateScope {
  * query levels around it, innermost first: the first level with a table that has the column owns it, as in Postgres.
  * The catalog says which.
  */
-export type ColumnReference =
-  | { readonly column: string; readonly table: string }
-  | { readonly column: string; readonly scopes: readonly CandidateScope[] };
+export type ColumnReference = { readonly column: string; readonly table: string } | ScopedReference;
+
+interface ScopedReference {
+  readonly column: string;
+  readonly scopes: readonly CandidateScope[];
+}
+
+/** Where the search for an unqualified column ends: the index of the scope, and the tables that own the column. */
+interface Found {
+  readonly scope: number;
+  readonly owners: readonly string[];
+}
 
 /**
  * A table the catalog resolved: `key` is its canonical name (`c.oid::regclass::text`), and `oid` identifies it in
@@ -105,7 +114,7 @@ export class CatalogColumns {
   }
 
   /**
-   * For each reference, the canonical names of the tables that own its column: its written table, or what `owners`
+   * For each reference, the canonical names of the tables that own its column: its written table, or what `search`
    * finds for an unqualified one. A written table the catalog shows without the column owns nothing, since a system
    * column or a column alias cannot be indexed. Two spellings of one table give the same name.
    */
@@ -118,10 +127,21 @@ export class CatalogColumns {
     return new Map(
       references.map((reference) => {
         const tables =
-          'table' in reference ? this.writtenOwners(reference) : this.owners(reference.column, reference.scopes);
+          'table' in reference
+            ? this.writtenOwners(reference)
+            : (this.search(reference.column, reference.scopes)?.owners ?? []);
         return [reference, tables.map((table) => this.canonicalName(table))];
       })
     );
+  }
+
+  /**
+   * For each reference, the index of the scope its search ends at: the one that has the column, or may have it. Undefined
+   * when no scope can have it.
+   */
+  async scopesReached(references: readonly ScopedReference[]): Promise<readonly (number | undefined)[]> {
+    await this.loadTables(references.flatMap(({ scopes }) => scopes.flatMap(({ tables }) => tables)));
+    return references.map(({ column, scopes }) => this.search(column, scopes)?.scope);
   }
 
   /** The written table of a qualified column, unless the catalog shows it without that column. */
@@ -136,21 +156,21 @@ export class CatalogColumns {
    * tables, or a derived table or CTE, nothing does (an output column of a derived table, say). Otherwise the search
    * goes on to the enclosing scope.
    */
-  private owners(column: string, scopes: readonly CandidateScope[]): readonly string[] {
-    for (const { tables, opaque } of scopes) {
+  private search(column: string, scopes: readonly CandidateScope[]): Found | undefined {
+    for (const [scope, { tables, opaque }] of scopes.entries()) {
       const known = tables.filter((table) => this.cache.get(table)?.columns.has(column));
       if (known.length > 0) {
-        return known;
+        return { scope, owners: known };
       }
       const unknown = tables.filter((table) => !this.cache.get(table));
       if (unknown.length === 1) {
-        return unknown;
+        return { scope, owners: unknown };
       }
       if (unknown.length > 0 || opaque) {
-        return [];
+        return { scope, owners: [] };
       }
     }
-    return [];
+    return undefined;
   }
 
   /**

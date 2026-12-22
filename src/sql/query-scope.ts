@@ -11,7 +11,20 @@ interface Derived {
   readonly level: Level;
   /** The column aliases, which rename the first outputs of the query by position. */
   readonly columns: readonly string[];
+  /**
+   * The outputs of the query, undefined when its syntax does not give them. They are read once, on the first call, for
+   * all the references to a CTE.
+   */
+  readonly outputs: () => Outputs | undefined;
 }
+
+/** The last position of each output name of a query. The name `undefined` stands for one the syntax does not give. */
+interface Outputs {
+  readonly last: ReadonlyMap<string | undefined, number>;
+}
+
+/** The name Postgres gives an output it finds no name for. */
+const UNNAMED = '?column?';
 
 /** A FROM item, as a column can name it. */
 interface Source {
@@ -25,11 +38,20 @@ interface Source {
   readonly opaque: boolean;
 }
 
+/** The alias of a join, which hides the names of the sources from `start` up to `end`. */
+interface JoinAlias {
+  readonly name: string;
+  readonly start: number;
+  readonly end: number;
+  /** Negative, so that it is the position of no source. */
+  readonly item: number;
+}
+
 /** The FROM items a query level reads. */
 interface Scope {
   readonly sources: readonly Source[];
-  /** Something other than a table of this level could produce an unqualified column. */
-  readonly opaque: boolean;
+  readonly joins: readonly JoinAlias[];
+  readonly candidates: CandidateScope;
 }
 
 /**
@@ -62,8 +84,22 @@ interface Computed {
   readonly type: SqlType | undefined;
 }
 
-function derivedFrom(select: AstNode | undefined, level: Level, columns: readonly string[]): Derived | undefined {
-  return select?.is('SelectStmt') ? { select, level, columns } : undefined;
+/** `extended` is set for a CTE with a SEARCH or CYCLE clause, which adds outputs that the query does not list. */
+function derivedFrom(
+  select: AstNode | undefined,
+  level: Level,
+  columns: readonly string[],
+  extended = false
+): Derived | undefined {
+  if (!select?.is('SelectStmt')) {
+    return undefined;
+  }
+  let read: { readonly outputs: Outputs | undefined } | undefined;
+  const outputs = (): Outputs | undefined => {
+    read ??= { outputs: extended ? undefined : outputsOf(select) };
+    return read.outputs;
+  };
+  return { select, level, columns, outputs };
 }
 
 /**
@@ -90,7 +126,9 @@ export function withScope(
     // In a recursive WITH every body shares the live `visible`, which the later turns of this loop fill in.
     const level: Level = { scopes: outer.scopes, ctes: recursive ? visible : new Map(visible) };
     bodies.push({ cte, level });
-    visible.set(cte.string('ctename') ?? '', derivedFrom(cte.node('ctequery'), level, cte.strings('aliascolnames')));
+    const extended = cte.node('search_clause') !== undefined || cte.node('cycle_clause') !== undefined;
+    const derived = derivedFrom(cte.node('ctequery'), level, cte.strings('aliascolnames'), extended);
+    visible.set(cte.string('ctename') ?? '', derived);
   }
   return { ctes: visible, bodies };
 }
@@ -136,7 +174,17 @@ function sourceOf(item: AstNode, level: Level, ctes: Level['ctes']): Source {
   } else if (item.is('RangeSubselect')) {
     origin = derivedFrom(item.node('subquery'), level, columns);
   }
-  return { name: aliasname ?? relname, schema: undefined, origin, opaque: true };
+  return {
+    name: aliasname ?? relname,
+    schema: undefined,
+    origin,
+    opaque: true,
+  };
+}
+
+/** The tables of the sources an unqualified column can belong to. */
+function tablesOf(sources: readonly Source[]): readonly string[] {
+  return [...new Set(sources.flatMap(({ origin }) => (typeof origin === 'string' ? [origin] : [])))];
 }
 
 /**
@@ -151,20 +199,28 @@ function scopeOf(
 ): { readonly scope: Scope; readonly from: readonly FromStep[] } {
   const from: FromStep[] = [];
   const sources: Source[] = [];
+  const joins: JoinAlias[] = [];
   const scopeSoFar = (): Scope => ({
     sources: [...sources],
-    opaque: setOperation || sources.some((source) => source.opaque),
+    joins: [...joins],
+    candidates: { tables: tablesOf(sources), opaque: setOperation || sources.some((source) => source.opaque) },
   });
   const add = (item: AstNode | undefined): void => {
     if (item === undefined) {
       return;
     }
     if (item.is('JoinExpr')) {
+      const start = sources.length;
       add(item.node('larg'));
       add(item.node('rarg'));
+      const alias = item.node('alias');
       // Added after the joined items, whose levels the column aliases of their join do not change.
-      if ((item.node('alias')?.strings('colnames') ?? []).length > 0) {
+      if ((alias?.strings('colnames') ?? []).length > 0) {
         sources.push({ name: undefined, schema: undefined, origin: undefined, opaque: true });
+      }
+      const name = alias?.string('aliasname');
+      if (name !== undefined) {
+        joins.push({ name, start, end: sources.length, item: -1 - joins.length });
       }
       from.push({ join: item });
       return;
@@ -203,40 +259,49 @@ export function levelsOf(
   return { level: { scopes: [...outer.scopes, scope], ctes }, beside, bodies, from };
 }
 
-/**
- * The FROM item a column qualifier names (`t` for `t.col`, `s` and `t` for `s.t.col`), its position in its FROM
- * (`item`), and the index of its scope (`depth`). The innermost scope of `scopes` (innermost last) that has it decides,
- * so a correlated reference reaches the enclosing query's table. `t` is an alias, else an unaliased table or CTE of the
- * level by its name, whether or not a table's FROM item names a schema (Postgres accepts `orders.col` for `FROM
- * public.orders`, and hides an aliased item's own name behind its alias). `s.t` is an unaliased table written with
- * exactly that schema and relname; an unqualified FROM item `t` is not matched, although Postgres accepts `s.t.col` for
- * it when `t` resolves into `s`, because that needs the catalog. Undefined for a qualifier no scope knows.
- */
-function sourceNamed(
+/** The innermost of `scopes` (innermost last) in which `itemIn` finds an item: that item, and the index of the scope. */
+function innermost(
   scopes: readonly Scope[],
-  qualifier: readonly string[]
-): { readonly source: Source; readonly item: number; readonly depth: number } | undefined {
-  if (qualifier.length === 0 || qualifier.length > 2) {
-    return undefined;
-  }
-  const name = qualifier.at(-1);
-  const schema = qualifier.length === 2 ? qualifier[0] : undefined;
-  for (const [depth, { sources }] of [...scopes.entries()].toReversed()) {
-    const item = sources.findIndex(
-      (candidate) => candidate.name === name && (schema === undefined || candidate.schema === schema)
-    );
-    const source = sources[item];
-    if (source) {
-      return { source, item, depth };
+  itemIn: (scope: Scope) => number | undefined
+): { readonly item: number; readonly depth: number } | undefined {
+  for (const [depth, scope] of [...scopes.entries()].toReversed()) {
+    const item = itemIn(scope);
+    if (item !== undefined) {
+      return { item, depth };
     }
   }
   return undefined;
 }
 
-/** The tables of a scope an unqualified column can belong to. */
-function candidateScope({ sources, opaque }: Scope): CandidateScope {
-  const tables = sources.flatMap(({ origin }) => (typeof origin === 'string' ? [origin] : []));
-  return { tables: [...new Set(tables)], opaque };
+/** The position of the first source of `scope` that `matches`. */
+function positionOf({ sources }: Scope, matches: (source: Source) => boolean): number | undefined {
+  const found = sources.findIndex(matches);
+  return found === -1 ? undefined : found;
+}
+
+/**
+ * The position in the FROM of `scope` of the item a column qualifier names (`t` for `t.col`, `s` and `t` for
+ * `s.t.col`). `t` is an alias, else an unaliased table or CTE of the level by its name, whether or not a table's FROM
+ * item names a schema (Postgres accepts `orders.col` for `FROM public.orders`, and hides an aliased item's own name
+ * behind its alias). `s.t` is an unaliased table written with exactly that schema and relname.
+ */
+function positionNamed(scope: Scope, qualifier: readonly string[]): number | undefined {
+  if (qualifier.length === 0 || qualifier.length > 2) {
+    return undefined;
+  }
+  const name = qualifier.at(-1);
+  const schema = qualifier.length === 2 ? qualifier[0] : undefined;
+  return positionOf(scope, (source) => source.name === name && (schema === undefined || source.schema === schema));
+}
+
+/**
+ * The FROM item a column qualifier names. The innermost scope that has it decides, so a correlated reference reaches the
+ * enclosing query's table. An unqualified FROM item `t` is not matched by `s.t`, although Postgres accepts `s.t.col` for
+ * it when `t` resolves into `s`. Undefined for a qualifier no scope knows.
+ */
+function sourceNamed(scopes: readonly Scope[], qualifier: readonly string[]): Source | undefined {
+  const found = innermost(scopes, (scope) => positionNamed(scope, qualifier));
+  return found && scopes[found.depth]?.sources[found.item];
 }
 
 /** The queries behind the derived tables and CTEs of a scope. */
@@ -259,12 +324,12 @@ function lookup(
   if (qualifier.length === 0) {
     const scopes = level.scopes.toReversed();
     return {
-      reference: { column, scopes: scopes.map(candidateScope) },
+      reference: { column, scopes: scopes.map(({ candidates }) => candidates) },
       sources: scopes.flatMap(derivedOf),
     };
   }
   // Qualified column (u.name, or s.t.name), possibly of an enclosing query (a correlated reference).
-  const origin = sourceNamed(level.scopes, qualifier)?.source.origin;
+  const origin = sourceNamed(level.scopes, qualifier)?.origin;
   if (typeof origin === 'string') {
     return { reference: { column, table: origin }, sources: [] };
   }
@@ -345,6 +410,69 @@ export function namedExpressions(targets: readonly AstNode[], items: readonly As
   return [...new Map(expressions.map((node) => [node.fields, node])).values()];
 }
 
+/** The name of a select-list entry, when its syntax gives one. */
+function outputName(target: AstNode): string | undefined {
+  const value = target.node('val');
+  return target.string('name') ?? (value?.is('ColumnRef') ? fieldNames(value).at(-1) : undefined);
+}
+
+/**
+ * The name Postgres gives an output that has none, for the expressions it takes one from by a simple rule: a column, a
+ * function, a cast (the name of what it casts, else the type), a constant and an operator.
+ */
+function givenName(value: AstNode | undefined): string | undefined {
+  if (value?.is('ColumnRef')) {
+    return fieldNames(value).at(-1);
+  }
+  if (value?.is('FuncCall')) {
+    return value.strings('funcname').at(-1);
+  }
+  if (value?.is('TypeCast')) {
+    let inner = value.node('arg');
+    while (inner?.is('TypeCast')) {
+      inner = inner.node('arg');
+    }
+    const name = givenName(inner);
+    return name === UNNAMED ? value.node('typeName')?.strings('names').at(-1) : name;
+  }
+  const operator = value?.is('A_Expr') && value.string('kind') === 'AEXPR_OP';
+  return operator || value?.is('A_Const') ? UNNAMED : undefined;
+}
+
+/**
+ * The outputs of a query, those of its leftmost arm. Undefined with a star, whose outputs the syntax does not give.
+ */
+function outputsOf(select: AstNode): Outputs | undefined {
+  let arm = select;
+  for (let left = arm.node('larg'); left; left = left.node('larg')) {
+    arm = left;
+  }
+  const targets = arm.nodes('targetList');
+  if (targets.some((target) => isStar(target.node('val')))) {
+    return undefined;
+  }
+  const [row] = arm.nodes('valuesLists');
+  const names = row?.is('List')
+    ? row.nodes('items').map((_item, index) => `column${index + 1}`)
+    : targets.map((target) => target.string('name') ?? givenName(target.node('val')));
+  return { last: new Map(names.map((name, index) => [name, index])) };
+}
+
+/** Whether something other than a table can produce a column `name` from this FROM item. */
+function mayProduce({ opaque, origin }: Source, name: string): boolean {
+  if (!opaque) {
+    return false;
+  }
+  if (typeof origin !== 'object') {
+    return true;
+  }
+  const { columns } = origin;
+  const outputs = origin.outputs();
+  // The column aliases replace the names of the first outputs.
+  const keeps = (output: string | undefined): boolean => (outputs?.last.get(output) ?? -1) >= columns.length;
+  return !outputs || columns.includes(name) || keeps(name) || keeps(undefined);
+}
+
 /**
  * The references behind the output column `name` of a derived table. A star stands for the FROM of its query, and a set
  * operation takes its column names from its leftmost arm. An expression leads to the column `columnIn` finds in it.
@@ -389,11 +517,7 @@ function followed({ select, level, columns }: Derived, name: string, trail: Trai
   if (renamed !== -1) {
     return behind(placedTargets(targets)[renamed]?.node('val'));
   }
-  const named = targets.slice(columns.length).find((target) => {
-    const value = target.node('val');
-    const output = target.string('name') ?? (value?.is('ColumnRef') ? fieldNames(value).at(-1) : undefined);
-    return output === name;
-  });
+  const named = targets.slice(columns.length).find((target) => outputName(target) === name);
   if (named) {
     return behind(named.node('val'));
   }
@@ -417,28 +541,69 @@ export interface Place {
   readonly depth: number;
   /** The first FROM item of the level it reads. It is the same object wherever the walk is in that level. */
   readonly level: object;
-  /** The position in that FROM of the item it is a column of: the one its qualifier names, or the only one. */
+  /**
+   * The item of that FROM it is a column of: the one its qualifier names, or the only one. It is the position of a source,
+   * or the `item` of a join alias.
+   */
   readonly item: number | undefined;
+  /**
+   * The tables of that level, for the catalog to say whether one has the column; opaque when something else there may
+   * produce one of this name.
+   */
+  readonly tables: CandidateScope;
+}
+
+/** The place of the column `name` in the FROM of `scope`. */
+function placeIn(scope: Scope, depth: number, name: string, item: number | undefined): Place {
+  const opaque = scope.sources.some((source) => mayProduce(source, name));
+  const tables = { tables: scope.candidates.tables, opaque };
+  return { name, depth, level: scope.sources[0] ?? scope, item, tables };
 }
 
 /**
- * The place a ColumnRef reads, by its syntax alone: a column without a qualifier belongs to the innermost level with a
- * FROM. Undefined for a star, and for a column no level can have.
+ * `positionNamed` over `scopes` for `placesAt`, which also reads a join alias, and `s.t` as a FROM item `t` that writes
+ * no schema when no FROM item is written `s.t`. Postgres refuses the latter unless `t` resolves into `s`.
  */
-export function placeAt(node: AstNode, { scopes }: Level): Place | undefined {
+function itemNamed(
+  scopes: readonly Scope[],
+  qualifier: readonly string[]
+): { readonly item: number; readonly depth: number } | undefined {
+  const [first, name] = qualifier;
+  const named = innermost(scopes, (scope) => {
+    const join = qualifier.length === 1 ? scope.joins.findLast((alias) => alias.name === first) : undefined;
+    return join?.item ?? positionNamed(scope, qualifier);
+  });
+  if (named || qualifier.length !== 2 || name === undefined) {
+    return named;
+  }
+  const table = writtenTableName(undefined, name);
+  return innermost(scopes, (scope) => positionOf(scope, (source) => source.name === name && source.origin === table));
+}
+
+/**
+ * The places a ColumnRef can read, by its syntax: the one its qualifier names, or for a column without a qualifier one
+ * in each level with a FROM, innermost first. None for a star, and for a column no level can have.
+ */
+export function placesAt(node: AstNode, { scopes }: Level): readonly Place[] {
   const column = columnName(node);
   if (!column) {
-    return undefined;
+    return [];
   }
   const { name, qualifier } = column;
   if (qualifier.length > 0) {
-    const named = sourceNamed(scopes, qualifier);
-    const level = named && scopes[named.depth]?.sources[0];
-    return level && { name, depth: named.depth, level, item: named.item };
+    const named = itemNamed(scopes, qualifier);
+    const scope = named && scopes[named.depth];
+    return scope ? [placeIn(scope, named.depth, name, named.item)] : [];
   }
-  const depth = scopes.findLastIndex(({ sources }) => sources.length > 0);
-  const [level, ...others] = scopes[depth]?.sources ?? [];
-  return level && { name, depth, level, item: others.length === 0 ? 0 : undefined };
+  const places: Place[] = [];
+  for (const [depth, scope] of [...scopes.entries()].toReversed()) {
+    const { sources, joins } = scope;
+    if (sources.length > 0) {
+      const covering = joins.find(({ start, end }) => start === 0 && end === sources.length);
+      places.push(placeIn(scope, depth, name, covering?.item ?? (sources.length === 1 ? 0 : undefined)));
+    }
+  }
+  return places;
 }
 
 /** The reference of a ColumnRef to a table; none for a star or a column of a derived table. */

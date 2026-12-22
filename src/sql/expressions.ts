@@ -56,10 +56,14 @@ export function castOf(node: AstNode): SqlType | undefined {
   return { type: element, isArray: typeName.nodes('arrayBounds').length > 0 };
 }
 
-/** The name of a called function, when it is unqualified or in `pg_catalog`. */
-export function builtInName(call: AstNode): string | undefined {
-  const names = call.strings('funcname');
+/** The last part of a function or type name that is unqualified or in `pg_catalog`. */
+export function builtInNameOf(names: readonly string[]): string | undefined {
   return names.length === 1 || names[0] === 'pg_catalog' ? names.at(-1) : undefined;
+}
+
+/** `builtInNameOf` the function a FuncCall names. */
+export function builtInName(call: AstNode): string | undefined {
+  return builtInNameOf(call.strings('funcname'));
 }
 
 /** The values a CASE, COALESCE, GREATEST or LEAST chooses from; undefined for any other node. */

@@ -1,44 +1,17 @@
-import { errorMessage } from '../errors.ts';
 import { log } from '../log.ts';
 import type { CatalogColumns } from './catalog-columns.ts';
 import { collectParameters } from './column-collector.ts';
-import type { ColumnProfile } from './column-profile.ts';
 import { ColumnProfiles } from './column-profile.ts';
 import { inferredValue, needsInferredType, parameterValue } from './param-values.ts';
 import type { ParameterUse } from './parameter-uses.ts';
 import type { ParseTree } from './pg-ast.ts';
 import { AstNode, parseSql, SqlParseError } from './pg-ast.ts';
+import { repeatedParameters } from './repeated-expressions.ts';
 import type { SqlExecutor } from './safe-sql.ts';
-import { isRefusal } from './sql-driver.ts';
+import type { Occurrence } from './type-inference.ts';
+import { inferTypes, splice } from './type-inference.ts';
 
 const HAS_PARAM_PATTERN = /\$\d+/u;
-const PARAM_AT_START_PATTERN = /^\$\d+/u;
-
-/** One `$n` with the profile of its column and the value the two give. */
-interface Occurrence {
-  readonly parameter: ParameterUse;
-  readonly profile: ColumnProfile | null;
-  readonly value: string;
-}
-
-/** The query with each `$n` written as `replacement` says, in the order of `occurrences`. */
-function splice(
-  query: string,
-  occurrences: readonly Occurrence[],
-  replacement: (occurrence: Occurrence) => string
-): string {
-  // `ParamRef.location` counts UTF-8 bytes, so the text is cut as bytes.
-  const bytes = Buffer.from(query);
-  let text = bytes.subarray(0, occurrences[0]?.parameter.location).toString();
-  for (const [index, occurrence] of occurrences.entries()) {
-    const end = occurrences[index + 1]?.parameter.location;
-    const piece = bytes.subarray(occurrence.parameter.location, end).toString();
-    const value = replacement(occurrence);
-    // A function, since `$` in a replacement string is special and a value may contain it.
-    text += piece.replace(PARAM_AT_START_PATTERN, () => value);
-  }
-  return text;
-}
 
 /** Replaces parameter placeholders with values based on column statistics and parameter types. */
 export class SqlBindParams {
@@ -83,37 +56,28 @@ export class SqlBindParams {
       occurrences.push({ parameter, profile, value: parameterValue(parameter, profile) });
     }
     // PREPARE takes one statement.
-    const inferred = tree.stmts.length === 1 ? await this.inferredValues(query, occurrences) : undefined;
+    const [only, ...others] = tree.stmts;
+    const stmt = others.length === 0 ? AstNode.from(only?.stmt) : undefined;
+    const inferred = stmt && (await this.inferredValues(query, stmt, occurrences));
     return splice(query, occurrences, (occurrence) => inferred?.get(occurrence) ?? occurrence.value);
   }
 
   /** Values by the types Postgres infers, for the occurrences that neither a cast nor a column types. */
   private async inferredValues(
     query: string,
+    stmt: AstNode,
     occurrences: readonly Occurrence[]
   ): Promise<ReadonlyMap<Occurrence, string>> {
     const values = new Map<Occurrence, string>();
     const untyped = occurrences.filter(({ parameter, profile }) => needsInferredType(parameter, profile));
-    if (untyped.length === 0) {
-      return values;
-    }
-    // Every other parameter keeps its value: restricted mode wants a constant LIKE pattern, and `interval $1` does not
-    // parse. Each occurrence has its own number, since one `$n` can stand where two types are needed.
-    const numbers = new Map(untyped.map((occurrence, index) => [occurrence, `$${index + 1}`]));
-    const text = splice(query, occurrences, (occurrence) => numbers.get(occurrence) ?? occurrence.value);
-    let types: number[];
-    try {
-      types = await this.sqlDriver.parameterTypes(text);
-    } catch (error) {
-      if (!isRefusal(error) && !(error instanceof SqlParseError)) {
-        throw error;
-      }
-      log('WARNING', `Guessing parameter values, as their types cannot be inferred: ${errorMessage(error)}`);
-      return values;
-    }
-    for (const [index, occurrence] of untyped.entries()) {
-      const oid = types[index];
-      const type = oid === undefined ? null : await this.columnProfiles.ofType(oid);
+    const copies = untyped.length > 0 ? repeatedParameters(stmt) : new Map<number, number>();
+    // Each occurrence has its own number, since one `$n` can stand where two types are needed. The copies of a
+    // parameter in a repeated expression share one.
+    const units = [
+      ...Map.groupBy(untyped, ({ parameter }) => copies.get(parameter.location) ?? parameter.location).values(),
+    ];
+    for (const [occurrence, oid] of await inferTypes(this.sqlDriver, query, occurrences, units)) {
+      const type = await this.columnProfiles.ofType(oid);
       if (type) {
         values.set(occurrence, inferredValue(occurrence.parameter, type));
       }

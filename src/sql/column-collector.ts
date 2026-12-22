@@ -94,13 +94,13 @@ function comparesForEquality(node: AstNode): boolean {
 }
 
 /** The name a ColumnRef gives when it is a single name, as a target-list alias in ORDER BY would be. */
-function singleName(node: AstNode | undefined): string | undefined {
+export function singleName(node: AstNode | undefined): string | undefined {
   const fields = node?.is('ColumnRef') ? node.nodes('fields') : [];
   return fields.length === 1 ? fields[0]?.string('sval') : undefined;
 }
 
 /** The position an integer constant gives, as an ORDER BY item would; undefined for anything else. */
-function position(node: AstNode | undefined): number | undefined {
+export function position(node: AstNode | undefined): number | undefined {
   const value = node?.is('A_Const') ? node.node('ival')?.number('ival') : undefined;
   return value !== undefined && value > 0 ? value : undefined;
 }

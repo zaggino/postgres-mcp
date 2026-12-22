@@ -824,7 +824,7 @@ test('a column behind a chain of 3000 CTEs is left unplaced instead of overflowi
 });
 
 test('Postgres is asked about the untyped parameters only, each occurrence under its own number', async () => {
-  const executor = catalogExecutor({ t: ['name'] });
+  const executor = catalogExecutor({ t: ['name'] }, () => [], { parameterTypes: () => Promise.resolve([]) });
 
   await bindParams(executor).replaceParameters(
     "SELECT 'žluťoučký 🐎' FROM t WHERE name LIKE $2 AND lower(name) = $1 AND $3::int > length(name) AND upper(name) = $1"
@@ -864,14 +864,96 @@ test('an inferred type outside pg_catalog that shares a built-in name is bound t
 });
 
 test.each([
-  ['a cast or a column types every parameter', 'SELECT 1 FROM t WHERE n = $1 AND $2::int > 0 LIMIT $3'],
-  ['the query has several statements', 'SELECT lower($1); SELECT 2'],
-])('Postgres is not asked for types when %s', async (_when, sql) => {
+  [
+    'a cast or a column types every parameter',
+    'SELECT 1 FROM t WHERE n = $1 AND $2::int > 0 LIMIT $3',
+    `SELECT 1 FROM t WHERE n = '44'::"pg_catalog"."int4" AND '44'::int > 0 LIMIT 100`,
+  ],
+  ['the query has several statements', 'SELECT lower($1); SELECT 2', "SELECT lower('44'); SELECT 2"],
+  ['a parameter is only tested for NULL', 'SELECT 1 FROM t WHERE $1 IS NULL', "SELECT 1 FROM t WHERE '44' IS NULL"],
+])('Postgres is not asked for types when %s', async (_when, sql, bound) => {
   const executor = catalogExecutor({ t: ['n'] }, () => [statsRow('int4')]);
 
-  await bindParams(executor).replaceParameters(sql);
+  await expect(bindParams(executor).replaceParameters(sql)).resolves.toBe(bound);
 
   expect(executor.parameterTypes).not.toHaveBeenCalled();
+});
+
+/** The text Postgres is asked about for the types of the parameters of `query`. */
+async function askedText(query: string): Promise<string | undefined> {
+  const executor = catalogExecutor({}, () => [], { parameterTypes: () => Promise.resolve([]) });
+  await bindParams(executor).replaceParameters(query);
+  return executor.parameterTypes.mock.calls[0]?.[0];
+}
+
+test('the copies of an expression in the select list and GROUP BY are asked about under one number', async () => {
+  await expect(askedText('SELECT to_char(a, $1) FROM t GROUP BY to_char(a, $2)')).resolves.toBe(
+    'SELECT to_char(a, $1) FROM t GROUP BY to_char(a, $1)'
+  );
+});
+
+test('expressions that differ in a column are asked about under their own numbers', async () => {
+  await expect(askedText('SELECT to_char(a, $1) FROM t GROUP BY to_char(b, $2)')).resolves.toBe(
+    'SELECT to_char(a, $1) FROM t GROUP BY to_char(b, $2)'
+  );
+});
+
+test.each([
+  ['position', 'SELECT to_char(a, $1) FROM t GROUP BY 1 HAVING to_char(a, $2) IS NOT NULL'],
+  ['output name', 'SELECT to_char(a, $1) AS k FROM t GROUP BY k HAVING to_char(a, $2) IS NOT NULL'],
+])('a GROUP BY %s links the expression it names with a copy in HAVING', async (_by, sql) => {
+  await expect(askedText(sql)).resolves.toBe(sql.replace('$2', '$1'));
+});
+
+test('a GROUP BY item that is only a parameter links no parameters', async () => {
+  await expect(askedText('SELECT round(1.5, $1), lower($2) FROM t GROUP BY $3')).resolves.toMatch(
+    /^SELECT round\(1\.5, \$1\), lower\(\$2\) FROM t/u
+  );
+});
+
+/** An executor whose Postgres refuses a text that matches `refused`, and infers int4 for the parameters of any other. */
+function refusingExecutor(refused: RegExp) {
+  return catalogExecutor({}, () => [statsRow('int4')], {
+    parameterTypes: (text) =>
+      refused.test(text)
+        ? Promise.reject(databaseError('could not determine data type of parameter $1', '42P18'))
+        : Promise.resolve([...new Set(text.match(/\$\d+/gu))].map(() => 1)),
+  });
+}
+
+test('a parameter without a type leaves the others their inferred types', async () => {
+  const executor = refusingExecutor(/count\(\$/u);
+
+  await expect(
+    bindParams(executor).replaceParameters('SELECT round(1.5, $1), count($2), round(2.5, $3)')
+  ).resolves.toBe(`SELECT round(1.5, '1'::"pg_catalog"."int4"), count('44'), round(2.5, '1'::"pg_catalog"."int4")`);
+});
+
+test('a statement refused with no parameters left is not asked about again', async () => {
+  const executor = refusingExecutor(/./u);
+
+  await bindParams(executor).replaceParameters('SELECT lower($1), lower($2)');
+
+  expect(executor.parameterTypes).toHaveBeenCalledTimes(2);
+});
+
+test('the attempts to infer types stop at 20 for one query', async () => {
+  const executor = refusingExecutor(/\$/u);
+  const sql = `SELECT ${Array.from({ length: 30 }, (_, index) => `lower($${index + 1})`).join(', ')}`;
+
+  await expect(bindParams(executor).replaceParameters(sql)).resolves.toBe(sql.replaceAll(/\$\d+/gu, "'44'"));
+
+  expect(executor.parameterTypes).toHaveBeenCalledTimes(20);
+});
+
+test('a cancellation on a later attempt fails the binding', async () => {
+  const executor = refusingExecutor(/./u);
+  const failure = new QueryCancelledError();
+  executor.parameterTypes
+    .mockRejectedValueOnce(databaseError('could not determine data type of parameter $1', '42P18'))
+    .mockRejectedValueOnce(failure);
+
+  await expect(bindParams(executor).replaceParameters('SELECT lower($1), lower($2)')).rejects.toBe(failure);
 });
 
 test.each([

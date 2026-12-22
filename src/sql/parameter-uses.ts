@@ -57,6 +57,8 @@ export type ParameterUseKind =
   | 'untyped'
   /** A boolean condition of its own, or the operand of `IS TRUE` and the like. */
   | 'condition'
+  /** The operand of IS NULL or IS NOT NULL. */
+  | 'nullTest'
   /** A sort, group or DISTINCT ON item. */
   | 'key'
   /** The LIMIT count. */
@@ -306,6 +308,8 @@ export class ParameterUses {
       this.comparison(node, level);
     } else if (node.is('BooleanTest')) {
       this.record({ node: node.node('arg'), use: 'condition' }, level);
+    } else if (node.is('NullTest')) {
+      this.record({ node: node.node('arg'), use: 'nullTest' }, level);
     } else if (node.is('SubLink')) {
       this.subLink(node, level);
     } else if (node.is('CaseExpr')) {
@@ -331,13 +335,18 @@ export class ParameterUses {
         this.record({ node: node.nodes('args')[1], use: 'escape' }, level);
       }
     } else if (node.is('UpdateStmt') || node.is('OnConflictClause')) {
-      for (const target of node.nodes('targetList')) {
-        const name = target.string('name');
-        const compared = name === undefined ? undefined : { name, references: [] };
-        this.add(parameterIn(target.node('val')), { use: 'equality' }, compared, undefined);
-      }
+      this.assignments(node);
     } else if (node.is('TypeCast') || node.is('ParamRef')) {
       this.record({ node, use: 'other' }, level);
+    }
+  }
+
+  /** The values a SET list assigns to its columns. */
+  private assignments(node: AstNode): void {
+    for (const target of node.nodes('targetList')) {
+      const name = target.string('name');
+      const compared = name === undefined ? undefined : { name, references: [] };
+      this.add(parameterIn(target.node('val')), { use: 'equality' }, compared, undefined);
     }
   }
 

@@ -67,6 +67,84 @@ interface Position {
   readonly query: string;
 }
 
+/** Conditions with a parameter that Postgres cannot type by itself; `?` marks a parameter. */
+const UNTYPEABLE: readonly string[] = [
+  '? IS NULL',
+  '? IS NOT NULL',
+  'count(?) > 0',
+  "concat(max(note), ?) <> ''",
+  '? + ? > 0',
+  "max(day) + ? > '2020-01-01'",
+];
+
+function equalsColumn(name: string): string {
+  return `? = (SELECT c_${name} FROM bind_types LIMIT 1)`;
+}
+
+const INTERVAL_ADDEND = "age(max(created)) + ? > '1 day'::interval";
+
+/** Conditions whose parameters Postgres can type. */
+const TYPEABLE: readonly string[] = [
+  ...['date', 'uuid', 'inet', 'interval', 'enum', 'int4_array'].map(equalsColumn),
+  'make_date(?, ?, ?) > max(day)',
+  INTERVAL_ADDEND,
+  `${equalsColumn('date')} AND ${equalsColumn('uuid')}`,
+];
+
+/** The addends that need a number as their stand-in, while `INTERVAL_ADDEND` needs NULL: nothing suits both. */
+const NUMBER_ADDENDS: ReadonlySet<string> = new Set(['? + ? > 0', "max(day) + ? > '2020-01-01'"]);
+
+function numbered(condition: string): string {
+  let count = 0;
+  return condition.replaceAll('?', () => {
+    count += 1;
+    return `$${count}`;
+  });
+}
+
+function mixedPositions(): Position[] {
+  return UNTYPEABLE.flatMap((part) =>
+    TYPEABLE.filter((companion) => companion !== INTERVAL_ADDEND || !NUMBER_ADDENDS.has(part)).map((companion) => ({
+      label: `${part} beside ${companion}`,
+      query: `SELECT count(*) FROM bind_shapes HAVING ${numbered(`${part} AND ${companion}`)}`,
+    }))
+  );
+}
+
+/** Expressions Postgres matches by parameter number when a query repeats one; `?` marks a parameter. */
+const REPEATED: readonly string[] = ['to_char(created, ?)', "date_trunc('day', age(created) + ?)", 'round(n, ?)'];
+
+/** Queries that write `expression` twice. `having` and `where` take another condition, or nothing. */
+function repeatingQueries(expression: string, having: string, where: string): string[] {
+  const grouped = having && ` HAVING ${having}`;
+  const and = having && ` AND ${having}`;
+  const filtered = where && ` WHERE ${where}`;
+  return [
+    `SELECT ${expression} FROM bind_shapes GROUP BY ${expression}${grouped}`,
+    `SELECT count(*) FROM bind_shapes GROUP BY ${expression} HAVING ${expression} IS NOT NULL${and}`,
+    `SELECT count(*) FROM bind_shapes GROUP BY ${expression}${grouped} ORDER BY ${expression}`,
+    `SELECT ${expression} FROM bind_shapes GROUP BY 1 HAVING ${expression} IS NOT NULL${and}`,
+    `SELECT ${expression} AS k FROM bind_shapes GROUP BY k HAVING ${expression} IS NOT NULL${and}`,
+    `SELECT ${expression} FROM bind_shapes GROUP BY ROLLUP (${expression})${grouped}`,
+    `SELECT ${expression} FROM bind_shapes GROUP BY (note, ${expression})${grouped}`,
+    `SELECT DISTINCT ${expression} FROM bind_shapes${filtered} ORDER BY ${expression}`,
+    `SELECT DISTINCT ON (${expression}) note FROM bind_shapes${filtered} ORDER BY ${expression}`,
+    `SELECT ${expression}, count(*) OVER (ORDER BY ${expression}) FROM bind_shapes GROUP BY 1${grouped}`,
+  ];
+}
+
+function repeatedPositions(): Position[] {
+  const beside: readonly (readonly [string, string])[] = [
+    ['', ''],
+    [`count(?) > 0 AND ${equalsColumn('date')}`, `concat(note, ?) <> '' AND ${equalsColumn('date')}`],
+  ];
+  return REPEATED.flatMap((expression) =>
+    beside.flatMap(([having, where]) =>
+      repeatingQueries(expression, having, where).map((query) => ({ label: query, query: numbered(query) }))
+    )
+  );
+}
+
 /** The positions both access modes allow. */
 function readPositions(): Position[] {
   const subqueries = TYPES.filter(([name]) => !UNCOMPARABLE.has(name)).flatMap(([name]) =>
@@ -79,7 +157,7 @@ function readPositions(): Position[] {
     label: `shape ${condition}`,
     query: `SELECT 1 FROM bind_shapes WHERE ${condition}`,
   }));
-  return [...subqueries, ...shapes];
+  return [...subqueries, ...shapes, ...mixedPositions(), ...repeatedPositions()];
 }
 
 /** Functions off the allowlist and writes, which restricted mode refuses. */

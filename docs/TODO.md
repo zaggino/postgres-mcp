@@ -46,7 +46,7 @@ Untested: `cancel_query` in one session cannot list or cancel another session's 
 
 ## 2026-11-27 · Minor · Refactor · Some stderr lines have no level prefix
 
-About 16 `logLine` calls in `src/` (the SQL driver, index advisor, explain, the registry's idle-pool close and the fatal error in `src/index.ts`) write unprefixed lines, while the rest use `log(level, ...)` with an `INFO:`/`WARNING:`/`ERROR:` prefix. Stderr mixes both styles and the severity of the unprefixed lines is lost. Move them to `log(level, ...)` with the right level. The CLI usage error in `src/cli.ts` stays unprefixed; if it is the only caller left, keep `logLine` for it alone.
+About 16 `logLine` calls in `src/` (the SQL driver, index advisor, explain, the registry's idle-pool close and the fatal error in `src/index.ts`) write unprefixed lines, while the rest use `log(level, ...)` with an `INFO:`/`WARNING:`/`ERROR:` prefix. Stderr mixes both styles and the severity of the unprefixed lines is lost. Move them to `log(level, ...)` with the right level. The CLI usage error in `src/cli.ts` stays unprefixed; if it is the only caller left, keep `logLine` for it alone. `parameterTypes` attempts Postgres refuses are each logged as "Error executing query" (up to 20 for one query, `src/sql/type-inference.ts`), so the level chosen for that line should suit an expected refusal.
 
 ## 2026-11-27 · Minor · Docs · Code comments cite upstream as the reason for behaviour
 
@@ -139,10 +139,6 @@ The parse-tree side describes a type as `SqlType` (`src/sql/expressions.ts`: a n
 
 Three tests in `tests/integration/dta-calc.test.ts` are about `SqlBindParams` (`src/sql/bind-params.ts`), and the file has more than 1,500 lines. Move them into `tests/integration/bind-params.test.ts`.
 
-## 2026-12-22 · Minor · Bug · One parameter Postgres cannot type sends every untyped parameter to a guess
-
-`SqlBindParams` (`src/sql/bind-params.ts`) asks Postgres for all the untyped parameters of a statement with one `PREPARE`. One of them that has no type fails the `PREPARE`, so every untyped parameter of that statement gets a guess, which Postgres can reject. That is the case for `$1 IS NULL` (each occurrence of a `$n` is asked for on its own, so in `$1 IS NULL OR f(a) = $1` the second one does not help), for an argument of type `"any"` such as `count($1)` or `concat(a, $1)` (SQLSTATE 42P18), and for `$1 + $2` or `date + $1`, where Postgres cannot choose the operator (42725). When the `PREPARE` fails, ask for each untyped parameter alone, with NULL for the others. That does not help an expression that stands in both the select list and GROUP BY, or in DISTINCT and ORDER BY, such as `to_char(created, $1)`: its copies then hold different parameters, and Postgres rejects the statement (42803). They need one number for equal expressions.
-
 ## 2026-12-22 · Minor · Feature · Parameters of an UPDATE, DELETE or INSERT get no value from column statistics
 
 The walk in `src/sql/column-collector.ts` has no scope for the target table of a data-modifying statement, so outside a SELECT in it a parameter gets a constant of the type Postgres infers, not a value from the statistics of its column. The plan can then differ from the plan for the values the application sends.
@@ -150,3 +146,7 @@ The walk in `src/sql/column-collector.ts` has no scope for the target table of a
 ## 2026-12-22 · Minor · Refactor · A type on its own is read as a column with no statistics
 
 `PROFILE_QUERY` in `src/sql/column-profile.ts` takes either a type oid or a column, by which of its placeholders are NULL, and `ColumnProfiles.ofType` returns a `ColumnProfile` whose statistics are always null. Split it: add `atttypid` to the columns `src/sql/catalog-columns.ts` reads, look a type up by oid alone as a `TypeProfile`, and make `ColumnProfile` that plus the `pg_stats` row. The compiler then shows that no statistics reach the value of an inferred type. It costs one more cached query per distinct type.
+
+## 2026-12-22 · Minor · Bug · Some repeated or mixed expressions still leave untyped parameters guessed
+
+Two query shapes are not covered by the type inference for untyped parameters. When a query has both `date_expression + $1` and `interval_expression + $2`, neither on a plain column, `findStandIn` in `src/sql/type-inference.ts` writes all the parameters it does not ask for in one way: NULL leaves the date operator ambiguous (42725), and the guessed value is not an interval (42883). Postgres then accepts no stand-in, and all of the query's untyped parameters can fall back to guesses. An expression inside a subquery that repeats a GROUP BY key of the outer query is not linked to it, because `expressionsOf` in `src/sql/repeated-expressions.ts` does not enter the queries inside a `SelectStmt`, so the two copies get different numbers and Postgres can reject the statement.

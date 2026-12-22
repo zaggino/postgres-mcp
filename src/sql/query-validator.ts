@@ -2,7 +2,7 @@ import { errorMessage } from '../errors.ts';
 import { ALLOWED_FUNCTIONS, ALLOWED_NODE_TYPES, ALLOWED_STMT_TYPES } from './allowlists.ts';
 import { parseIndexStmt } from './index-stmt.ts';
 import type { AstValue, RawStmtJson } from './pg-ast.ts';
-import { AstNode, classifyField, classifyValue, parseSql, SqlParseError } from './pg-ast.ts';
+import { AstNode, classifyValue, parseSql, SqlParseError } from './pg-ast.ts';
 import { CallRefusedError } from './sql-driver.ts';
 
 const STMT_NOT_ALLOWED = 'Only SELECT, ANALYZE, EXPLAIN, SHOW and other read-only statements are allowed. Received';
@@ -314,7 +314,7 @@ export class QueryValidator {
   }
 
   #validateNode(node: AstNode): void {
-    const { fields, type } = node;
+    const { type } = node;
     // pglast models a List as a plain tuple, so it is traversed, not allowlisted.
     if (type !== 'List') {
       if (!ALLOWED_NODE_TYPES.has(type)) {
@@ -322,8 +322,8 @@ export class QueryValidator {
       }
       this.#checkNodeRules(node);
     }
-    for (const [name, value] of Object.entries(fields)) {
-      this.#validateValue(classifyField(type, name, value));
+    for (const value of node.values()) {
+      this.#validateValue(value);
     }
   }
 

@@ -145,11 +145,11 @@ function classify(value: unknown, structType: string | undefined): AstValue {
 
 /**
  * Classifies the value of field `name` of an `owner` node, typing a bare struct
- * from STRUCT_FIELD_TYPES. `AstNode` and the restricted-mode
- * validator both walk the tree through this, each with its own policy for a
- * bare struct of unknown type.
+ * from STRUCT_FIELD_TYPES. `AstNode.values`, which the restricted-mode
+ * validator walks, and `AstNode.children` read the tree through this, each with
+ * its own policy for a bare struct of unknown type.
  */
-export function classifyField(owner: string, name: string, value: unknown): AstValue {
+function classifyField(owner: string, name: string, value: unknown): AstValue {
   return classify(value, STRUCT_FIELD_TYPES.get(owner)?.get(name));
 }
 
@@ -231,11 +231,15 @@ export class AstNode {
     return classifyField(this.type, name, this.fields[name]);
   }
 
+  /** Every field's value in field (slot) order, none dropped. */
+  values(): AstValue[] {
+    return Object.entries(this.fields).map(([name, value]) => classifyField(this.type, name, value));
+  }
+
   /** Child nodes in field (slot) order, lists flattened. */
   children(): AstNode[] {
     const out: AstNode[] = [];
-    for (const [name, value] of Object.entries(this.fields)) {
-      const classified = classifyField(this.type, name, value);
+    for (const classified of this.values()) {
       if (classified.kind === 'list') {
         out.push(...listNodes(classified.items));
       } else if (classified.kind === 'node') {

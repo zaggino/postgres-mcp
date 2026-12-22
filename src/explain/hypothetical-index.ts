@@ -41,7 +41,8 @@ function checkHypotheticalIndex({ table, columns, using: method = 'btree' }: Hyp
     }
   };
 
-  const { relation } = parse('table', `CREATE INDEX i ON ${table} (c)`);
+  // The newline ends a `--` in `table`, which could otherwise bring its own method and columns.
+  const { relation } = parse('table', `CREATE INDEX i ON ${table}\n(c)`);
   const elements = columns.map((column) => {
     const [element, ...rest] = parse(`column ${column}`, `CREATE INDEX i ON t (${column})`).elements;
     if (!element || rest.length > 0) {
@@ -62,7 +63,7 @@ function checkHypotheticalIndex({ table, columns, using: method = 'btree' }: Hyp
   if (!isDeepStrictEqual(parse('definition', definition.definition), expected)) {
     throw invalid(
       'definition',
-      'table, columns and using must each be only a table, a column or expression, and a method'
+      'table must be only a table name, and each entry of columns only one column or expression'
     );
   }
   return definition;

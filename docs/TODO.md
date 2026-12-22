@@ -44,10 +44,6 @@ About 12 lines in `src/` and 5 in `tests/` that mention upstream or Python, and 
 
 `ClientLike` has `query` (object rows) and `queryArrays` (array rows, `execute_sql` only), with `QueryResultLike`/`ArrayResultLike` and a fake pool that tells the shapes apart (`tests/support/fake-pool.ts`). Make pg array row mode the only wire representation: `executeTable` becomes the one primitive and `executeResultSet` builds object rows from it (last duplicate wins, as pg does), which removes `queryArrays`, `QueryResultLike` and the shape sniffing in the fake pool. Not tagged breaking.
 
-## 2026-11-29 · Minor · Refactor · The restricted-mode rule checks read raw parse-tree JSON
-
-`QueryValidator` in `src/sql/query-validator.ts` walks the tree through `classifyField` (`src/sql/pg-ast.ts`), but the rule checks it calls (`nameParts`, `stringConstant`, `constantStringArgument`, `checkExplain`) still decode their nodes from raw JSON with `asWrappedNode` and `isJsonObject`. The walk and the rules therefore read the tree two ways. Port them to `AstNode` accessors, but not naively: `nameParts` throws on a name part that is not a `String` node, while `nodes()` and `strings()` drop such parts silently, so a direct port would loosen a restricted-mode check.
-
 ## 2026-11-30 · Minor · Security · DDL between the shadow check and the query is not seen
 
 The precheck (`shadowPrecheck` in `src/sql/shadow-check.ts`, run by `ClientExecutor` in `src/sql/sql-driver.ts`) reads the catalogs before the query in the same transaction, but catalog lookups for name resolution use the latest committed state, not the transaction snapshot, so a function or operator committed in between is resolved without being checked. The window is narrow and needs concurrent DDL rights.

@@ -53,16 +53,20 @@ function* combinations<T>(items: readonly T[], size: number): Generator<T[]> {
   }
 }
 
-/** How a workload uses a column. */
-interface WorkloadColumn {
+/** What the queries of a workload that read a column add up to. */
+interface ColumnTotals {
   /** The weight of the queries that give it each role other than `used`. */
   readonly roleWeights: Map<ColumnRole, number>;
-  /** The role the most query weight is behind; `used` only when there is no other. */
-  role: ColumnRole;
   /** The sum of `roleWeights`. */
   weight: number;
   /** The number of queries that read it. */
   queries: number;
+}
+
+/** How a workload uses a column: the role the most query weight is behind, and the weight of all its roles. */
+interface ColumnUse {
+  readonly role: ColumnRole;
+  readonly weight: number;
 }
 
 /** A statement's columns and the weight of its query. */
@@ -77,9 +81,9 @@ function heaviestRole(roleWeights: ReadonlyMap<ColumnRole, number>): ColumnRole 
   return heaviest?.[0] ?? 'used';
 }
 
-/** table -> column -> how the workload uses it */
-function workloadColumns(statements: readonly WeightedColumns[]): Map<string, Map<string, WorkloadColumn>> {
-  const tables = new Map<string, Map<string, WorkloadColumn>>();
+/** table -> column -> its totals over the workload */
+function workloadColumns(statements: readonly WeightedColumns[]): Map<string, Map<string, ColumnTotals>> {
+  const tables = new Map<string, Map<string, ColumnTotals>>();
   for (const { columns, weight } of statements) {
     for (const [table, roles] of columns) {
       let merged = tables.get(table);
@@ -88,19 +92,13 @@ function workloadColumns(statements: readonly WeightedColumns[]): Map<string, Ma
         tables.set(table, merged);
       }
       for (const [column, role] of roles) {
-        const usage: WorkloadColumn = merged.get(column) ?? {
-          roleWeights: new Map(),
-          role: 'used',
-          weight: 0,
-          queries: 0,
-        };
-        merged.set(column, usage);
-        usage.queries += 1;
+        const totals = merged.get(column) ?? { roleWeights: new Map<ColumnRole, number>(), weight: 0, queries: 0 };
+        merged.set(column, totals);
+        totals.queries += 1;
         if (role !== 'used') {
           // Added in workload order, so columns read by the same queries get bit-identical sums and tie.
-          usage.weight += weight;
-          usage.roleWeights.set(role, (usage.roleWeights.get(role) ?? 0) + weight);
-          usage.role = heaviestRole(usage.roleWeights);
+          totals.weight += weight;
+          totals.roleWeights.set(role, (totals.roleWeights.get(role) ?? 0) + weight);
         }
       }
     }
@@ -108,44 +106,38 @@ function workloadColumns(statements: readonly WeightedColumns[]): Map<string, Ma
   return tables;
 }
 
-/** The columns that share their role and weight with another, where distinct values decide between them. */
-function tiedColumns(columns: readonly (readonly [string, WorkloadColumn])[]): string[] {
-  const groups = new Map<string, string[]>();
-  for (const [column, { role, weight }] of columns) {
-    if (role === 'equality' || role === 'filter') {
-      const key = JSON.stringify([role, weight]);
-      groups.set(key, [...(groups.get(key) ?? []), column]);
-    }
-  }
-  return [...groups.values()].filter((group) => group.length > 1).flat();
+/** Sorts the stronger role first, then the heavier column. */
+function compareUses(a: ColumnUse, b: ColumnUse): number {
+  return compareRoles(a.role, b.role) || b.weight - a.weight;
 }
 
-/**
- * Sorts the `n_distinct` of the column with more distinct values first. A negative value is a fraction of the table's
- * rows, which ANALYZE stores only for a column with more distinct values than a tenth of the rows, so it goes before
- * every count. 0 is unknown and goes last.
- */
-function compareDistinct(a: number, b: number): number {
-  return a < 0 || b < 0 ? a - b : b - a;
+/** The filter columns that tie with another on role and weight, where distinct values decide between them. */
+function tiedColumns(columns: readonly (readonly [string, ColumnUse])[]): string[] {
+  return columns
+    .filter(
+      ([, use]) =>
+        (use.role === 'equality' || use.role === 'filter') &&
+        columns.some(([, other]) => other !== use && compareUses(use, other) === 0)
+    )
+    .map(([column]) => column);
 }
 
 /**
  * The column order of a table's index candidates; each column set is generated in this one order. The columns a filter
  * compares for equality come first, because an index can lead with them, then the other filter columns (ranges, say),
  * then the rest, which an index serves only after the filter columns (ORDER BY columns). Within a role the heavier
- * column leads, then the one with more distinct values (`nDistinct` has them for tied filter columns only), then the
- * first by name.
+ * column leads, then the one with more distinct values (`distinctCounts` has them for tied filter columns only, and a
+ * column without a count goes last), then the first by name.
  */
 function orderIndexColumns(
-  columns: readonly (readonly [string, WorkloadColumn])[],
-  nDistinct: ReadonlyMap<string, number> = new Map()
+  columns: readonly (readonly [string, ColumnUse])[],
+  distinctCounts: ReadonlyMap<string, number> = new Map()
 ): string[] {
   return columns
     .toSorted(
       ([a, left], [b, right]) =>
-        compareRoles(left.role, right.role) ||
-        right.weight - left.weight ||
-        compareDistinct(nDistinct.get(a) ?? 0, nDistinct.get(b) ?? 0) ||
+        compareUses(left, right) ||
+        (distinctCounts.get(b) ?? 0) - (distinctCounts.get(a) ?? 0) ||
         (a < b ? -1 : Number(a > b))
     )
     .map(([column]) => column);
@@ -259,18 +251,21 @@ export class DatabaseTuningAdvisor extends IndexTuningBase {
     }
     // Filter out columns that appear in fewer than minColumnUsage queries or that no WHERE, JOIN, HAVING or ORDER BY
     // reads, and order the rest.
-    const keptColumns = new Map<string, [string, WorkloadColumn][]>();
+    const keptColumns = new Map<string, [string, ColumnUse][]>();
     for (const [tbl, columns] of workloadColumns(statements)) {
-      const kept = [...columns].filter(([, { role, queries }]) => queries >= this.minColumnUsage && role !== 'used');
+      const kept = [...columns].flatMap(([column, { roleWeights, weight, queries }]): [string, ColumnUse][] => {
+        const role = heaviestRole(roleWeights);
+        return queries >= this.minColumnUsage && role !== 'used' ? [[column, { role, weight }]] : [];
+      });
       if (kept.length > 0) {
         keptColumns.set(tbl, kept);
       }
     }
-    const nDistinct = await this.tiedDistinct(keptColumns);
+    const distinctCounts = await this.tiedDistinctCounts(keptColumns);
 
     const candidates: IndexCandidate[] = [];
     for (const [table, columns] of keptColumns) {
-      const colList = orderIndexColumns(columns, nDistinct.get(table));
+      const colList = orderIndexColumns(columns, distinctCounts.get(table));
       // Every combination of the columns is generated, up to maxIndexWidth wide
       const maxWidth = Math.min(this.maxIndexWidth, colList.length);
       for (let width = 1; width <= maxWidth; width += 1) {
@@ -309,30 +304,34 @@ export class DatabaseTuningAdvisor extends IndexTuningBase {
         ];
   }
 
-  /** table -> column -> `n_distinct`, for the tied columns of `tables` that pg_stats knows. */
-  private async tiedDistinct(
-    tables: ReadonlyMap<string, readonly (readonly [string, WorkloadColumn])[]>
+  /** table -> column -> distinct values, for the tied columns of `tables` that pg_stats knows. */
+  private async tiedDistinctCounts(
+    tables: ReadonlyMap<string, readonly (readonly [string, ColumnUse])[]>
   ): Promise<Map<string, Map<string, number>>> {
-    const found = new Map<string, Map<string, number>>();
+    const counts = new Map<string, Map<string, number>>();
     const tied = [...tables].flatMap(([key, columns]) => tiedColumns(columns).map((column) => [key, column] as const));
-    const pairs = tied.length === 0 ? undefined : await this.columnPairs(tied);
+    const pairs = await this.columnPairs(tied);
     if (!pairs) {
-      return found;
+      return counts;
     }
     // A table with children also has a row that counts theirs. Its own row comes last and is kept, because an index on
-    // it holds only its own rows; a partitioned table has only the other.
+    // it holds only its own rows, which are also those reltuples counts; a partitioned table has only the other.
     const query = `
-            SELECT p.table_key, p.column_name, s.n_distinct${FROM_COLUMN_PAIRS}
+            SELECT p.table_key, p.column_name, s.n_distinct, c.reltuples${FROM_COLUMN_PAIRS}
+            JOIN pg_catalog.pg_namespace n ON n.nspname = p.schema_name
+            JOIN pg_catalog.pg_class c ON c.relnamespace = n.oid AND c.relname = p.relname
             JOIN pg_catalog.pg_stats s
               ON s.schemaname = p.schema_name AND s.tablename = p.relname AND s.attname = p.column_name
             ORDER BY s.inherited DESC
         `;
     for (const row of await SafeSqlDriver.executeParamQuery(this.sqlDriver, query, pairs)) {
       const key = cell.text(row, 'table_key');
-      const columns = found.get(key) ?? new Map<string, number>();
-      found.set(key, columns.set(cell.text(row, 'column_name'), cell.numeric(row, 'n_distinct')));
+      const nDistinct = cell.numeric(row, 'n_distinct');
+      // A negative figure is a fraction of the rows.
+      const count = nDistinct < 0 ? -nDistinct * cell.numeric(row, 'reltuples') : nDistinct;
+      counts.set(key, (counts.get(key) ?? new Map<string, number>()).set(cell.text(row, 'column_name'), count));
     }
-    return found;
+    return counts;
   }
 
   /**

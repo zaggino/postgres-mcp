@@ -1377,6 +1377,33 @@ describeWithPostgres('database tuning advisor', (postgres) => {
     }
   });
 
+  test('orders tied columns of a table with children by the distinct values of its own rows', async () => {
+    // Of its own 1000 rows a_code has 10 values and b_code 500; with the child, a_code has more.
+    await queryRows(
+      sqlDriver,
+      `DROP TABLE IF EXISTS dta_parent CASCADE;
+       CREATE TABLE dta_parent (a_code integer, b_code integer);
+       CREATE TABLE dta_child () INHERITS (dta_parent);
+       INSERT INTO dta_parent SELECT i % 10, i % 500 FROM generate_series(1, 1000) AS i;
+       INSERT INTO dta_child SELECT i, 1 FROM generate_series(1, 20000) AS i;
+       ANALYZE dta_parent`
+    );
+    try {
+      const query = 'SELECT * FROM dta_parent WHERE a_code = 1 AND b_code = 2';
+      const stmt = AstNode.from((await parseSql(query)).stmts[0]?.stmt);
+      if (!stmt) {
+        throw new Error(`Cannot parse: ${query}`);
+      }
+      for (const driver of [sqlDriver, restrictedDriver(sqlDriver)]) {
+        const candidates = await new DatabaseTuningAdvisor(driver).generateCandidates([{ query, stmt, weight: 1 }]);
+
+        expect(candidates.map(({ index }) => index.columns)).toContainEqual(['b_code', 'a_code']);
+      }
+    } finally {
+      await queryRows(sqlDriver, 'DROP TABLE IF EXISTS dta_parent CASCADE');
+    }
+  });
+
   test('recommends indexes for a role without USAGE on another schema that has indexes', async () => {
     await queryRows(
       sqlDriver,

@@ -32,6 +32,8 @@ export type ParameterUseKind =
   | 'unit'
   /** The time zone of `AT TIME ZONE`. */
   | 'zone'
+  /** The text `to_number` or `pg_size_bytes` reads a number from, or the format it is read by. */
+  | 'numeral'
   /** The list of an `ANY` or `ALL`, or an array operand. */
   | 'array'
   /** The `text[]` of a jsonb path or key operator. */
@@ -339,7 +341,7 @@ export class ParameterUses {
     }
   }
 
-  /** The arguments of a built-in call whose use the function says: a field, a time zone or the time it converts. */
+  /** The arguments of a built-in call whose use the function says: a field, a time zone, the time it converts or a number. */
   private fieldArguments(call: AstNode, level: Level): void {
     const name = builtInName(call);
     const args = call.nodes('args');
@@ -349,6 +351,8 @@ export class ParameterUses {
       // `x AT LOCAL` is `timezone(x)`, whose only argument is no zone.
       this.record({ node: args[0], use: 'zone' }, level);
       this.record({ node: args[1], use: 'instant' }, level);
+    } else if (name === 'to_number' || name === 'pg_size_bytes') {
+      this.recordAll(args, 'numeral', level);
     }
   }
 

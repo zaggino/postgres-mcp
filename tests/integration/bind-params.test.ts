@@ -21,6 +21,7 @@ const TYPES: readonly (readonly [string, string])[] = [
     .flatMap((line) => line.split(' '))
     .map((type) => [type, type] as const),
   ['enum', 'bind_mood'],
+  ['enum_named_line', 'public.line'],
   ['domain', 'bind_quantity'],
   ['int4_array', 'int4[]'],
   ['char_1', 'char(1)'],
@@ -47,6 +48,16 @@ const SHAPES: readonly string[] = [
   "to_tsvector($1, note) @@ to_tsquery('a')",
   'jsonb_path_exists(doc, $1)',
   "decode($1, 'hex') = decode(note, 'hex')",
+  'n > to_number($1, $2)',
+  "n > to_number($1, '999')",
+  'n > pg_size_bytes($1)',
+  "regexp_replace(note, $1, $2, $3) <> ''",
+  "network('10.1.2.3/8') << $1",
+  "string_to_array(note, ',') <@ $1",
+  '$1 = ANY (ARRAY(SELECT max(day) FROM bind_shapes))',
+  "age(created) + $1 > '1 day'::interval",
+  `n > (SELECT max(total) FROM (SELECT sum(n) OVER (ORDER BY age(created) RANGE BETWEEN $1 PRECEDING AND CURRENT ROW)
+    AS total FROM bind_shapes) AS totals)`,
   'note LIKE $1 AND $2 = (SELECT max(day) FROM bind_shapes)',
 ];
 
@@ -100,7 +111,7 @@ const DROP = `DROP TABLE IF EXISTS bind_types, bind_shapes;
   ${TYPES.map(([name]) => `DROP FUNCTION IF EXISTS f_${name};`).join('\n')}
   DROP DOMAIN IF EXISTS bind_quantity;
   DROP DOMAIN IF EXISTS bind_amount;
-  DROP TYPE IF EXISTS bind_mood`;
+  DROP TYPE IF EXISTS bind_mood, public.line`;
 
 describeWithPostgres('binding parameters', ({ connectionString }) => {
   let sqlDriver: SqlDriver;
@@ -111,10 +122,13 @@ describeWithPostgres('binding parameters', ({ connectionString }) => {
       sqlDriver,
       `${DROP};
        CREATE TYPE bind_mood AS ENUM ('happy', 'sad');
+       CREATE TYPE public.line AS ENUM ('dashed', 'solid');
        CREATE DOMAIN bind_amount AS integer CHECK (VALUE >= 0);
        CREATE DOMAIN bind_quantity AS bind_amount;
        CREATE TABLE bind_types (${TYPES.map(([name, type]) => `c_${name} ${type}`).join(', ')});
        CREATE TABLE bind_shapes (note text, n numeric, created timestamp, day date, doc jsonb);
+       INSERT INTO bind_shapes SELECT 'a', i, now(), now(), '{}' FROM generate_series(1, 100) AS i;
+       ANALYZE bind_shapes;
        ${TYPES.map(([name, type]) => `CREATE FUNCTION f_${name}(x ${type}) RETURNS ${type} LANGUAGE sql AS 'SELECT $1';`).join('\n')}`
     );
   });

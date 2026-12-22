@@ -443,6 +443,8 @@ const USE_VALUES: Readonly<Record<ParameterUseKind, UseRule>> = {
   escape: ownValue(() => "'!'"),
   unit: ownValue(() => "'day'"),
   zone: ownValue(() => "'UTC'"),
+  // Also a format that reads itself.
+  numeral: underCast(() => "'99'"),
   // Postgres reads a quoted number as text and as a number.
   other: typed(underCast(() => QUOTED_SAMPLE_NUMBER)),
 };
@@ -470,11 +472,6 @@ export function needsInferredType({ use, cast }: ParameterUse, profile: ColumnPr
  */
 function inferredText(type: ColumnProfile, use: ParameterUseKind): string | undefined {
   const { cast, elementType, firstLabel, kind, typeName } = type;
-  // An extension type can share the name of a built-in one and reject its constant.
-  const isUnknown = cast === undefined && kind === 'other' && firstLabel === null && elementType === null;
-  if (isUnknown || typeName === 'bit') {
-    return undefined;
-  }
   // The bounds of a BETWEEN need constants that differ.
   if (use !== 'lower' && use !== 'upper') {
     if (kind === 'text') {
@@ -485,7 +482,15 @@ function inferredText(type: ColumnProfile, use: ParameterUseKind): string | unde
       return '1';
     }
   }
-  return INFERRED_CONSTANTS.get(typeName) ?? columnText(type, isComparisonUse(use) ? use : 'equality');
+  // Only a `pg_catalog` type has a cast, and an enum or an extension type can share the name of a built-in one.
+  if (cast === undefined && firstLabel === null && elementType === null && kind === 'other') {
+    return undefined;
+  }
+  if (cast !== undefined && typeName === 'bit') {
+    return undefined;
+  }
+  const constant = cast === undefined ? undefined : INFERRED_CONSTANTS.get(typeName);
+  return constant ?? columnText(type, isComparisonUse(use) ? use : 'equality');
 }
 
 /**

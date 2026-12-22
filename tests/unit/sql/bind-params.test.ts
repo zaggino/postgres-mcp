@@ -884,6 +884,18 @@ test.each([
   await expect(bindParams(executor).replaceParameters('SELECT lower($1)')).resolves.toBe("SELECT lower('44')");
 });
 
+test('when Postgres refuses the lookup of an inferred type, the value is guessed', async () => {
+  const executor = catalogExecutor(
+    {},
+    () => {
+      throw databaseError('permission denied for table pg_type', '42501');
+    },
+    { parameterTypes: () => Promise.resolve([25]) }
+  );
+
+  await expect(bindParams(executor).replaceParameters('SELECT lower($1)')).resolves.toBe("SELECT lower('44')");
+});
+
 const INTERRUPTIONS: readonly (readonly [string, Error])[] = [
   ['a cancellation', new QueryCancelledError()],
   ['a timeout', new QueryTimeoutError(30)],

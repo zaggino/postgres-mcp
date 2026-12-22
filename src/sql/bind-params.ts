@@ -9,7 +9,7 @@ import type { ParameterUse } from './parameter-uses.ts';
 import type { ParseTree } from './pg-ast.ts';
 import { AstNode, parseSql, SqlParseError } from './pg-ast.ts';
 import type { SqlExecutor } from './safe-sql.ts';
-import { CallRefusedError, isStatementRejection } from './sql-driver.ts';
+import { isRefusal } from './sql-driver.ts';
 
 const HAS_PARAM_PATTERN = /\$\d+/u;
 const PARAM_AT_START_PATTERN = /^\$\d+/u;
@@ -105,9 +105,7 @@ export class SqlBindParams {
     try {
       types = await this.sqlDriver.parameterTypes(text);
     } catch (error) {
-      const isAboutQuery =
-        isStatementRejection(error) || error instanceof CallRefusedError || error instanceof SqlParseError;
-      if (!isAboutQuery) {
+      if (!isRefusal(error) && !(error instanceof SqlParseError)) {
         throw error;
       }
       log('WARNING', `Guessing parameter values, as their types cannot be inferred: ${errorMessage(error)}`);

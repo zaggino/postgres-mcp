@@ -144,6 +144,11 @@ export class CallRefusedError extends Error {
   }
 }
 
+/** Whether Postgres or restricted mode refused the statement because of what it says, and no interruption ended it. */
+export function isRefusal(error: unknown): boolean {
+  return error instanceof CallRefusedError || isStatementRejection(error);
+}
+
 /** Raised when Postgres aborted the statement for exceeding statement_timeout. */
 export class QueryTimeoutError extends Error {
   readonly seconds: number;

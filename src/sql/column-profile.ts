@@ -8,7 +8,7 @@ import { columnKind } from './pg-types.ts';
 import type { SqlExecutor } from './safe-sql.ts';
 import { SafeSqlDriver } from './safe-sql.ts';
 import type { Row } from './sql-driver.ts';
-import { CallRefusedError, isStatementRejection } from './sql-driver.ts';
+import { isRefusal } from './sql-driver.ts';
 import { parseArrayLiteral } from './type-parsers.ts';
 
 /**
@@ -194,7 +194,7 @@ export class ColumnProfiles {
       ]);
       return row ? toColumnProfile(row) : null;
     } catch (error) {
-      if (!isStatementRejection(error) && !(error instanceof CallRefusedError)) {
+      if (!isRefusal(error)) {
         throw error;
       }
       log('WARNING', `Error getting the type with oid ${oid}: ${errorMessage(error)}`);

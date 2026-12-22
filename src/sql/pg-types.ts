@@ -67,7 +67,7 @@ export function differsByInterval(typeName: string): boolean {
   return kind === 'temporal' || kind === 'timeOfDay' || kind === 'interval';
 }
 
-/** The name `pg_type` has for the type a cast names, where an array type ends in `[]`. */
-export function catalogTypeName(castType: string): string {
-  return castType.endsWith('[]') ? `_${castType.slice(0, -2)}` : castType;
+/** The name `pg_type` has for a type, given by its element type's name when it is an array. */
+export function catalogTypeName(type: string, isArray: boolean): string {
+  return isArray ? `_${type}` : type;
 }

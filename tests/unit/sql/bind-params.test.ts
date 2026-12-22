@@ -230,13 +230,11 @@ test('a statement outside a SELECT gets values guessed from the column names', a
   );
 });
 
-test('a quoted column name is bound from its statistics', async () => {
-  const bind = bindParams(
-    columnStatsDriver({ t: ['a+b'] }, { 't.a+b': { ...NO_VALUES, ...TEXT, common_vals: '{x}', common_freqs: [0.5] } })
-  );
+test('a parameter beside its column inside COALESCE is bound from the statistics of that column', async () => {
+  const bind = bindParams(statsDriver({ ...TEXT, common_vals: '{open}', common_freqs: [0.5], histogram_bounds: null }));
 
-  await expect(bind.replaceParameters('SELECT 1 FROM t WHERE "a+b" = $1')).resolves.toBe(
-    `SELECT 1 FROM t WHERE "a+b" = 'x'::"pg_catalog"."text"`
+  await expect(bind.replaceParameters('SELECT 1 FROM t WHERE name = COALESCE($1, name)')).resolves.toBe(
+    `SELECT 1 FROM t WHERE name = COALESCE('open'::"pg_catalog"."text", name)`
   );
 });
 
@@ -477,7 +475,14 @@ test.each([
     "DELETE FROM t WHERE candidate_id = '44'",
   ],
   ['an inserted value', 'INSERT INTO t (a) VALUES ($1)', "INSERT INTO t (a) VALUES ('44')"],
+  ['a date named in one word', 'DELETE FROM t WHERE orderdate = $1', "DELETE FROM t WHERE orderdate = '2023-01-01'"],
+  [
+    'a date named by its _on suffix',
+    'DELETE FROM t WHERE shipped_on = $1',
+    "DELETE FROM t WHERE shipped_on = '2023-01-01'",
+  ],
   ['a span taken from the current time', 'SELECT now() - $1', "SELECT now() - '1 day'::interval"],
+  ['a span taken from an interval', "SELECT interval '3 days' - $1", "SELECT interval '3 days' - '1 day'::interval"],
   [
     'a number beside a cast column in a BETWEEN',
     'SELECT 1 FROM t WHERE c::int BETWEEN $1 AND $2',
@@ -513,6 +518,7 @@ test.each([
   ],
   ['a parameter beside a column in COALESCE', 'SELECT COALESCE($1, c) FROM t', 'SELECT COALESCE(NULL, c) FROM t'],
   ['the field of date_trunc', 'SELECT date_trunc($1, now())', "SELECT date_trunc('day', now())"],
+  ['a cast field of date_trunc', 'SELECT date_trunc($1::text, now())', "SELECT date_trunc('day'::text, now())"],
   ['a time zone', 'SELECT c AT TIME ZONE $1 FROM t', "SELECT c AT TIME ZONE 'UTC' FROM t"],
   ['LIMIT and OFFSET', 'SELECT 1 LIMIT $1 OFFSET $2', 'SELECT 1 LIMIT 100 OFFSET 0'],
   ['ANY without a column', 'SELECT 1 WHERE 1 = ANY($1)', "SELECT 1 WHERE 1 = ANY('{}')"],
@@ -544,6 +550,15 @@ test('a parameter compared with the elements of an array column gets a value of 
 
   await expect(bind.replaceParameters('SELECT 1 FROM t WHERE $1 = ANY(tags)')).resolves.toBe(
     `SELECT 1 FROM t WHERE '44'::"pg_catalog"."int4" = ANY(tags)`
+  );
+});
+
+test('an element of an array of a type outside pg_catalog is a NULL without a cast', async () => {
+  const moods = { ...NO_VALUES, ...typeRow('_mood', 'public') };
+  const bind = bindParams(columnStatsDriver({ t: ['moods'] }, { 't.moods': moods }));
+
+  await expect(bind.replaceParameters('SELECT 1 FROM t WHERE $1 = ANY(moods)')).resolves.toBe(
+    'SELECT 1 FROM t WHERE NULL = ANY(moods)'
   );
 });
 
@@ -640,4 +655,22 @@ test('the RANGE frame offset over an integer column is bound to a number', async
   await expect(bind.replaceParameters('SELECT count(*) OVER (ORDER BY n RANGE $1 PRECEDING) FROM t')).resolves.toBe(
     'SELECT count(*) OVER (ORDER BY n RANGE 44 PRECEDING) FROM t'
   );
+});
+
+test('a cast to a type with no constant takes a value of the compared column that it accepts', async () => {
+  const emb = { ...NO_VALUES, ...typeRow('vector', 'public'), common_vals: '{"[1,2]"}', common_freqs: [0.5] };
+  const bind = bindParams(columnStatsDriver({ t: ['emb'] }, { 't.emb': emb }));
+
+  await expect(bind.replaceParameters('SELECT 1 FROM t WHERE emb <-> $1::vector < 1')).resolves.toBe(
+    "SELECT 1 FROM t WHERE emb <-> '[1,2]'::vector < 1"
+  );
+});
+
+test('a cast element of an array column is not bound to the whole array of a common value', async () => {
+  const tags = statsRow('_text', { common_vals: '{"{a,b}"}', common_freqs: [0.5] });
+  const bind = bindParams(columnStatsDriver({ t: ['tags'] }, { 't.tags': tags }));
+
+  await expect(
+    bind.replaceParameters('SELECT 1 FROM t WHERE $1::text = ANY(tags) OR tags @> ARRAY[$2]::text[]')
+  ).resolves.toBe("SELECT 1 FROM t WHERE 'sample_value'::text = ANY(tags) OR tags @> ARRAY['sample_value']::text[]");
 });

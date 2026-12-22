@@ -1,4 +1,5 @@
 import type { ColumnProfile } from './column-profile.ts';
+import type { SqlType } from './expressions.ts';
 import { identifier, literal } from './literal.ts';
 import type { ComparisonUse, ParameterUseKind, ParameterUse } from './parameter-uses.ts';
 import { isComparisonUse } from './parameter-uses.ts';
@@ -72,6 +73,11 @@ const KIND_DEFAULTS: Readonly<Record<Exclude<ColumnKind, 'other'>, Readonly<Reco
 /** The unquoted text of a constant the type accepts, or undefined for a type that has no safe one (an array type included). */
 function constantOf(kind: ColumnKind, typeName: string, use: ComparisonUse): string | undefined {
   return kind === 'other' ? OTHER_CONSTANTS.get(typeName) : KIND_DEFAULTS[kind][use];
+}
+
+/** The constant of a type named by a cast; an array type has no safe one. */
+function typeConstant({ type, isArray }: SqlType, use: ComparisonUse): string | undefined {
+  return isArray ? undefined : constantOf(columnKind(type), type, use);
 }
 
 /** A small +/- adjustment (5%, 1 around zero) around the most common value, by the column's type; never out of range. */
@@ -172,9 +178,9 @@ function columnText(profile: ColumnProfile, use: ComparisonUse): string | undefi
   return statisticsText(profile, use) ?? constant;
 }
 
-/** Whether a value of the column's type can be written under a cast to `castType`, which ends in `[]` for an array. */
-function accepts(castType: string, profile: ColumnProfile, text: string | undefined): boolean {
-  const typeName = catalogTypeName(castType);
+/** Whether a value of the column's type can be written under a cast to `type`. */
+function accepts({ type, isArray }: SqlType, profile: ColumnProfile, text: string | undefined): boolean {
+  const typeName = catalogTypeName(type, isArray);
   const kind = columnKind(typeName);
   const compatible = typeName === profile.typeName || kind === 'text' || (kind !== 'other' && kind === profile.kind);
   if (!compatible || kind !== 'integer') {
@@ -190,28 +196,35 @@ function accepts(castType: string, profile: ColumnProfile, text: string | undefi
 }
 
 /**
- * The unquoted value to write under a cast to `type`: the column's when the cast can take it, else the type's constant,
- * else undefined.
+ * The unquoted value to write under a cast to `type`, or undefined for none. A comparison takes the column's value when
+ * the cast accepts it, else the type's constant. Any other use says less about the column, so the constant goes first,
+ * then a column value the cast accepts.
  */
-function textFor(type: string, use: ComparisonUse, profile: ColumnProfile | null): string | undefined {
-  const text = profile ? columnText(profile, use) : undefined;
-  if (profile && accepts(type, profile, text)) {
-    return text;
+function castText(type: SqlType, use: ParameterUseKind, profile: ColumnProfile | null): string | undefined {
+  // The bounds of a BETWEEN need constants that differ; every other use, `range` included, takes the equality one.
+  const constant = typeConstant(type, use === 'lower' || use === 'upper' ? use : 'equality');
+  if (!isComparisonUse(use) && use !== 'element') {
+    const sample = profile ? sampleOf(profile) : undefined;
+    return constant ?? (profile && accepts(type, profile, sample) ? sample : undefined);
   }
-  // Only the two bounds of a BETWEEN need constants that differ.
-  return constantOf(columnKind(type), type, use === 'range' ? 'equality' : use);
+  // The value of an array column is a whole array, not one of its elements.
+  if (!profile || (use === 'element' && profile.elementType !== null)) {
+    return constant;
+  }
+  const text = columnText(profile, use === 'element' ? 'equality' : use);
+  return accepts(type, profile, text) ? text : constant;
 }
 
-/** A value for a parameter under a cast, which types it, a NULL included. */
-function castValue(type: string, use: ComparisonUse, profile: ColumnProfile | null): string {
-  const text = textFor(type, use, profile);
+/** A value for a parameter under a `::` cast, which types it, a NULL included. */
+function castValue(type: SqlType, use: ParameterUseKind, profile: ColumnProfile | null): string {
+  const text = castText(type, use, profile);
   return text === undefined ? 'NULL' : literal(text);
 }
 
 /** An array of one value of the column's type, to compare the column with. */
 function arrayValue(profile: ColumnProfile, { cast }: ParameterUse): string {
-  if (cast?.type.endsWith('[]')) {
-    return `ARRAY[${castValue(cast.type.slice(0, -2), 'equality', profile)}]`;
+  if (cast?.isArray) {
+    return `ARRAY[${castValue({ type: cast.type, isArray: false }, 'equality', profile)}]`;
   }
   if (profile.cast !== undefined) {
     return `ARRAY[${columnLiteral(columnText(profile, 'equality'), profile)}]${profile.cast}[]`;
@@ -226,7 +239,7 @@ function elementValue({ typeName, elementType, cast }: ColumnProfile): string {
   const element = elementType ?? typeName;
   // `ARRAY['41']` is a text[], so the element needs its own cast; a type outside `pg_catalog` gets none.
   const elementCast = cast === undefined ? '' : `::${identifier('pg_catalog', element).toSql()}`;
-  return `${castValue(element, 'equality', null)}${elementCast}`;
+  return `${castValue({ type: element, isArray: false }, 'equality', null)}${elementCast}`;
 }
 
 const NUMBER_WORDS: readonly string[] = [
@@ -285,22 +298,13 @@ function guessedValue(columnName: string | undefined, use: ComparisonUse): strin
   return use === 'upper' ? "'100'" : QUOTED_SAMPLE_NUMBER;
 }
 
-/** The value for one use of a parameter. */
-type UseValue = (parameter: ParameterUse, profile: ColumnProfile | null) => string;
-
-/** A use where a cast in the text describes the parameter fully, so `value` serves the uncast one only. */
-function uncast(value: (profile: ColumnProfile | null) => string): UseValue {
-  return ({ cast }, profile) => (cast ? castValue(cast.type, 'equality', null) : value(profile));
-}
+/** The value for one use of a parameter that no cast decides. */
+type UseValue = (profile: ColumnProfile | null, parameter: ParameterUse) => string;
 
 /** A use that compares the parameter with a column, or bounds it. */
 function compared(use: ComparisonUse): UseValue {
-  return ({ column, cast }, profile) => {
-    if (cast) {
-      return castValue(cast.type, use, profile);
-    }
-    return profile ? columnLiteral(columnText(profile, use), profile) : guessedValue(column?.name, use);
-  };
+  return (profile, { column }) =>
+    profile ? columnLiteral(columnText(profile, use), profile) : guessedValue(column?.name, use);
 }
 
 const USE_VALUES: Readonly<Record<ParameterUseKind, UseValue>> = {
@@ -310,55 +314,54 @@ const USE_VALUES: Readonly<Record<ParameterUseKind, UseValue>> = {
   upper: compared('upper'),
   limit: () => '100',
   offset: () => '0',
-  element: ({ cast }, profile) => {
-    if (cast) {
-      return castValue(cast.type, 'equality', profile);
-    }
-    return profile ? elementValue(profile) : QUOTED_SAMPLE_NUMBER;
-  },
-  array: (parameter, profile) => (profile ? arrayValue(profile, parameter) : "'{}'"),
+  element: (profile) => (profile ? elementValue(profile) : QUOTED_SAMPLE_NUMBER),
+  array: (profile, parameter) => (profile ? arrayValue(profile, parameter) : "'{}'"),
+  path: () => "'{}'",
   pattern: () => SAMPLE_PATTERN,
-  // The column is the other operand, so a cast on the parameter says more about its type.
   // A date takes a number of days, which keeps it a date.
-  shift: uncast((profile) =>
-    profile && profile.typeName !== 'date' && differsByInterval(profile.typeName) ? SAMPLE_INTERVAL : SAMPLE_NUMBER
-  ),
+  shift: (profile) =>
+    profile && profile.typeName !== 'date' && differsByInterval(profile.typeName) ? SAMPLE_INTERVAL : SAMPLE_NUMBER,
   // Postgres has no integer offset for a date frame.
-  distance: uncast((profile) => (profile && differsByInterval(profile.typeName) ? SAMPLE_INTERVAL : SAMPLE_NUMBER)),
-  instant: uncast(() => `${literal(SAMPLE_DATE)}::timestamp`),
-  duration: uncast(() => SAMPLE_INTERVAL),
-  number: uncast(() => SAMPLE_NUMBER),
+  distance: (profile) => (profile && differsByInterval(profile.typeName) ? SAMPLE_INTERVAL : SAMPLE_NUMBER),
+  instant: () => `${literal(SAMPLE_DATE)}::timestamp`,
+  duration: () => SAMPLE_INTERVAL,
+  number: () => SAMPLE_NUMBER,
   // Quoted, so Postgres reads it as the type of the other operand.
-  modulo: uncast(() => QUOTED_SAMPLE_NUMBER),
+  modulo: () => QUOTED_SAMPLE_NUMBER,
   // Postgres gives a NULL the type of the sibling branch.
-  untyped: uncast(() => 'NULL'),
-  condition: uncast(() => 'true'),
+  untyped: () => 'NULL',
+  condition: () => 'true',
   // Postgres rejects a bare string as a sort or group item.
-  key: uncast(() => `${literal(SAMPLE_TEXT)}::text`),
-  escape: uncast(() => "'!'"),
-  unit: uncast(() => "'day'"),
-  zone: uncast(() => "'UTC'"),
+  key: () => `${literal(SAMPLE_TEXT)}::text`,
+  escape: () => "'!'",
+  unit: () => "'day'",
+  zone: () => "'UTC'",
   // Postgres reads a quoted number as text and as a number.
-  other: uncast(() => QUOTED_SAMPLE_NUMBER),
+  other: () => QUOTED_SAMPLE_NUMBER,
 };
 
-/** The unquoted value of a typed literal, which takes a value of the column only when its type accepts one. */
-function typedLiteralText(type: string, use: ParameterUseKind, profile: ColumnProfile | null): string | undefined {
-  if (isComparisonUse(use)) {
-    return textFor(type, use, profile);
-  }
-  const sample = profile ? sampleOf(profile) : undefined;
-  return (
-    constantOf(columnKind(type), type, 'equality') ?? (profile && accepts(type, profile, sample) ? sample : undefined)
-  );
-}
+/** The uses whose value does not follow from a cast on the parameter alone. */
+const OWN_VALUE_USES: ReadonlySet<ParameterUseKind> = new Set([
+  'limit',
+  'offset',
+  'pattern',
+  'array',
+  'path',
+  'unit',
+  'zone',
+  'escape',
+]);
 
 /** The SQL to write in place of a parameter; `profile` is null when the column or its type is unknown. */
 export function parameterValue(parameter: ParameterUse, profile: ColumnProfile | null): string {
   const { use, cast } = parameter;
   // `type '...'` takes a string constant only, so neither a `::` cast nor NULL can go there.
   if (cast?.literal) {
-    return literal(typedLiteralText(cast.type, use, profile) ?? SAMPLE_TEXT);
+    return literal(castText(cast, use, profile) ?? SAMPLE_TEXT);
   }
-  return USE_VALUES[use](parameter, profile);
+  // A cast on the parameter says more about its type than the other operand does.
+  if (cast && !OWN_VALUE_USES.has(use)) {
+    return castValue(cast, use, profile);
+  }
+  return USE_VALUES[use](profile, parameter);
 }

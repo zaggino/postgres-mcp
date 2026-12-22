@@ -1,7 +1,8 @@
 import type { JsonObject } from '../json.ts';
 import type { CandidateScope, ColumnReference } from './catalog-columns.ts';
 import { writtenTableName } from './catalog-columns.ts';
-import { columnIn } from './expressions.ts';
+import type { SqlType } from './expressions.ts';
+import { columnIn, typeOf } from './expressions.ts';
 import type { AstNode } from './pg-ast.ts';
 
 /** A FROM subquery or CTE: the query behind it and where that is written. */
@@ -51,6 +52,12 @@ export interface Level {
 export interface ComparedColumn {
   readonly name: string;
   readonly references: readonly ColumnReference[];
+  /** Set when a derived table or CTE computes the column from no source column, with the type when its syntax says it. */
+  readonly computed?: Computed;
+}
+
+interface Computed {
+  readonly type: SqlType | undefined;
 }
 
 function derivedFrom(select: AstNode | undefined, level: Level, columns: readonly string[]): Derived | undefined {
@@ -258,16 +265,20 @@ function fieldNames(node: AstNode): string[] {
   return node.nodes('fields').map((field) => (field.is('String') ? (field.string('sval') ?? '') : '*'));
 }
 
-/**
- * The output columns already followed in each query, for one compared column. A recursive CTE reads itself, and a chain
- * of CTEs that each read the previous one twice would otherwise be followed an exponential number of times.
- */
-type Seen = Map<JsonObject, Set<string>>;
+/** What following one compared column has found. */
+interface Trail {
+  /**
+   * The output columns already followed in each query. A recursive CTE reads itself, and a chain of CTEs that each read
+   * the previous one twice would otherwise be followed an exponential number of times.
+   */
+  readonly seen: Map<JsonObject, Set<string>>;
+  computed?: Computed;
+}
 
 /** Every reference that can place a column: the one to a table first, then those the derived tables lead to. */
-function referencesTo(qualifier: readonly string[], name: string, level: Level, seen: Seen): ColumnReference[] {
+function referencesTo(qualifier: readonly string[], name: string, level: Level, trail: Trail): ColumnReference[] {
   const { reference, sources } = lookup(qualifier, name, level);
-  return [...(reference ? [reference] : []), ...sources.flatMap((source) => followed(source, name, seen))];
+  return [...(reference ? [reference] : []), ...sources.flatMap((source) => followed(source, name, trail))];
 }
 
 /** Whether a select-list expression is a star: `*`, `t.*` or `(expr).*`. */
@@ -294,15 +305,15 @@ export function targetAt(targets: readonly AstNode[], index: number | undefined)
  * The references behind the output column `name` of a derived table. A star stands for the FROM of its query, and a set
  * operation takes its column names from its leftmost arm. An expression leads to the column `columnIn` finds in it.
  */
-function followed({ select, level, columns }: Derived, name: string, seen: Seen): ColumnReference[] {
+function followed({ select, level, columns }: Derived, name: string, trail: Trail): ColumnReference[] {
   // Column aliases differ between the references to one CTE, so they are part of what was followed.
   const key = JSON.stringify([name, columns]);
-  const done = seen.get(select.fields) ?? new Set();
+  const done = trail.seen.get(select.fields) ?? new Set();
   if (done.has(key)) {
     return [];
   }
   done.add(key);
-  seen.set(select.fields, done);
+  trail.seen.set(select.fields, done);
   let arm = select;
   let outer = level;
   for (let left = arm.node('larg'); left; left = left.node('larg')) {
@@ -314,11 +325,14 @@ function followed({ select, level, columns }: Derived, name: string, seen: Seen)
     // A composite star, `(expr).*`, is no column.
     const column = columnIn(value);
     if (!column) {
+      if (value && !isStar(value)) {
+        trail.computed ??= { type: typeOf(value) };
+      }
       return [];
     }
     const names = fieldNames(column);
     const last = names.at(-1);
-    return referencesTo(names.slice(0, -1), last === undefined || last === '*' ? name : last, inner, seen);
+    return referencesTo(names.slice(0, -1), last === undefined || last === '*' ? name : last, inner, trail);
   };
   const targets = arm.nodes('targetList');
   const renamed = columns.indexOf(name);
@@ -358,7 +372,8 @@ export function comparedColumnAt(node: AstNode, level: Level): ComparedColumn | 
   if (!column) {
     return undefined;
   }
-  const references = referencesTo(column.qualifier, column.name, level, new Map());
+  const trail: Trail = { seen: new Map() };
+  const references = referencesTo(column.qualifier, column.name, level, trail);
   const unique = new Map(references.map((reference) => [JSON.stringify(reference), reference]));
-  return { name: column.name, references: [...unique.values()] };
+  return { name: column.name, references: [...unique.values()], ...(trail.computed && { computed: trail.computed }) };
 }

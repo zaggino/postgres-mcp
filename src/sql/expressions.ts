@@ -1,8 +1,13 @@
 import type { AstNode } from './pg-ast.ts';
 
-/** A cast as written: the type it names, an array type ending in `[]`. `literal` marks the typed-literal form. */
-export interface Cast {
+/** A type: its name, or the element type's name for an array. */
+export interface SqlType {
   readonly type: string;
+  readonly isArray: boolean;
+}
+
+/** A type a value must have. `literal` marks the typed-literal form. */
+export interface Cast extends SqlType {
   readonly literal: boolean;
 }
 
@@ -15,6 +20,35 @@ const COLUMN_ARGUMENTS: ReadonlyMap<string, number> = new Map([
   ['timezone', 1],
 ]);
 
+/**
+ * The built-in functions with one result type whatever their arguments. `age` is apart: `age(xid)` is an integer.
+ */
+const RESULT_TYPES: ReadonlyMap<string, string> = new Map([
+  ['date', 'date'],
+  ['make_date', 'date'],
+  ['now', 'timestamptz'],
+  ['transaction_timestamp', 'timestamptz'],
+  ['statement_timestamp', 'timestamptz'],
+  ['clock_timestamp', 'timestamptz'],
+  ['to_timestamp', 'timestamptz'],
+  ['make_timestamp', 'timestamp'],
+  ['make_timestamptz', 'timestamptz'],
+  ['make_interval', 'interval'],
+]);
+
+/** The types of the date and time keywords, by `SQLValueFunction.op`. */
+const KEYWORD_TYPES: ReadonlyMap<string, string> = new Map([
+  ['SVFOP_CURRENT_DATE', 'date'],
+  ['SVFOP_CURRENT_TIME', 'timetz'],
+  ['SVFOP_CURRENT_TIME_N', 'timetz'],
+  ['SVFOP_CURRENT_TIMESTAMP', 'timestamptz'],
+  ['SVFOP_CURRENT_TIMESTAMP_N', 'timestamptz'],
+  ['SVFOP_LOCALTIME', 'time'],
+  ['SVFOP_LOCALTIME_N', 'time'],
+  ['SVFOP_LOCALTIMESTAMP', 'timestamp'],
+  ['SVFOP_LOCALTIMESTAMP_N', 'timestamp'],
+]);
+
 /** The type a TypeCast names. */
 export function castOf(node: AstNode): Cast | undefined {
   const typeName = node.node('typeName');
@@ -22,9 +56,9 @@ export function castOf(node: AstNode): Cast | undefined {
   if (!typeName || element === undefined) {
     return undefined;
   }
-  const type = typeName.nodes('arrayBounds').length > 0 ? `${element}[]` : element;
+  const isArray = typeName.nodes('arrayBounds').length > 0;
   // The typed-literal form is the only cast the parser gives no location.
-  return { type, literal: node.number('location') === -1 };
+  return { type: element, isArray, literal: node.number('location') === -1 };
 }
 
 /** The name of a called function, when it is unqualified or in `pg_catalog`. */
@@ -42,8 +76,63 @@ export function resultsOf(node: AstNode): readonly AstNode[] | undefined {
   return node.is('CoalesceExpr') || node.is('MinMaxExpr') ? node.nodes('args') : undefined;
 }
 
+function scalar(type: string | undefined): SqlType | undefined {
+  return type === undefined ? undefined : { type, isArray: false };
+}
+
+function callType(call: AstNode): SqlType | undefined {
+  const name = builtInName(call) ?? '';
+  const args = call.nodes('args');
+  if (name === 'age') {
+    return args.length === 2 ? scalar('interval') : undefined;
+  }
+  if (name === 'date_trunc') {
+    const truncated = typeOf(args[1]);
+    // A date is truncated as a timestamptz.
+    return truncated?.type === 'date' && !truncated.isArray ? scalar('timestamptz') : truncated;
+  }
+  return scalar(RESULT_TYPES.get(name));
+}
+
+/** `+` and `-` with an interval on one side give the type of the other side, a date becoming a timestamp. */
+function shiftedType(node: AstNode): SqlType | undefined {
+  const operator = node.strings('name').at(-1);
+  if (node.string('kind') !== 'AEXPR_OP' || (operator !== '+' && operator !== '-')) {
+    return undefined;
+  }
+  const left = typeOf(node.node('lexpr'));
+  const right = typeOf(node.node('rexpr'));
+  if (!isIntervalType(left) && !isIntervalType(right)) {
+    return undefined;
+  }
+  const other = isIntervalType(right) ? left : right;
+  return other?.type === 'date' && !other.isArray ? scalar('timestamp') : other;
+}
+
+/** The type of an expression, when its syntax says it. */
+export function typeOf(node: AstNode | undefined): SqlType | undefined {
+  if (node?.is('TypeCast')) {
+    const cast = castOf(node);
+    return cast && { type: cast.type, isArray: cast.isArray };
+  }
+  if (node?.is('SQLValueFunction')) {
+    return scalar(KEYWORD_TYPES.get(node.string('op') ?? ''));
+  }
+  if (node?.is('FuncCall')) {
+    return callType(node);
+  }
+  if (node?.is('A_Expr')) {
+    return shiftedType(node);
+  }
+  return node?.is('CollateClause') ? typeOf(node.node('arg')) : undefined;
+}
+
+function isIntervalType(type: SqlType | undefined): boolean {
+  return type?.type === 'interval' && !type.isArray;
+}
+
 export function isInterval(node: AstNode | undefined): boolean {
-  return node?.is('TypeCast') === true && castOf(node)?.type === 'interval';
+  return isIntervalType(typeOf(node));
 }
 
 /** Whether a node is the constant NULL, which has no type of its own. */

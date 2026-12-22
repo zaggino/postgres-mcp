@@ -1,6 +1,6 @@
 import type { ColumnReference } from './catalog-columns.ts';
 import type { Cast } from './expressions.ts';
-import { builtInName, castOf, columnIn, isInterval, isNull, resultsOf } from './expressions.ts';
+import { builtInName, castOf, columnIn, isInterval, isNull, resultsOf, typeOf } from './expressions.ts';
 import type { AstNode } from './pg-ast.ts';
 import { differsByInterval } from './pg-types.ts';
 import type { ComparedColumn, Level } from './query-scope.ts';
@@ -24,12 +24,14 @@ export type ParameterUseKind =
   | 'pattern'
   /** The escape character of a pattern. */
   | 'escape'
-  /** The field name of `date_trunc` or `date_part`. */
+  /** The field name of `date_trunc`, `date_part` or `extract`. */
   | 'unit'
   /** The time zone of `AT TIME ZONE`. */
   | 'zone'
   /** The list of an `ANY` or `ALL`, or an array operand. */
   | 'array'
+  /** The `text[]` of a jsonb path or key operator. */
+  | 'path'
   /** Compared with the elements of an array. */
   | 'element'
   /** Added or subtracted. */
@@ -49,7 +51,7 @@ export type ParameterUseKind =
   | 'modulo'
   /** Takes its type from a sibling branch of a CASE, COALESCE, GREATEST or LEAST. */
   | 'untyped'
-  /** A boolean condition of its own. */
+  /** A boolean condition of its own, or the operand of `IS TRUE` and the like. */
   | 'condition'
   /** A sort, group or DISTINCT ON item. */
   | 'key'
@@ -75,8 +77,8 @@ export interface ParameterUse {
    */
   readonly column?: { readonly name: string; readonly table?: string };
   /**
-   * The type the value must have, an array type ending in `[]`: the innermost cast around the parameter, else the cast
-   * of the operand it is compared with. `literal` marks the typed-literal form (`interval $1`).
+   * The type the value must have: the innermost cast around the parameter, else the element type of the cast around its
+   * array, else the type of the operand it is compared with. `literal` marks the typed-literal form (`interval $1`).
    */
   readonly cast?: Cast;
 }
@@ -123,19 +125,8 @@ const PAIRED_KIND_USES: ReadonlyMap<string, ParameterUseKind> = new Map([
 /** The operators that read an `ARRAY[...]` operand element by element. */
 const ARRAY_OPERATORS: ReadonlySet<string> = new Set(['=', '<>', '@>', '<@', '&&']);
 
-/** The functions and keywords that give the current timestamp. */
-const INSTANT_FUNCTIONS: ReadonlySet<string> = new Set([
-  'now',
-  'transaction_timestamp',
-  'statement_timestamp',
-  'clock_timestamp',
-]);
-const INSTANT_KEYWORDS: ReadonlySet<string> = new Set([
-  'SVFOP_CURRENT_TIMESTAMP',
-  'SVFOP_CURRENT_TIMESTAMP_N',
-  'SVFOP_LOCALTIMESTAMP',
-  'SVFOP_LOCALTIMESTAMP_N',
-]);
+/** The operators whose right operand is a `text[]` of keys. */
+const PATH_OPERATORS: ReadonlySet<string> = new Set(['#>', '#>>', '#-', '?|', '?&']);
 
 /** The bit of `WindowDef.frameOptions` that marks a RANGE frame. */
 const FRAMEOPTION_RANGE = 0x00_00_02;
@@ -158,21 +149,49 @@ interface ArrayOperand {
 function arrayIn(node: AstNode | undefined): ArrayOperand | undefined {
   if (node?.is('TypeCast')) {
     const inner = arrayIn(node.node('arg'));
-    const type = castOf(node)?.type;
-    const elementCast = type?.endsWith('[]') ? { type: type.slice(0, -2), literal: false } : undefined;
+    const type = castOf(node);
+    const elementCast = type?.isArray ? { type: type.type, isArray: false, literal: false } : undefined;
     return inner && { elements: inner.elements, elementCast: inner.elementCast ?? elementCast };
   }
   return node?.is('A_ArrayExpr') ? { elements: node.nodes('elements'), elementCast: undefined } : undefined;
 }
 
-function isCurrentInstant(node: AstNode | undefined): boolean {
-  if (node?.is('SQLValueFunction')) {
-    return INSTANT_KEYWORDS.has(node.string('op') ?? '');
+/** Whether an operand is a point in time with a time of day, which a number cannot be added to. */
+function isInstant(node: AstNode | undefined): boolean {
+  const type = typeOf(node);
+  return type !== undefined && !type.isArray && (type.type === 'timestamp' || type.type === 'timestamptz');
+}
+
+/** The uses of the left and the right operand of an operator. */
+function operandUses(
+  names: readonly string[],
+  left: AstNode | undefined,
+  right: AstNode | undefined
+): readonly [ParameterUseKind, ParameterUseKind] {
+  const name = names.at(-1) ?? '';
+  const use = useOfOperator(names);
+  if (PATH_OPERATORS.has(name)) {
+    return [use, 'path'];
   }
-  if (!node?.is('FuncCall')) {
-    return false;
+  if (name !== '+' && name !== '-') {
+    return [use, use];
   }
-  return INSTANT_FUNCTIONS.has(builtInName(node) ?? '');
+  // What a column is subtracted from is a value like the column's.
+  const fromColumn = name === '-' && parameterIn(left) && right?.is('ColumnRef');
+  let leftUse: ParameterUseKind = fromColumn ? 'equality' : 'shift';
+  if (isInstant(right)) {
+    leftUse = name === '+' ? 'duration' : 'instant';
+  } else if (isInterval(right)) {
+    leftUse = 'instant';
+  }
+  let rightUse: ParameterUseKind = 'shift';
+  if (isInstant(left)) {
+    rightUse = 'duration';
+  } else if (isInterval(left)) {
+    // Only another interval can be subtracted from an interval.
+    rightUse = name === '+' ? 'instant' : 'duration';
+  }
+  return [leftUse, rightUse];
 }
 
 function isPatternWrapper(node: AstNode): boolean {
@@ -198,13 +217,13 @@ function holdsParameter(node: AstNode): boolean {
   return node.is('ParamRef') || node.children().some(holdsParameter);
 }
 
-/** The type the other operand is cast to, when that cast holds no parameter of its own. */
+/** The type of the other operand, unless it is a cast that holds a parameter of its own. */
 function operandCast(operand: AstNode | undefined): ParameterUse['cast'] {
-  if (!operand?.is('TypeCast') || holdsParameter(operand)) {
+  if (operand?.is('TypeCast') && holdsParameter(operand)) {
     return undefined;
   }
-  const cast = castOf(operand);
-  return cast && { type: cast.type, literal: false };
+  const type = typeOf(operand);
+  return type && { ...type, literal: false };
 }
 
 /** Whether no value branch has a type: each is NULL or a parameter without a cast. */
@@ -229,6 +248,8 @@ export class ParameterUses {
     this.recordAll([node.node('whereClause'), node.node('havingClause')], 'condition', level);
     if (node.is('A_Expr')) {
       this.comparison(node, level);
+    } else if (node.is('BooleanTest')) {
+      this.record(node.node('arg'), 'condition', level);
     } else if (node.is('SubLink')) {
       this.subLink(node, level);
     } else if (node.is('CaseExpr')) {
@@ -267,7 +288,7 @@ export class ParameterUses {
   private fieldArguments(call: AstNode, level: Level): void {
     const name = builtInName(call);
     const args = call.nodes('args');
-    if (name === 'date_trunc' || name === 'date_part') {
+    if (name === 'date_trunc' || name === 'date_part' || name === 'extract') {
       this.record(args[0], 'unit', level);
     } else if (name === 'timezone' && args.length === 2) {
       // `x AT LOCAL` is `timezone(x)`, whose only argument is no zone.
@@ -288,7 +309,8 @@ export class ParameterUses {
     const isRange = ((window.number('frameOptions') ?? 0) & FRAMEOPTION_RANGE) !== 0;
     const column = isRange && order.length === 1 ? order[0]?.node('node') : undefined;
     let use: ParameterUseKind = column ? 'distance' : 'number';
-    if (column?.is('TypeCast') && differsByInterval(castOf(column)?.type ?? '')) {
+    const cast = column?.is('TypeCast') ? castOf(column) : undefined;
+    if (cast && !cast.isArray && differsByInterval(cast.type)) {
       use = 'duration';
     }
     this.recordAll([window.node('startOffset'), window.node('endOffset')], use, level, column);
@@ -312,9 +334,8 @@ export class ParameterUses {
       if (array) {
         const use = useOfOperator(node.strings('name'));
         for (const element of array.elements) {
-          this.pair(left, element, level, use);
+          this.pair(left, element, level, use, use, array.elementCast);
         }
-        this.typeElements(array);
       } else {
         this.record(right, 'array', level, left);
         this.record(left, 'element', level, right);
@@ -333,49 +354,23 @@ export class ParameterUses {
     right: AstNode | undefined,
     level: Level
   ): void {
-    const name = names.at(-1) ?? '';
     const leftArray = arrayIn(left);
     const array = leftArray ?? arrayIn(right);
-    if (array && ARRAY_OPERATORS.has(name)) {
+    if (array && ARRAY_OPERATORS.has(names.at(-1) ?? '')) {
       for (const element of array.elements) {
-        this.record(element, 'element', level, leftArray ? right : left);
+        this.record(element, 'element', level, leftArray ? right : left, array.elementCast);
       }
-      this.typeElements(array);
       this.record(leftArray ? right : left, 'array', level);
       return;
     }
-    if ((name === '+' || name === '-') && isCurrentInstant(left)) {
-      this.record(right, 'duration', level);
-    } else if (name === '+' && isCurrentInstant(right)) {
-      this.record(left, 'duration', level);
-    } else if (name === '-' && isCurrentInstant(right)) {
-      this.record(left, 'instant', level);
-    } else if (name === '-' && parameterIn(left) && right?.is('ColumnRef')) {
-      // What a column is subtracted from is a value like the column's.
-      this.record(left, 'equality', level, right);
-    } else {
-      this.pair(left, right, level, useOfOperator(names));
-    }
-  }
-
-  /** An element with no cast of its own has the element type of the cast around its array. */
-  private typeElements({ elements, elementCast }: ArrayOperand): void {
-    if (!elementCast) {
-      return;
-    }
-    for (const element of elements) {
-      const parameter = parameterIn(element);
-      const found = parameter && this.found.get(parameter.location);
-      if (found && parameter.cast === undefined) {
-        this.found.set(found.location, { ...found, cast: elementCast });
-      }
-    }
+    const [leftUse, rightUse] = operandUses(names, left, right);
+    this.pair(left, right, level, leftUse, rightUse);
   }
 
   /** Records the bounds of a BETWEEN, and the value they bound when that is the parameter. */
   private between(value: AstNode | undefined, bounds: readonly AstNode[], level: Level): void {
     const [lower, upper] = bounds;
-    const typed = bounds.find((bound) => bound.is('ColumnRef')) ?? bounds.find((bound) => bound.is('TypeCast'));
+    const typed = bounds.find((bound) => columnIn(bound)) ?? bounds.find((bound) => typeOf(bound));
     this.record(value, 'range', level, typed);
     this.pair(value, lower, level, 'range', 'lower');
     this.pair(value, upper, level, 'range', 'upper');
@@ -442,13 +437,17 @@ export class ParameterUses {
     this.recordAll(nodes, allUntyped(nodes) ? alone : 'untyped', level);
   }
 
-  /** Records two compared operands, either of which may be the parameter; rows are compared by position. */
+  /**
+   * Records two compared operands, either of which may be the parameter; rows are compared by position. `elementCast` is
+   * that of the array the right operand is an element of.
+   */
   private pair(
     left: AstNode | undefined,
     right: AstNode | undefined,
     level: Level,
     use: ParameterUseKind,
-    rightUse: ParameterUseKind = use
+    rightUse: ParameterUseKind = use,
+    elementCast?: Cast
   ): void {
     if (left?.is('RowExpr') && right?.is('RowExpr')) {
       const others = right.nodes('args');
@@ -457,22 +456,26 @@ export class ParameterUses {
       }
       return;
     }
-    const useAgainst = (own: ParameterUseKind, other: AstNode | undefined): ParameterUseKind =>
-      own === 'shift' && isInterval(other) ? 'instant' : own;
-    this.side(left, useAgainst(use, right), level, right);
-    this.side(right, useAgainst(rightUse, left), level, left);
+    this.side(left, use, level, right);
+    this.side(right, rightUse, level, left, elementCast);
   }
 
   /**
-   * Records one compared operand. Beside a column, the parameters of a CASE, COALESCE, GREATEST or LEAST with no typed
-   * result are compared with that column one by one.
+   * Records one compared operand. Beside a column, the parameters of a CASE, COALESCE, GREATEST or LEAST whose only
+   * typed results lead to a column are compared with the other column one by one.
    */
-  private side(operand: AstNode | undefined, use: ParameterUseKind, level: Level, other: AstNode | undefined): void {
+  private side(
+    operand: AstNode | undefined,
+    use: ParameterUseKind,
+    level: Level,
+    other: AstNode | undefined,
+    elementCast?: Cast
+  ): void {
     const results = operand && resultsOf(operand);
-    if (results && columnIn(other) && allUntyped(results)) {
+    if (results && columnIn(other) && allUntyped(results.filter((result) => !columnIn(result)))) {
       this.recordAll(results, use, level, other);
     } else {
-      this.record(operand, use, level, other);
+      this.record(operand, use, level, other, elementCast);
     }
   }
 
@@ -491,21 +494,29 @@ export class ParameterUses {
    * Records the parameter `operand` is, if it is one. `other` is the operand it goes with, which counts when it stands for
    * a column of `level` (`columnIn`) or is a cast.
    */
-  private record(operand: AstNode | undefined, use: ParameterUseKind, level: Level, other?: AstNode): void {
+  private record(
+    operand: AstNode | undefined,
+    use: ParameterUseKind,
+    level: Level,
+    other?: AstNode,
+    elementCast?: Cast
+  ): void {
     // Following the column is not worth it for an operand that is no parameter.
     const column = parameterIn(operand) && columnIn(other);
-    this.add(operand, use, column && comparedColumnAt(column, level), operandCast(other));
+    this.add(operand, use, column && comparedColumnAt(column, level), operandCast(other), elementCast);
   }
 
   /**
-   * Records the parameter `operand` is, if it is one that is not recorded yet. `cast` is that of the other operand. The
-   * first record wins: the outer node is walked first, and an ORDER BY alias walks its target a second time.
+   * Records the parameter `operand` is, if it is one that is not recorded yet. `cast` is that of the other operand, and
+   * `elementCast` that of the array around the parameter. The first record wins: the outer node is walked first, and an
+   * ORDER BY alias walks its target a second time.
    */
   private add(
     operand: AstNode | undefined,
     use: ParameterUseKind,
     compared?: ComparedColumn,
-    cast?: ParameterUse['cast']
+    cast?: ParameterUse['cast'],
+    elementCast?: Cast
   ): void {
     const parameter = parameterIn(operand);
     if (!parameter || this.found.has(parameter.location)) {
@@ -513,25 +524,28 @@ export class ParameterUses {
     }
     this.found.set(parameter.location, {
       location: parameter.location,
-      cast: parameter.cast ?? (isComparisonUse(use) ? cast : undefined),
+      cast: parameter.cast ?? elementCast ?? (isComparisonUse(use) ? cast : undefined),
       use,
       column: compared,
     });
   }
 }
 
-/** The first reference of a compared column that a table owns gives its name and table. */
+/**
+ * The first reference of a compared column that a table owns gives its name and table. Without one, a computed column is
+ * no column: its name says nothing about its values.
+ */
 function placedColumn(
-  { name, references }: ComparedColumn,
+  { name, references, computed }: ComparedColumn,
   owners: ReadonlyMap<ColumnReference, readonly string[]>
-): NonNullable<ParameterUse['column']> {
+): ParameterUse['column'] {
   for (const reference of references) {
     const table = owners.get(reference)?.[0];
     if (table !== undefined) {
       return { name: reference.column, table };
     }
   }
-  return { name };
+  return computed ? undefined : { name };
 }
 
 /** A found parameter as reported, its column carrying the table it is placed in. */
@@ -539,10 +553,13 @@ export function parameterUse(
   { location, use, column, cast }: FoundParameter,
   owners: ReadonlyMap<ColumnReference, readonly string[]>
 ): ParameterUse {
+  const placed = column && placedColumn(column, owners);
+  const computedType = !placed && isComparisonUse(use) ? column?.computed?.type : undefined;
+  const type = cast ?? (computedType && { ...computedType, literal: false });
   return {
     location,
     use,
-    ...(column && { column: placedColumn(column, owners) }),
-    ...(cast && { cast }),
+    ...(placed && { column: placed }),
+    ...(type && { cast: type }),
   };
 }

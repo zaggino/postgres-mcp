@@ -104,6 +104,11 @@ export class CatalogColumns {
     return this.cache.get(written)?.key ?? written;
   }
 
+  /** Whether the catalog shows the table, loaded by `resolve`, without the column. */
+  lacks(written: string, column: string): boolean {
+    return this.cache.get(written)?.columns.has(column) === false;
+  }
+
   /**
    * For each reference, the canonical names of the tables that own its column: its written table, or what `owners`
    * finds for an unqualified one. Two spellings of one table give the same name.

@@ -481,14 +481,14 @@ test.each<[string, string, unknown[]]>([
   [
     'the parameter of ANY is an array, with its cast',
     'SELECT 1 FROM users WHERE id = ANY($1::int[])',
-    [{ param: '$1', use: 'array', column: id, cast: { type: 'int4[]', literal: false } }],
+    [{ param: '$1', use: 'array', column: id, cast: { type: 'int4', isArray: true, literal: false } }],
   ],
   [
     'the elements of an ARRAY under ANY are compared one by one',
     'SELECT 1 FROM users WHERE id = ANY(ARRAY[$1, $2::int8]::int[])',
     [
-      { param: '$1', use: 'equality', column: id, cast: { type: 'int4', literal: false } },
-      { param: '$2', use: 'equality', column: id, cast: { type: 'int8', literal: false } },
+      { param: '$1', use: 'equality', column: id, cast: { type: 'int4', isArray: false, literal: false } },
+      { param: '$2', use: 'equality', column: id, cast: { type: 'int8', isArray: false, literal: false } },
     ],
   ],
   [
@@ -523,12 +523,12 @@ test.each<[string, string, unknown[]]>([
   [
     'a cast keeps the comparison',
     'SELECT 1 FROM users WHERE id = $1::uuid',
-    [{ param: '$1', use: 'equality', column: id, cast: { type: 'uuid', literal: false } }],
+    [{ param: '$1', use: 'equality', column: id, cast: { type: 'uuid', isArray: false, literal: false } }],
   ],
   [
     'a typed literal is marked, and a computed operand gives no column',
     'SELECT 1 FROM users WHERE age > now() - interval $1',
-    [{ param: '$1', use: 'duration', cast: { type: 'interval', literal: true } }],
+    [{ param: '$1', use: 'duration', cast: { type: 'interval', isArray: false, literal: true } }],
   ],
   [
     'a select-list parameter reached again through ORDER BY is listed once',
@@ -552,7 +552,12 @@ test.each<[string, string, unknown[]]>([
     'an UPDATE assignment is an equality with its column',
     'UPDATE users SET name = $1::text WHERE age < $2',
     [
-      { param: '$1', use: 'equality', column: { name: 'name' }, cast: { type: 'text', literal: false } },
+      {
+        param: '$1',
+        use: 'equality',
+        column: { name: 'name' },
+        cast: { type: 'text', isArray: false, literal: false },
+      },
       { param: '$2', use: 'range', column: { name: 'age' } },
     ],
   ],
@@ -668,7 +673,14 @@ test.each<[string, string, unknown[]]>([
   [
     'the elements of an ARRAY beside a containment operator are elements of the other side',
     'SELECT 1 FROM users WHERE ARRAY[$1]::text[] <@ tags',
-    [{ param: '$1', use: 'element', column: { name: 'tags', table: 'users' }, cast: { type: 'text', literal: false } }],
+    [
+      {
+        param: '$1',
+        use: 'element',
+        column: { name: 'tags', table: 'users' },
+        cast: { type: 'text', isArray: false, literal: false },
+      },
+    ],
   ],
   [
     'an interval is added to or subtracted from an instant',
@@ -707,13 +719,13 @@ test.each<[string, string, unknown[]]>([
     'SELECT COALESCE($1, $2::int)',
     [
       { param: '$1', use: 'untyped' },
-      { param: '$2', use: 'untyped', cast: { type: 'int4', literal: false } },
+      { param: '$2', use: 'untyped', cast: { type: 'int4', isArray: false, literal: false } },
     ],
   ],
   [
     'a comparison with a cast operand gives its type',
     'SELECT 1 FROM users WHERE age::date = $1',
-    [{ param: '$1', use: 'equality', cast: { type: 'date', literal: false } }],
+    [{ param: '$1', use: 'equality', cast: { type: 'date', isArray: false, literal: false } }],
   ],
   ['<= is a range', 'SELECT 1 FROM users WHERE age <= $1', [{ param: '$1', use: 'range', column: age }]],
   [
@@ -734,7 +746,7 @@ test.each<[string, string, unknown[]]>([
       { param: '$2', use: 'duration' },
       { param: '$3', use: 'shift' },
       { param: '$4', use: 'instant' },
-      { param: '$5', use: 'range', cast: { type: 'interval', literal: false } },
+      { param: '$5', use: 'range', cast: { type: 'interval', isArray: false, literal: false } },
     ],
   ],
   [
@@ -862,9 +874,43 @@ test.each<[string, string, unknown[]]>([
     [{ param: '$1', use: 'range', column: total }],
   ],
   [
-    'max of a column behind a subquery leads to the column',
-    'SELECT 1 FROM (SELECT max(age) AS oldest FROM users) s WHERE s.oldest > $1',
-    [{ param: '$1', use: 'range', column: age }],
+    'a function, CURRENT_DATE and now() give the parameter their type',
+    'SELECT 1 WHERE date(created) = $1 AND current_date >= $2 AND now() BETWEEN $3 AND $4',
+    [
+      { param: '$1', use: 'equality', cast: { type: 'date', isArray: false, literal: false } },
+      { param: '$2', use: 'range', cast: { type: 'date', isArray: false, literal: false } },
+      { param: '$3', use: 'lower', cast: { type: 'timestamptz', isArray: false, literal: false } },
+      { param: '$4', use: 'upper', cast: { type: 'timestamptz', isArray: false, literal: false } },
+    ],
+  ],
+  [
+    'what is subtracted from a truncated now() is a duration',
+    "SELECT date_trunc('day', now()) - $1",
+    [{ param: '$1', use: 'duration' }],
+  ],
+  [
+    'the right operand of a jsonb path operator is a path',
+    'SELECT 1 FROM users WHERE name #>> $1 = $2',
+    [
+      { param: '$1', use: 'path', column: name },
+      { param: '$2', use: 'equality' },
+    ],
+  ],
+  ['the field of extract is a unit', 'SELECT extract($1 FROM age) FROM users', [{ param: '$1', use: 'unit' }]],
+  [
+    'the operand of IS TRUE is a condition',
+    'SELECT 1 FROM users WHERE $1 IS TRUE',
+    [{ param: '$1', use: 'condition' }],
+  ],
+  [
+    'a count behind a subquery is no column, whatever its alias',
+    'SELECT 1 FROM (SELECT count(*) AS created FROM users GROUP BY id) s WHERE created > $1',
+    [{ param: '$1', use: 'range' }],
+  ],
+  [
+    'a column of a qualified star is placed on the table that has it',
+    'SELECT 1 FROM (SELECT u.*, o.* FROM users u JOIN orders o ON true) s WHERE total = $1',
+    [{ param: '$1', use: 'equality', column: total }],
   ],
   [
     'the field of date_trunc and date_part is a unit, and a truncated column behind a CTE is still the column',

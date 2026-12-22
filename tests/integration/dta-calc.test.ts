@@ -1353,6 +1353,63 @@ describeWithPostgres('database tuning advisor', (postgres) => {
     }
   });
 
+  test('leads an index with the more selective of two tied filter columns, unrestricted and restricted', async () => {
+    await queryRows(
+      sqlDriver,
+      `DROP TABLE IF EXISTS dta_selective;
+       CREATE TABLE dta_selective (a_rate integer, b_code integer, note text);
+       INSERT INTO dta_selective SELECT i % 100, i % 2000, 'note ' || i FROM generate_series(1, 20000) AS i`
+    );
+    try {
+      // VACUUM sets the visibility map, which an index-only scan needs.
+      await sqlDriver.executeTable('VACUUM ANALYZE dta_selective', { autocommit: true });
+      const queries = ['SELECT a_rate, b_code FROM dta_selective WHERE a_rate < 50 AND b_code < 20'];
+
+      for (const driver of [sqlDriver, restrictedDriver(sqlDriver)]) {
+        await queryRows(sqlDriver, 'SELECT hypopg_reset()');
+        const dta = new DatabaseTuningAdvisor(driver, { budgetMb: 100, maxRuntimeSeconds: 120, maxIndexWidth: 3 });
+        const session = await dta.analyzeWorkload({ queryList: queries, minCalls: 1, minAvgTimeMs: 0 });
+
+        expect(session.recommendations.map((rec) => rec.index.columns)).toEqual([['b_code', 'a_rate']]);
+      }
+    } finally {
+      await queryRows(sqlDriver, 'DROP TABLE IF EXISTS dta_selective');
+    }
+  });
+
+  test.each([
+    [
+      'a table with children, by its own rows',
+      // Of its own 1000 rows a_code has 10 values and b_code 500; with the child, a_code has more.
+      `CREATE TABLE dta_parent (a_code integer, b_code integer);
+       CREATE TABLE dta_child () INHERITS (dta_parent);
+       INSERT INTO dta_parent SELECT i % 10, i % 500 FROM generate_series(1, 1000) AS i;
+       INSERT INTO dta_child SELECT i, 1 FROM generate_series(1, 20000) AS i;`,
+    ],
+    [
+      'a partitioned table, by the rows of its partitions',
+      `CREATE TABLE dta_parent (a_code integer, b_code integer) PARTITION BY RANGE (b_code);
+       CREATE TABLE dta_child PARTITION OF dta_parent DEFAULT;
+       INSERT INTO dta_parent SELECT i % 10, i FROM generate_series(1, 1000) AS i;`,
+    ],
+  ])('orders the tied columns of %s', async (_what, create) => {
+    await queryRows(sqlDriver, `DROP TABLE IF EXISTS dta_parent CASCADE; ${create} ANALYZE dta_parent`);
+    try {
+      const query = 'SELECT * FROM dta_parent WHERE a_code = 1 AND b_code = 2';
+      const stmt = AstNode.from((await parseSql(query)).stmts[0]?.stmt);
+      if (!stmt) {
+        throw new Error(`Cannot parse: ${query}`);
+      }
+      for (const driver of [sqlDriver, restrictedDriver(sqlDriver)]) {
+        const candidates = await new DatabaseTuningAdvisor(driver).generateCandidates([{ query, stmt, weight: 1 }]);
+
+        expect(candidates.map(({ index }) => index.columns)).toContainEqual(['b_code', 'a_code']);
+      }
+    } finally {
+      await queryRows(sqlDriver, 'DROP TABLE IF EXISTS dta_parent CASCADE');
+    }
+  });
+
   test('recommends indexes for a role without USAGE on another schema that has indexes', async () => {
     await queryRows(
       sqlDriver,

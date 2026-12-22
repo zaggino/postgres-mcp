@@ -1,7 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { ErrorResult, ExplainPlanArtifact, HypotheticalPlanComparison } from '../../../src/artifacts.ts';
-import { ExplainPlanTool } from '../../../src/explain/explain-plan.ts';
+import { ExplainPlanTool, UnreadablePlanError } from '../../../src/explain/explain-plan.ts';
 import { parseJsonLossless } from '../../../src/json.ts';
 import { resetPostgresVersionCache } from '../../../src/sql/extension-utils.ts';
 import { IndexDefinition } from '../../../src/sql/index-definition.ts';
@@ -367,6 +367,24 @@ describe(ExplainPlanTool, () => {
       'Plan with hypothetical indexes:\n→ Index Scan (Cost: 0.00..2.00) on users using hypothetical_idx'
     );
     expect(text).toContain('PLAN CHANGES:');
+  });
+
+  it('fails for the advisor when the plan cannot be read', async () => {
+    const { driver, executeResultSet } = createDriver();
+    const tool = new ExplainPlanTool(driver);
+    const unreadable = [
+      [],
+      [{}],
+      [{ Plan: { ...seqScanPlan.Plan, 'Total Cost': undefined } }],
+      [{ Plan: { ...seqScanPlan.Plan, 'Total Cost': 'expensive' } }],
+    ];
+
+    for (const plan of unreadable) {
+      executeResultSet.mockResolvedValue(cell({ 'QUERY PLAN': plan }));
+      await expect(tool.generateExplainPlanWithHypotheticalIndexes('SELECT * FROM users', [])).rejects.toThrow(
+        UnreadablePlanError
+      );
+    }
   });
 
   it('returns the current plan error without creating a hypothetical index', async () => {

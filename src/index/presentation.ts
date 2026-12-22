@@ -1,9 +1,8 @@
-import { ExplainPlanArtifact } from '../artifacts.ts';
+import { diffPlanTrees, formatPlanNode } from '../artifacts.ts';
 import { errorMessage, UsageError } from '../errors.ts';
 import type { AdvisorRecommendation, AdvisorResult, QueryImpact } from './advisor-result.ts';
 import { costBenefit, NO_COSTS } from './advisor-result.ts';
-import type { IndexCandidate, IndexTuningResult } from './index-opt-base.ts';
-import { IndexTuningBase } from './index-opt-base.ts';
+import type { IndexCandidate, IndexTuningBase, IndexTuningResult } from './index-opt-base.ts';
 
 const LONG_TEXT_WARNING =
   'This index is potentially problematic because it includes a long text column. ' +
@@ -120,13 +119,10 @@ export class TextPresentation {
 
       queryImpact.push({
         query,
-        ...costBenefit(
-          IndexTuningBase.extractCostFromJsonPlan(beforePlan),
-          IndexTuningBase.extractCostFromJsonPlan(afterPlan)
-        ),
-        before_explain_plan: ExplainPlanArtifact.formatPlanSummary(beforePlan),
-        after_explain_plan: ExplainPlanArtifact.formatPlanSummary(afterPlan),
-        explain_plan_diff: ExplainPlanArtifact.createPlanDiff(beforePlan, afterPlan),
+        ...costBenefit(beforePlan.totalCost, afterPlan.totalCost),
+        before_explain_plan: formatPlanNode(beforePlan),
+        after_explain_plan: formatPlanNode(afterPlan),
+        explain_plan_diff: diffPlanTrees(beforePlan, afterPlan),
       });
     }
 

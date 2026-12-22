@@ -141,7 +141,8 @@ function nodeTarget(node: PlanNode): string {
   return on + using;
 }
 
-function formatPlanNode(node: PlanNode, level = 0): string {
+/** The plan tree as indented text. */
+export function formatPlanNode(node: PlanNode, level = 0): string {
   const indent = '  '.repeat(level);
   let output = `${indent}→ ${node.nodeType} (Cost: ${node.startupCost.toFixed(2)}..${node.totalCost.toFixed(2)})${nodeTarget(node)}`;
 
@@ -230,7 +231,8 @@ function unifiedDiff(before: readonly string[], after: readonly string[]): strin
   return lines;
 }
 
-function diffPlanTrees(beforeTree: PlanNode, afterTree: PlanNode): string {
+/** A textual diff between two plan trees. */
+export function diffPlanTrees(beforeTree: PlanNode, afterTree: PlanNode): string {
   const diffLines: string[] = [
     'PLAN CHANGES:',
     '------------',
@@ -323,30 +325,6 @@ export class ExplainPlanArtifact {
       typeof planningTime === 'number' ? planningTime : null,
       typeof executionTime === 'number' ? executionTime : null
     );
-  }
-
-  /** The plan tree as indented text; null when the data is not a readable plan. */
-  static formatPlanSummary(planData: Record<string, unknown>): string | null {
-    try {
-      return 'Plan' in planData ? formatPlanNode(PlanNode.fromJsonData(planData.Plan), 0) : null;
-    } catch {
-      return null;
-    }
-  }
-
-  /** A textual diff between two explain plans; null when either is not a readable plan. */
-  static createPlanDiff(beforePlan: Record<string, unknown>, afterPlan: Record<string, unknown>): string | null {
-    try {
-      if (!('Plan' in beforePlan && 'Plan' in afterPlan)) {
-        return null;
-      }
-      const beforeTree = PlanNode.fromJsonData(beforePlan.Plan);
-      const afterTree = PlanNode.fromJsonData(afterPlan.Plan);
-
-      return diffPlanTrees(beforeTree, afterTree);
-    } catch {
-      return null;
-    }
   }
 }
 

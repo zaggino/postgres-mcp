@@ -1,5 +1,6 @@
-import { ErrorResult, ExplainPlanArtifact, HypotheticalPlanComparison } from '../artifacts.ts';
+import { ErrorResult, ExplainPlanArtifact, HypotheticalPlanComparison, PlanNode } from '../artifacts.ts';
 import { errorMessage } from '../errors.ts';
+import type { JsonObject } from '../json.ts';
 import { isJsonObject } from '../json.ts';
 import { SqlBindParams } from '../sql/bind-params.ts';
 import { CatalogColumns } from '../sql/catalog-columns.ts';
@@ -66,6 +67,9 @@ function explainStatement(query: string, { analyze, genericPlan, hypotheticalInd
   );
   return `${createIndexes}EXPLAIN (${options.join(', ')}) ${query}`;
 }
+
+/** EXPLAIN ran, but its result is not a plan that can be read. */
+export class UnreadablePlanError extends Error {}
 
 /** Tool for generating and analyzing PostgreSQL explain plans. */
 export class ExplainPlanTool {
@@ -138,39 +142,50 @@ export class ExplainPlanTool {
 
   private async runExplainQuery(query: string, options: ExplainOptions): Promise<ExplainPlanArtifact | ErrorResult> {
     try {
-      const queryPlanData = await this.explainJson(query, options);
-      if (queryPlanData === undefined) {
-        return new ErrorResult('No results returned from EXPLAIN');
-      }
-      if (!Array.isArray(queryPlanData)) {
-        return new ErrorResult('Expected a JSON array from EXPLAIN');
-      }
-      if (queryPlanData.length === 0) {
-        return new ErrorResult('No results returned from EXPLAIN');
-      }
-
-      const planDict: unknown = queryPlanData[0];
-      if (!isJsonObject(planDict)) {
-        return new ErrorResult('Expected a JSON object in the EXPLAIN result');
-      }
-
+      const planDict = await this.explainObject(query, options);
       try {
         return ExplainPlanArtifact.fromJsonData(planDict);
       } catch (error) {
         return new ErrorResult(`Internal error converting explain plan - do not retry: ${errorMessage(error)}`);
       }
     } catch (error) {
+      if (error instanceof UnreadablePlanError) {
+        return new ErrorResult(error.message);
+      }
       return new ErrorResult(`Error executing explain plan: ${errorMessage(error)}`, { cause: error });
     }
   }
 
-  /** Generate an explain plan for a query with the specified indexes enabled; undefined when EXPLAIN returned none. */
+  /** The plan tree of a query as if the indexes existed. */
   async generateExplainPlanWithHypotheticalIndexes(
     queryText: string,
     indexes: readonly IndexDefinition[]
-  ): Promise<unknown> {
-    const planData = await this.explainJson(queryText, { hypotheticalIndexes: indexes });
-    return Array.isArray(planData) ? (planData[0] as unknown) : undefined;
+  ): Promise<PlanNode> {
+    const planDict = await this.explainObject(queryText, { hypotheticalIndexes: indexes });
+    try {
+      return PlanNode.fromJsonData(planDict.Plan);
+    } catch (error) {
+      throw new UnreadablePlanError(`Cannot read the explain plan: ${errorMessage(error)}`, { cause: error });
+    }
+  }
+
+  /** The object EXPLAIN (FORMAT JSON) wraps its plan in. */
+  private async explainObject(query: string, options: ExplainOptions): Promise<JsonObject> {
+    const planData = await this.explainJson(query, options);
+    if (planData === undefined) {
+      throw new UnreadablePlanError('No results returned from EXPLAIN');
+    }
+    if (!Array.isArray(planData)) {
+      throw new UnreadablePlanError('Expected a JSON array from EXPLAIN');
+    }
+    if (planData.length === 0) {
+      throw new UnreadablePlanError('No results returned from EXPLAIN');
+    }
+    const planDict: unknown = planData[0];
+    if (!isJsonObject(planDict)) {
+      throw new UnreadablePlanError('Expected a JSON object in the EXPLAIN result');
+    }
+    return planDict;
   }
 
   /** The parsed `QUERY PLAN` of the EXPLAIN, or undefined when it returned no row. */

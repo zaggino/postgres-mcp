@@ -1,8 +1,8 @@
 import { readFileSync } from 'node:fs';
 
+import type { PlanNode } from '../artifacts.ts';
 import { errorMessage, UsageError } from '../errors.ts';
 import { ExplainPlanTool } from '../explain/explain-plan.ts';
-import { isJsonObject } from '../json.ts';
 import { log, logLine } from '../log.ts';
 import { SqlBindParams } from '../sql/bind-params.ts';
 import { CatalogColumns } from '../sql/catalog-columns.ts';
@@ -79,13 +79,6 @@ export function configurationKey(indexes: readonly IndexDefinition[]): string {
   return JSON.stringify([...new Set(indexes.map((idx) => idx.key))].sort());
 }
 
-function isEmptyPlan(plan: unknown): boolean {
-  if (isJsonObject(plan)) {
-    return Object.keys(plan).length === 0;
-  }
-  return !plan;
-}
-
 /** A candidate index; `potentialProblematicReason` flags one the advisor would rather not recommend. */
 export interface IndexCandidate {
   readonly index: IndexDefinition;
@@ -144,7 +137,7 @@ export abstract class IndexTuningBase {
   costCache = new Map<string, number>();
   sizeEstimateCache = new Map<string, number>();
   tableSizeCache = new Map<string, number>();
-  explainPlansCache = new Map<string, Record<string, unknown>>();
+  explainPlansCache = new Map<string, PlanNode>();
   private readonly sqlBindParams: SqlBindParams;
   /** The catalog's columns per table, shared by the column collectors of one analysis. */
   protected readonly catalogColumns: CatalogColumns;
@@ -328,23 +321,19 @@ export abstract class IndexTuningBase {
    * Get the explain plan for a query with a specific set of indexes.
    * Results are memoized to avoid redundant explain operations.
    */
-  async getExplainPlanWithIndexes(
-    queryText: string,
-    indexes: readonly IndexDefinition[]
-  ): Promise<Record<string, unknown>> {
+  async getExplainPlanWithIndexes(queryText: string, indexes: readonly IndexDefinition[]): Promise<PlanNode> {
     const cacheKey = JSON.stringify([queryText, configurationKey(indexes)]);
 
     const existingPlan = this.explainPlansCache.get(cacheKey);
-    if (existingPlan && !isEmptyPlan(existingPlan)) {
+    if (existingPlan) {
       return existingPlan;
     }
 
     const explainPlanTool = new ExplainPlanTool(this.sqlDriver);
     const plan = await explainPlanTool.generateExplainPlanWithHypotheticalIndexes(queryText, indexes);
 
-    const result = isJsonObject(plan) ? { ...plan } : {};
-    this.explainPlansCache.set(cacheKey, result);
-    return result;
+    this.explainPlansCache.set(cacheKey, plan);
+    return plan;
   }
 
   /** Load queries from an SQL file, split on semicolons. */
@@ -408,8 +397,8 @@ export abstract class IndexTuningBase {
 
     let totalCost = 0;
     for (const { query: queryText, weight } of weightedWorkload) {
-      const planData = await this.getExplainPlanWithIndexes(queryText, indexes);
-      totalCost += IndexTuningBase.extractCostFromJsonPlan(planData) * weight;
+      const plan = await this.getExplainPlanWithIndexes(queryText, indexes);
+      totalCost += plan.totalCost * weight;
     }
 
     const avgCost = totalCost / weightedWorkload.length;
@@ -493,30 +482,6 @@ export abstract class IndexTuningBase {
     }
 
     return recommendations;
-  }
-
-  /** Extract total cost from JSON EXPLAIN plan data. */
-  static extractCostFromJsonPlan(planData: unknown): number {
-    if (isEmptyPlan(planData) || !isJsonObject(planData)) {
-      return Number.POSITIVE_INFINITY;
-    }
-
-    const topPlan = planData.Plan;
-    if (!isJsonObject(topPlan) || Object.keys(topPlan).length === 0) {
-      logLine('No top plan found in plan data');
-      return Number.POSITIVE_INFINITY;
-    }
-
-    const totalCost = topPlan['Total Cost'];
-    if (totalCost === null || totalCost === undefined) {
-      logLine('Total Cost not found in top plan');
-      return Number.POSITIVE_INFINITY;
-    }
-
-    if (typeof totalCost !== 'number' || Number.isNaN(totalCost)) {
-      throw new Error('Error extracting cost from plan');
-    }
-    return totalCost;
   }
 
   /**

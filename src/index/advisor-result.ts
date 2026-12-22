@@ -9,6 +9,7 @@ const costBenefitSchema = z.object({
     .describe('base_cost / new_cost; null when either cost is zero or not finite'),
 });
 
+// Never null, but clients cache the output schema, so narrowing the type would break them.
 const planText = z.string().nullable();
 
 const recommendationSchema = z.object({
@@ -27,13 +28,9 @@ const recommendationSchema = z.object({
 const queryImpactSchema = z.object({
   query: z.string(),
   ...costBenefitSchema.shape,
-  before_explain_plan: planText.describe(
-    'Plain-text plan without the recommended indexes; null when the plan cannot be read'
-  ),
-  after_explain_plan: planText.describe(
-    'Plain-text plan with all recommended indexes; null when the plan cannot be read'
-  ),
-  explain_plan_diff: planText.describe('Plain-text summary of the plan changes; null when a plan cannot be read'),
+  before_explain_plan: planText.describe('Plain-text plan without the recommended indexes'),
+  after_explain_plan: planText.describe('Plain-text plan with all recommended indexes'),
+  explain_plan_diff: planText.describe('Plain-text summary of the plan changes'),
 });
 
 const skippedQuerySchema = z.object({

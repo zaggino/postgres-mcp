@@ -24,10 +24,6 @@ Discovery of the databases on a config `servers` entry builds each database URI 
 
 `getPostgresVersion` in `src/sql/extension-utils.ts` and the array-type cache in `src/sql/array-types.ts` key their caches by `poolCacheKey` (`executor.pool ?? executor`, `src/sql/sql-driver.ts`), because `DatabaseRegistry.use` builds a new driver on every call; that put an optional `pool` member on `SqlExecutor` with pass-through getters on `SafeSqlDriver` and `SqlDriver`, and the key of an `engineUrl` driver changes between the read and the write. Each call's driver now carries that call's abort signal, so one driver per connection no longer works. Key the cache by the `DbConnPool` (or `IdlePool`) the driver was built on, and remove `pool` from the interface.
 
-## 2026-11-26 · Minor · Refactor · Session and pool idle timers are two implementations
-
-`SessionStore` in `src/transports/sessions.ts` and `IdlePool` in `src/database-registry.ts` each hold a per-entry `setTimeout`, with the in-flight rule and `unref` written twice. A shared `IdleTimer` (start, pause while busy, clear) would serve both, and would own `MAX_IDLE_MINUTES`, the `setTimeout` limit that bounds both timers and is defined next to `IdlePool` for now.
-
 ## 2026-11-27 · Minor · Refactor · Split `src/sql/sql-driver.ts`
 
 `src/sql/sql-driver.ts` is about 880 lines and holds six concerns: password masking (`obfuscatePassword`, `maskError`), the error classes and their classifier, the pg adapter with the CancelRequest wire protocol (`pgPool`, `sendCancelRequest`, `poolConfig`, the pool constants), the per-call transaction runner (`executeWithClient`), `DbConnPool` and `SqlDriver`. `src/sql/connection-queue.ts` also imports its types from it while it imports `queuedPool` back. Move `PoolLike`/`ClientLike` and the pg adapter into `src/sql/pg-pool.ts` and the masking into its own module.
@@ -76,7 +72,7 @@ Since domain CHECKs moved to a name-independent arm, `typeArm` in `src/sql/shado
 
 Four paths in the server resolution and pool retirement have no unit test:
 
-- `IdlePool.retire()` in `src/database-registry.ts`: that it still settles when the pool's close fails; that a retired pool closes by itself once its last call in flight finishes, without `closeAll`; and that the registry then drops it from its retired set, so `closeAll` does not end it again.
+- `IdlePool.retire()` in `src/database-registry.ts`: that it still settles when the pool's close fails; and that the registry drops a retired pool that closed by itself from its retired set, so `closeAll` does not end it again.
 - `resolveServer` in `src/config.ts`: that a `${VAR}` holding a string that is not a URL resolves to the error with an empty label.
 - The registry listing: that a server whose resolved URI is an error with a non-empty label lists that label as `server` and names it in the unknown-name message. The existing case uses an empty label.
 - The `${VAR}` success path: that an expanded URI gets the port and database defaults and its label. The resolution table in `tests/unit/config.test.ts` feeds only literal URIs.

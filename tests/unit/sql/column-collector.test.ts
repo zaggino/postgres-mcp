@@ -1,8 +1,9 @@
 import { beforeAll, expect, test } from 'vitest';
 
 import { CatalogColumns } from '../../../src/sql/catalog-columns.ts';
-import type { ColumnRole, ParameterUse } from '../../../src/sql/column-collector.ts';
+import type { ColumnRole } from '../../../src/sql/column-collector.ts';
 import { collectColumns } from '../../../src/sql/column-collector.ts';
+import type { ParameterUse } from '../../../src/sql/parameter-uses.ts';
 import { AstNode, loadParser, parseSql } from '../../../src/sql/pg-ast.ts';
 import { catalogExecutor } from '../../support/catalog.ts';
 
@@ -646,13 +647,102 @@ test.each<[string, string, unknown[]]>([
     [{ param: '$1', use: 'equality', column: total }],
   ],
   [
-    'an output column of a FROM subquery is placed by its name, if a table has it',
-    'SELECT 1 FROM (SELECT age, id AS key FROM users) s WHERE s.age > $1 AND s.key = $2',
+    'a renamed output column of a FROM subquery is the column behind it',
+    'SELECT 1 FROM (SELECT age, name AS id FROM users) s WHERE s.age > $1 AND s.id = $2',
     [
       { param: '$1', use: 'range', column: age },
-      { param: '$2', use: 'equality', column: { name: 'key' } },
+      { param: '$2', use: 'equality', column: name },
     ],
   ],
+  [
+    'an output column of a CTE is placed in the table the CTE reads, not another with the name',
+    'WITH c AS (SELECT u.id FROM users u) SELECT 1 FROM c JOIN orders o ON o.total = c.id WHERE c.id = $1',
+    [{ param: '$1', use: 'equality', column: id }],
+  ],
+  [
+    'a star in a CTE stands for its FROM',
+    'WITH c AS (SELECT * FROM users) SELECT 1 FROM c WHERE c.age = $1',
+    [{ param: '$1', use: 'equality', column: age }],
+  ],
+  [
+    'CTE column aliases rename by position',
+    'WITH c (k, n) AS (SELECT id, age FROM users) SELECT 1 FROM c WHERE c.n = $1',
+    [{ param: '$1', use: 'equality', column: age }],
+  ],
+  [
+    'an unqualified column of a FROM subquery is followed into it',
+    'SELECT 1 FROM (SELECT total AS amount FROM orders) s WHERE amount > $1',
+    [{ param: '$1', use: 'range', column: total }],
+  ],
+  [
+    'a recursive CTE that reads itself leaves the column unplaced',
+    'WITH RECURSIVE a AS (SELECT x FROM a) SELECT 1 FROM a WHERE x = $1',
+    [{ param: '$1', use: 'equality', column: { name: 'x' } }],
+  ],
+  [
+    'the operands of % have their own use',
+    'SELECT 1 FROM users WHERE age % $1 = 0',
+    [{ param: '$1', use: 'modulo', column: age }],
+  ],
+  [
+    'the elements of an ARRAY beside a containment operator are elements of the other side',
+    'SELECT 1 FROM users WHERE ARRAY[$1]::text[] <@ tags',
+    [{ param: '$1', use: 'element', column: { name: 'tags', table: 'users' } }],
+  ],
+  [
+    'an interval is added to or subtracted from an instant',
+    "SELECT $1 - interval '1 day' FROM users",
+    [{ param: '$1', use: 'instant' }],
+  ],
+  [
+    'a parameter that is a condition of WHERE or AND',
+    'SELECT 1 FROM users WHERE $1 AND age > 1',
+    [{ param: '$1', use: 'condition' }],
+  ],
+  [
+    'a parameter that is a JOIN condition',
+    'SELECT 1 FROM users JOIN orders ON $1',
+    [{ param: '$1', use: 'condition' }],
+  ],
+  [
+    'the WHEN of a CASE without an operand and an aggregate FILTER are conditions',
+    'SELECT CASE WHEN $1 THEN 1 END, count(*) FILTER (WHERE $2) FROM users',
+    [
+      { param: '$1', use: 'condition' },
+      { param: '$2', use: 'condition' },
+    ],
+  ],
+  [
+    'sort, group and DISTINCT ON items are keys',
+    'SELECT DISTINCT ON ($1) 1 FROM users GROUP BY $2 ORDER BY $3',
+    [
+      { param: '$1', use: 'key' },
+      { param: '$2', use: 'key' },
+      { param: '$3', use: 'key' },
+    ],
+  ],
+  [
+    'the ESCAPE of a pattern',
+    'SELECT 1 FROM users WHERE name LIKE $1 ESCAPE $2',
+    [
+      { param: '$1', use: 'pattern', column: name },
+      { param: '$2', use: 'escape' },
+    ],
+  ],
+  [
+    'a branch with a cast types its siblings',
+    'SELECT COALESCE($1, $2::int)',
+    [
+      { param: '$1', use: 'untyped' },
+      { param: '$2', use: 'untyped', cast: { type: 'int4', literal: false } },
+    ],
+  ],
+  [
+    'a comparison with a cast operand gives its type',
+    'SELECT 1 FROM users WHERE age::date = $1',
+    [{ param: '$1', use: 'equality', cast: { type: 'date', literal: false } }],
+  ],
+  ['<= is a range', 'SELECT 1 FROM users WHERE age <= $1', [{ param: '$1', use: 'range', column: age }]],
   [
     'array overlap is an equality',
     'SELECT 1 FROM users WHERE tags && $1',

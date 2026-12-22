@@ -7,6 +7,7 @@ import { afterEach, beforeEach, expect, test } from 'vitest';
 import { DatabaseTuningAdvisor } from '../../src/index/dta-calc.ts';
 import type { WorkloadQuery as AdvisorWorkloadQuery } from '../../src/index/index-opt-base.ts';
 import { IndexTuningResult } from '../../src/index/index-opt-base.ts';
+import { SqlBindParams } from '../../src/sql/bind-params.ts';
 import { CatalogColumns } from '../../src/sql/catalog-columns.ts';
 import * as cell from '../../src/sql/cells.ts';
 import { collectColumns } from '../../src/sql/column-collector.ts';
@@ -1405,11 +1406,11 @@ describeWithPostgres('database tuning advisor', (postgres) => {
        CREATE TYPE dta_mood AS ENUM ('happy', 'sad', 'calm');
        CREATE TABLE dta_bind (
          id serial, int_col integer, uuid_col uuid, enum_col dta_mood, note text,
-         created timestamp, span interval, doc jsonb
+         created timestamp, span interval, doc jsonb, int_array integer[]
        );
-       INSERT INTO dta_bind (int_col, uuid_col, enum_col, note, created, span, doc)
+       INSERT INTO dta_bind (int_col, uuid_col, enum_col, note, created, span, doc, int_array)
          SELECT i % 1000, gen_random_uuid(), (ARRAY['happy', 'sad', 'calm'])[1 + i % 3]::dta_mood, 'note ' || i,
-           timestamp '2024-01-01' + i * interval '1 minute', i * interval '1 second', jsonb_build_object('n', i)
+           timestamp '2024-01-01' + i * interval '1 minute', i * interval '1 second', jsonb_build_object('n', i), ARRAY[i % 10]
          FROM generate_series(1, 10000) AS i;
        CREATE TABLE dta_bind_notes (id serial, text_col text, uuid_col uuid) WITH (autovacuum_enabled = false);
        INSERT INTO dta_bind_notes (text_col, uuid_col)
@@ -1433,16 +1434,27 @@ describeWithPostgres('database tuning advisor', (postgres) => {
         'SELECT s.created FROM (SELECT created FROM dta_bind) AS s WHERE s.created = $1',
         "SELECT note FROM dta_bind WHERE span * $1 > interval '1 day'",
         'SELECT note FROM dta_bind WHERE doc @> $1',
+        'SELECT b.note FROM dta_bind AS b LEFT JOIN LATERAL (SELECT n.id FROM dta_bind_notes AS n WHERE n.id = b.id) AS x ON $1',
+        'SELECT note FROM dta_bind WHERE int_array @> ARRAY[$1]',
+        'SELECT note FROM dta_bind WHERE created::date = $1',
+        'SELECT note FROM dta_bind WHERE created >= $1 AND created < $1 + interval $2',
       ];
 
       for (const driver of [sqlDriver, restrictedDriver(sqlDriver)]) {
+        const bind = new SqlBindParams(driver, new CatalogColumns(driver));
+        for (const query of queries) {
+          await expect(queryRows(driver, `EXPLAIN ${await bind.replaceParameters(query)}`)).resolves.not.toHaveLength(
+            0
+          );
+        }
+
         await queryRows(sqlDriver, 'SELECT hypopg_reset()');
         const dta = new DatabaseTuningAdvisor(driver, { budgetMb: 100, maxRuntimeSeconds: 120, maxIndexWidth: 3 });
         const session = await dta.analyzeWorkload({ queryList: queries, minCalls: 1, minAvgTimeMs: 0 });
 
         expect(session.recommendations.map((rec) => [rec.index.table, rec.index.columns])).toContainEqual([
           'dta_bind',
-          ['int_col'],
+          expect.arrayContaining(['int_col']),
         ]);
       }
     } finally {
@@ -1452,6 +1464,48 @@ describeWithPostgres('database tuning advisor', (postgres) => {
          DROP TABLE IF EXISTS dta_bind;
          DROP TABLE IF EXISTS dta_bind_notes;
          DROP TYPE IF EXISTS dta_mood`
+      );
+    }
+  });
+
+  test('binds values of the table with the cast of the base type, unrestricted and restricted', async () => {
+    await queryRows(
+      sqlDriver,
+      `DROP TABLE IF EXISTS dta_values;
+       DROP DOMAIN IF EXISTS dta_quantity;
+       DROP TYPE IF EXISTS dta_color;
+       CREATE DOMAIN dta_quantity AS integer CHECK (VALUE >= 0);
+       CREATE TYPE dta_color AS ENUM ('red', 'green', 'blue');
+       CREATE TABLE dta_values (uuid_col uuid UNIQUE, quantity dta_quantity, color dta_color);
+       INSERT INTO dta_values
+         SELECT gen_random_uuid(), i % 5, (ARRAY['red', 'green', 'blue'])[1 + i % 3]::dta_color
+         FROM generate_series(1, 1000) AS i;
+       ANALYZE dta_values`
+    );
+    try {
+      const columns = [
+        ['uuid_col', '::"pg_catalog"."uuid"'],
+        ['quantity', '::"pg_catalog"."int4"'],
+        ['color', ''],
+      ] as const;
+      for (const driver of [sqlDriver, restrictedDriver(sqlDriver)]) {
+        const bind = new SqlBindParams(driver, new CatalogColumns(driver));
+        for (const [column, cast] of columns) {
+          const prefix = `SELECT 1 FROM dta_values WHERE ${column} = `;
+          const bound = await bind.replaceParameters(`${prefix}$1`);
+          const value = bound.slice(prefix.length);
+
+          expect(value.endsWith(`'${cast}`)).toBe(true);
+          await expect(queryRows(sqlDriver, `${bound} LIMIT 1`)).resolves.toHaveLength(1);
+          await expect(queryRows(driver, `EXPLAIN ${bound}`)).resolves.not.toHaveLength(0);
+        }
+      }
+    } finally {
+      await queryRows(
+        sqlDriver,
+        `DROP TABLE IF EXISTS dta_values;
+         DROP DOMAIN IF EXISTS dta_quantity;
+         DROP TYPE IF EXISTS dta_color`
       );
     }
   });

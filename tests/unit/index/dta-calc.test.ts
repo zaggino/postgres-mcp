@@ -177,6 +177,20 @@ test('generate candidates treat a column as an equality when any query compares 
   ).resolves.toContainEqual(['users', ['age', 'status']]);
 });
 
+test('generate candidates keep a column one query filters on when another only selects it', async () => {
+  await expect(
+    usersCandidates("SELECT * FROM users WHERE status = 'x'", 'SELECT status FROM users')
+  ).resolves.toContainEqual(['users', ['status']]);
+});
+
+test('generate candidates order the tables of qualified columns before those of unqualified ones', async () => {
+  // total is written first, without a qualifier, and belongs to orders.
+  await expect(usersCandidates('SELECT 1 FROM orders o, users u WHERE total > 1 AND u.age = 2')).resolves.toEqual([
+    ['users', ['age']],
+    ['orders', ['total']],
+  ]);
+});
+
 test('generate candidates leave out a column that no condition on its own table uses', async () => {
   // users.status and users.email are only selected; a condition uses the status of orders.
   await expect(

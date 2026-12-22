@@ -127,13 +127,13 @@ test('a timestamp column is bound to a later date in a range than in an equality
   const bind = bindParams(columnStatsDriver({ t: ['created'] }, { 't.created': { ...TIMESTAMP, ...NO_VALUES } }));
 
   await expect(bind.replaceParameters('SELECT 1 FROM t WHERE created > $1')).resolves.toBe(
-    "SELECT 1 FROM t WHERE created > '2023-01-15'"
+    `SELECT 1 FROM t WHERE created > '2023-01-15'::"pg_catalog"."timestamp"`
   );
   await expect(bind.replaceParameters('SELECT 1 FROM t WHERE created < $1')).resolves.toBe(
-    "SELECT 1 FROM t WHERE created < '2023-01-15'"
+    `SELECT 1 FROM t WHERE created < '2023-01-15'::"pg_catalog"."timestamp"`
   );
   await expect(bind.replaceParameters('SELECT 1 FROM t WHERE created = $1')).resolves.toBe(
-    "SELECT 1 FROM t WHERE created = '2023-01-01'"
+    `SELECT 1 FROM t WHERE created = '2023-01-01'::"pg_catalog"."timestamp"`
   );
 });
 
@@ -175,7 +175,7 @@ test('a LIKE parameter is bound to a pattern, not to a common value', async () =
   );
 
   await expect(bind.replaceParameters('SELECT id FROM t WHERE name LIKE $1')).resolves.toBe(
-    "SELECT id FROM t WHERE name LIKE '%test%'"
+    "SELECT id FROM t WHERE name LIKE '%sample%'"
   );
 });
 
@@ -205,7 +205,7 @@ test('each parameter of a join is bound from the statistics of its own column', 
     JOIN orders o ON u.id = o.user_id
     WHERE u.status = 'active'::"pg_catalog"."text"
     AND o.amount BETWEEN '10'::"pg_catalog"."float8" AND '100'::"pg_catalog"."float8"
-    AND o.order_date > '2023-01-15'`);
+    AND o.order_date > '2023-01-15'::"pg_catalog"."timestamp"`);
 });
 
 test('a statement outside a SELECT gets values guessed from the column names', async () => {
@@ -417,12 +417,16 @@ test('a column of another type is bound from its histogram', async () => {
 });
 
 test.each([
-  ['text', 'c = $1', "c = 'sample_value'"],
-  ['time', 'c = $1', "c = '12:00:00'"],
-  ['time', 'c BETWEEN $1 AND $2', "c BETWEEN '12:00:00' AND '12:00:00'"],
+  ['text', 'c = $1', `c = 'sample_value'::"pg_catalog"."text"`],
+  ['time', 'c = $1', `c = '12:00:00'::"pg_catalog"."time"`],
+  ['time', 'c BETWEEN $1 AND $2', `c BETWEEN '12:00:00'::"pg_catalog"."time" AND '12:00:00'::"pg_catalog"."time"`],
   ['uuid', 'c = $1', `c = '00000000-0000-0000-0000-000000000000'::"pg_catalog"."uuid"`],
   ['tsvector', 'c = $1', 'c = NULL::"pg_catalog"."tsvector"'],
-  ['date', 'c + $1 > now()', "c + '1 day'::interval > now()"],
+  ['date', 'c + $1 > now()', 'c + 44 > now()'],
+  ['int4', 'c + $1 > 5', 'c + 44 > 5'],
+  ['int4', 'c % $1 = 0', "c % '44' = 0"],
+  ['_int4', 'c @> ARRAY[$1]', `c @> ARRAY['41'::"pg_catalog"."int4"]`],
+  ['int4range', 'c @> $1::int', "c @> '41'::int"],
   ['time', "c + $1 > '01:00'", "c + '1 day'::interval > '01:00'"],
   ['interval', "c * $1 > '1 day'", "c * 44 > '1 day'"],
 ])('a %s column without statistics gets a valid value in %s', async (type, condition, bound) => {
@@ -444,6 +448,24 @@ test.each([
     'CASE branches that are all parameters',
     'SELECT sum(CASE WHEN true THEN $1 ELSE $2 END)',
     'SELECT sum(CASE WHEN true THEN 44 ELSE 44 END)',
+  ],
+  ['a condition of its own', 'SELECT 1 WHERE $1', 'SELECT 1 WHERE true'],
+  ['a sort item', 'SELECT 1 ORDER BY $1', "SELECT 1 ORDER BY 'sample_value'::text"],
+  ['a pattern and its escape', "SELECT 'a' LIKE $1 ESCAPE $2", "SELECT 'a' LIKE '%sample%' ESCAPE '!'"],
+  [
+    'a value an interval is added to',
+    "SELECT $1 + interval '1 day'",
+    "SELECT '2023-01-01'::timestamp + interval '1 day'",
+  ],
+  [
+    'a value beside a cast column',
+    'SELECT 1 FROM t WHERE c::date = $1',
+    "SELECT 1 FROM t WHERE c::date = '2023-01-01'",
+  ],
+  [
+    'an id whose name contains "date"',
+    'DELETE FROM t WHERE candidate_id = $1',
+    "DELETE FROM t WHERE candidate_id = '44'",
   ],
   ['a cast', 'SELECT $1::date', "SELECT '2023-01-01'::date"],
   ['an array cast', 'SELECT $1::int[]', 'SELECT NULL::int[]'],
@@ -476,6 +498,24 @@ test('a parameter compared with the elements of an array column gets a value of 
   const bind = bindParams(columnStatsDriver({ t: ['tags'] }, { 't.tags': tags }));
 
   await expect(bind.replaceParameters('SELECT 1 FROM t WHERE $1 = ANY(tags)')).resolves.toBe(
-    "SELECT 1 FROM t WHERE '41' = ANY(tags)"
+    `SELECT 1 FROM t WHERE '41'::"pg_catalog"."int4" = ANY(tags)`
+  );
+});
+
+test('an enum column without statistics binds ANY to an empty array', async () => {
+  const mood = { ...NO_VALUES, type_schema: 'public', type_name: 'mood' };
+  const bind = bindParams(columnStatsDriver({ t: ['feeling'] }, { 't.feeling': mood }));
+
+  await expect(bind.replaceParameters('SELECT 1 FROM t WHERE feeling = ANY($1)')).resolves.toBe(
+    "SELECT 1 FROM t WHERE feeling = ANY('{}')"
+  );
+});
+
+test('an equality on a unique text column does not put a row value from its histogram into the query', async () => {
+  const email = statsRow('text', { histogram_bounds: '{a@example.com,b@example.com,c@example.com}' });
+  const bind = bindParams(columnStatsDriver({ t: ['email'] }, { 't.email': email }));
+
+  await expect(bind.replaceParameters('SELECT 1 FROM t WHERE email = $1')).resolves.toBe(
+    `SELECT 1 FROM t WHERE email = 'sample_value'::"pg_catalog"."text"`
   );
 });

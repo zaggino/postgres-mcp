@@ -1,28 +1,10 @@
-import * as cell from './cells.ts';
-import type { ParameterRole, ParameterUse } from './column-collector.ts';
+import type { ColumnKind, ColumnProfile } from './column-profile.ts';
+import { columnKind } from './column-profile.ts';
 import { identifier, literal } from './literal.ts';
-import type { Row } from './sql-driver.ts';
-import { parseArrayLiteral } from './type-parsers.ts';
+import type { ParameterRole, ParameterUse } from './parameter-uses.ts';
 
 /** SQL text written by this module, not read from the database. */
 type Sql = string;
-
-/** How a column's values are written, classified once from the column's type. */
-type ColumnKind = 'integer' | 'float' | 'interval' | 'text' | 'temporal' | 'timeOfDay' | 'boolean' | 'other';
-
-/** A column's type and the pg_stats statistics of it; a list is absent when pg has none. */
-export interface ColumnProfile {
-  kind: ColumnKind;
-  /** The type's name in `pg_type`, the base type's for a domain. */
-  typeName: string;
-  /** The cast to the column's type; undefined for a type outside `pg_catalog`, which restricted mode refuses to name. */
-  cast: Sql | undefined;
-  /** Raw text of each element; null is a NULL element. */
-  commonVals: (string | null)[] | null;
-  /** Frequencies of `commonVals`, in the same order. */
-  commonFreqs: number[] | null;
-  histogramBounds: (string | null)[] | null;
-}
 
 function includesAny(text: string, needles: readonly string[]): boolean {
   return needles.some((needle) => text.includes(needle));
@@ -34,80 +16,6 @@ function includesAny(text: string, needles: readonly string[]): boolean {
  */
 function typedLiteral(value: string, { cast }: ColumnProfile): Sql {
   return `${literal(value)}${cast ?? ''}`;
-}
-
-function isStatList(value: unknown): value is (string | null)[] {
-  return Array.isArray(value) && value.every((item) => item === null || typeof item === 'string');
-}
-
-/** A pg_stats anyarray column is raw `{a,b}` text; NULL, or anything but a flat list, means no usable statistics. */
-function parseStatList(raw: string | null): (string | null)[] | null {
-  if (raw === null) {
-    return null;
-  }
-  try {
-    const parsed: unknown = parseArrayLiteral(raw, ',', (value) => value);
-    if (isStatList(parsed)) {
-      return parsed;
-    }
-  } catch {
-    // A malformed array has no usable statistics.
-  }
-  return null;
-}
-
-/** The kind of a column, by its type's name in `pg_type`. */
-function columnKind(typeName: string): ColumnKind {
-  switch (typeName) {
-    case 'int2':
-    case 'int4':
-    case 'int8': {
-      return 'integer';
-    }
-    case 'float4':
-    case 'float8':
-    case 'numeric': {
-      return 'float';
-    }
-    case 'text':
-    case 'varchar':
-    case 'bpchar':
-    case 'char':
-    case 'name': {
-      return 'text';
-    }
-    case 'date':
-    case 'timestamp':
-    case 'timestamptz': {
-      return 'temporal';
-    }
-    case 'time':
-    case 'timetz': {
-      return 'timeOfDay';
-    }
-    case 'interval': {
-      return 'interval';
-    }
-    case 'bool': {
-      return 'boolean';
-    }
-    default: {
-      return 'other';
-    }
-  }
-}
-
-export function toColumnProfile(row: Row): ColumnProfile {
-  const typeSchema = cell.text(row, 'type_schema');
-  const typeName = cell.text(row, 'type_name');
-  return {
-    kind: columnKind(typeName),
-    typeName,
-    cast: typeSchema === 'pg_catalog' ? `::${identifier(typeSchema, typeName).toSql()}` : undefined,
-    commonVals: parseStatList(cell.nullableText(row, 'common_vals')),
-    commonFreqs: cell.nullableNumberArray(row, 'common_freqs'),
-    histogramBounds: parseStatList(cell.nullableText(row, 'histogram_bounds')),
-  };
 }
 
 function firstNonNull(values: (string | null)[] | null): string | undefined {
@@ -129,19 +37,26 @@ const OTHER_CONSTANTS: ReadonlyMap<string, string> = new Map([
   ['money', '41'],
 ]);
 
-/** The values written for a column that has no statistics to take one from. */
-type Defaults = Readonly<Record<'equality' | 'range' | 'lower' | 'upper', Sql>>;
+/** The uses a column without statistics has a value for. */
+type DefaultUse = 'equality' | 'range' | 'lower' | 'upper';
 
-const NOON = "'12:00:00'";
-const KIND_DEFAULTS: Readonly<Record<Exclude<ColumnKind, 'other'>, Defaults>> = {
+const NOON = '12:00:00';
+/** Unquoted text, like `OTHER_CONSTANTS`. */
+const KIND_DEFAULTS: Readonly<Record<Exclude<ColumnKind, 'other'>, Readonly<Record<DefaultUse, string>>>> = {
   integer: { equality: '41', range: '41', lower: '10', upper: '20' },
   float: { equality: '41.5', range: '41.5', lower: '10.0', upper: '20.0' },
-  interval: { equality: "'1 day'", range: "'1 day'", lower: "'1 day'", upper: "'2 days'" },
-  text: { equality: "'sample_value'", range: "'sample_value'", lower: "'m'", upper: "'n'" },
-  temporal: { equality: "'2023-01-01'", range: "'2023-01-15'", lower: "'2023-01-01'", upper: "'2023-01-31'" },
+  interval: { equality: '1 day', range: '1 day', lower: '1 day', upper: '2 days' },
+  text: { equality: 'sample_value', range: 'sample_value', lower: 'm', upper: 'n' },
+  temporal: { equality: '2023-01-01', range: '2023-01-15', lower: '2023-01-01', upper: '2023-01-31' },
   timeOfDay: { equality: NOON, range: NOON, lower: NOON, upper: NOON },
   boolean: { equality: 'true', range: 'true', lower: 'true', upper: 'true' },
 };
+
+/** The unquoted text of a constant the type accepts, or undefined for a type that has no safe one (an array type included). */
+function constantOf(typeName: string, use: DefaultUse): string | undefined {
+  const kind = columnKind(typeName);
+  return kind === 'other' ? OTHER_CONSTANTS.get(typeName) : KIND_DEFAULTS[kind][use];
+}
 
 function integerRange(typeName: string): readonly [bigint, bigint] {
   switch (typeName) {
@@ -162,7 +77,8 @@ function commonValueBound(mostCommon: string, profile: ColumnProfile, isLower: b
   const { kind, typeName } = profile;
   if (kind === 'integer' && INTEGER_PATTERN.test(mostCommon)) {
     const value = BigInt(mostCommon);
-    const adjustment = value === 0n ? 1n : (value < 0n ? -value : value) / 20n;
+    const magnitude = value < 0n ? -value : value;
+    const adjustment = value === 0n ? 1n : magnitude / 20n;
     const [min, max] = integerRange(typeName);
     const adjusted = isLower ? value - adjustment : value + adjustment;
     if (adjusted < min) {
@@ -199,14 +115,10 @@ function sampleOf({ commonVals, histogramBounds }: ColumnProfile): string | unde
   return firstNonNull(commonVals) ?? firstNonNull(histogramBounds);
 }
 
-/** A type without a kind of its own has one value for every use: its constant, else NULL. */
-function defaultsOf({ kind, typeName, cast }: ColumnProfile): Defaults {
-  if (kind !== 'other') {
-    return KIND_DEFAULTS[kind];
-  }
-  const constant = OTHER_CONSTANTS.get(typeName);
-  const value = `${constant === undefined ? 'NULL' : literal(constant)}${cast ?? ''}`;
-  return { equality: value, range: value, lower: value, upper: value };
+/** The value for a column that has no statistics to take one from: the type's constant, else NULL. */
+function defaultValue(profile: ColumnProfile, use: DefaultUse): Sql {
+  const constant = constantOf(profile.typeName, use);
+  return constant === undefined ? `NULL${profile.cast ?? ''}` : typedLiteral(constant, profile);
 }
 
 /** The index of the most frequent non-null common value, when the frequencies line up with the values; else -1. */
@@ -245,16 +157,25 @@ function boundValue(profile: ColumnProfile, use: 'lower' | 'upper'): Sql {
 
   // The first common value, when the frequencies do not line up with the values
   const firstCommon = firstNonNull(commonVals);
-  return firstCommon === undefined ? defaultsOf(profile)[use] : bound(firstCommon);
+  return firstCommon === undefined ? defaultValue(profile, use) : bound(firstCommon);
+}
+
+/** The statistics value to compare a column with. */
+function comparisonSample(profile: ColumnProfile, use: 'equality' | 'range'): string | undefined {
+  const { kind, commonVals, histogramBounds } = profile;
+  if (use === 'range') {
+    // A range takes the middle of the histogram, so it matches part of the table.
+    return histogramBounds?.[Math.floor(histogramBounds.length / 2)] ?? sampleOf(profile);
+  }
+  // A unique text column has only histogram bounds, which are real rows' values (emails, tokens) that would end up in
+  // the advisor's output, and a constant plans the same.
+  return kind === 'text' ? firstNonNull(commonVals) : sampleOf(profile);
 }
 
 /** A value to compare a column with, for equality or for a range: from the statistics, else the type's default. */
 function comparisonValue(profile: ColumnProfile, use: 'equality' | 'range'): Sql {
-  const { histogramBounds } = profile;
-  // A range takes the middle of the histogram, so it matches part of the table.
-  const middle = use === 'range' ? histogramBounds?.[Math.floor(histogramBounds.length / 2)] : undefined;
-  const sample = middle ?? sampleOf(profile);
-  return sample === undefined ? defaultsOf(profile)[use] : typedLiteral(sample, profile);
+  const sample = comparisonSample(profile, use);
+  return sample === undefined ? defaultValue(profile, use) : typedLiteral(sample, profile);
 }
 
 /** An array of one value of the column's type, to compare the column with. */
@@ -267,20 +188,24 @@ function arrayValue(profile: ColumnProfile): Sql {
   return literal(sample === undefined ? [] : [sample]);
 }
 
-/** A quoted constant the type accepts, or undefined for a type that has no safe one (an array type included). */
+/** A quoted constant of the type, or undefined for a type that has none. */
 function typeConstant(type: string): Sql | undefined {
-  const kind = columnKind(type);
-  if (kind === 'other') {
-    const constant = OTHER_CONSTANTS.get(type);
-    return constant === undefined ? undefined : literal(constant);
-  }
-  const value = KIND_DEFAULTS[kind].equality;
-  return value.startsWith("'") ? value : `'${value}'`;
+  const constant = constantOf(type, 'equality');
+  return constant === undefined ? undefined : literal(constant);
 }
 
 /** A value for a parameter that only its cast describes; the cast in the text types a NULL. */
 function castValue(type: string): Sql {
   return typeConstant(type) ?? 'NULL';
+}
+
+/** A value to compare with the elements of an array column. */
+function elementValue({ typeName, cast }: ColumnProfile): Sql {
+  // An array type is named after its element type with a leading underscore.
+  const element = typeName.replace(/^_/u, '');
+  // `ARRAY['41']` is a text[], so the element needs its own cast; a type outside `pg_catalog` gets none.
+  const elementCast = cast === undefined ? '' : `::${identifier('pg_catalog', element).toSql()}`;
+  return `${castValue(element)}${elementCast}`;
 }
 
 /** A value guessed from the column's name, quoted so Postgres reads it as the type of the other operand. */
@@ -296,8 +221,10 @@ function guessedValue(columnName: string | undefined): Sql {
   return includesAny(name, ['status', 'type', 'state']) ? "'active'" : "'44'";
 }
 
-/** The kinds an interval can be added to or subtracted from. */
-const INTERVAL_SHIFTED_KINDS: ReadonlySet<ColumnKind> = new Set(['temporal', 'timeOfDay', 'interval']);
+/** The types an interval can be added to or subtracted from; a date takes a number of days, which keeps it a date. */
+const INTERVAL_SHIFTED_TYPES: ReadonlySet<string> = new Set(['timestamp', 'timestamptz', 'time', 'timetz', 'interval']);
+
+const PATTERN = "'%sample%'";
 
 /** The value for a use that compares the parameter with a column, or bounds it. */
 function comparedValue(use: ParameterRole, columnName: string | undefined, profile: ColumnProfile | null): Sql {
@@ -307,14 +234,29 @@ function comparedValue(use: ParameterRole, columnName: string | undefined, profi
     }
     return use === 'lower' ? "'10'" : "'100'";
   }
-  return profile ? comparisonValue(profile, use === 'range' ? 'range' : 'equality') : guessedValue(columnName);
+  if (!profile) {
+    return guessedValue(columnName);
+  }
+  return comparisonValue(profile, use === 'range' ? 'range' : 'equality');
 }
 
 /** The value for one use of a parameter. */
 type UseValue = (parameter: ParameterUse, profile: ColumnProfile | null) => Sql;
 
-const comparisonUse: UseValue = ({ use, column, cast }, profile) =>
-  cast && !profile ? castValue(cast.type) : comparedValue(use, column?.name, profile);
+/** A use where a cast in the text describes the parameter fully, so `value` serves the uncast one only. */
+function uncast(value: (profile: ColumnProfile | null) => Sql): UseValue {
+  return ({ cast }, profile) => (cast ? castValue(cast.type) : value(profile));
+}
+
+const comparisonUse: UseValue = ({ use, column, cast }, profile) => {
+  // Beside a range column the cast names the type of an element, which the column's statistics do not hold.
+  if (cast && (!profile || profile.typeName.endsWith('range'))) {
+    return castValue(cast.type);
+  }
+  return comparedValue(use, column?.name, profile);
+};
+
+const otherUse = uncast(() => "'sample_value'");
 
 const USE_VALUES: Readonly<Record<ParameterRole, UseValue>> = {
   equality: comparisonUse,
@@ -323,26 +265,22 @@ const USE_VALUES: Readonly<Record<ParameterRole, UseValue>> = {
   upper: comparisonUse,
   limit: () => '100',
   offset: () => '0',
-  // An array type is named after its element type with a leading underscore.
-  element: ({ cast }, profile) => {
-    if (cast) {
-      return castValue(cast.type);
-    }
-    return profile ? castValue(profile.typeName.replace(/^_/u, '')) : "'44'";
-  },
+  element: uncast((profile) => (profile ? elementValue(profile) : "'44'")),
   array: (_parameter, profile) => (profile ? arrayValue(profile) : "'{}'"),
-  pattern: (_parameter, profile) => (profile ? "'%test%'" : "'%sample%'"),
+  pattern: () => PATTERN,
   // The column is the other operand, so a cast on the parameter says more about its type.
-  shift: ({ cast }, profile) => {
-    if (cast) {
-      return castValue(cast.type);
-    }
-    return profile && INTERVAL_SHIFTED_KINDS.has(profile.kind) ? "'1 day'::interval" : '44';
-  },
-  number: ({ cast }) => (cast ? castValue(cast.type) : '44'),
+  shift: uncast((profile) => (profile && INTERVAL_SHIFTED_TYPES.has(profile.typeName) ? "'1 day'::interval" : '44')),
+  instant: uncast(() => "'2023-01-01'::timestamp"),
+  number: uncast(() => '44'),
+  // Quoted, so Postgres reads it as the type of the other operand.
+  modulo: uncast(() => "'44'"),
   // Postgres gives a NULL the type of the sibling branch.
-  untyped: ({ cast }) => (cast ? castValue(cast.type) : 'NULL'),
-  other: ({ cast }) => (cast ? castValue(cast.type) : "'sample_value'"),
+  untyped: uncast(() => 'NULL'),
+  condition: uncast(() => 'true'),
+  // Postgres rejects a bare string as a sort or group item.
+  key: uncast(() => "'sample_value'::text"),
+  escape: uncast(() => "'!'"),
+  other: otherUse,
 };
 
 /** The SQL to write in place of a parameter; `profile` is null when the column or its type is unknown. */

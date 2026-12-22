@@ -1,7 +1,7 @@
 import type { CatalogTable } from '../sql/catalog-columns.ts';
 import * as cell from '../sql/cells.ts';
 import type { ColumnRole, ColumnUsage } from '../sql/column-collector.ts';
-import { collectColumns, compareRoles } from '../sql/column-collector.ts';
+import { collectColumns, compareRoles, strongerRole } from '../sql/column-collector.ts';
 import type { IndexDefinition } from '../sql/index-definition.ts';
 import { AstNode, loadParser, parseSqlSync } from '../sql/pg-ast.ts';
 import type { SqlExecutor } from '../sql/safe-sql.ts';
@@ -72,7 +72,7 @@ function workloadColumns(usages: readonly ColumnUsage[]): Map<string, Map<string
       for (const [column, role] of roles) {
         const seen = merged.get(column);
         merged.set(column, {
-          role: seen && compareRoles(seen.role, role) < 0 ? seen.role : role,
+          role: strongerRole(seen?.role, role),
           queries: (seen?.queries ?? 0) + 1,
         });
       }

@@ -215,16 +215,6 @@ export class AstNode {
       .map((item) => item.string('sval') ?? '');
   }
 
-  /** A field that is either one node or a list of nodes (e.g. `A_Expr.rexpr`); empty list is undefined. */
-  operand(name: string): AstNode | AstNode[] | undefined {
-    const classified = this.classified(name);
-    if (classified.kind === 'list') {
-      const list = listNodes(classified.items);
-      return list.length > 0 ? list : undefined;
-    }
-    return classified.kind === 'node' ? classified.node : undefined;
-  }
-
   private classified(name: string): AstValue {
     return classifyField(this.type, name, this.fields[name]);
   }

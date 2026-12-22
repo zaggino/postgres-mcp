@@ -206,23 +206,77 @@ export function compareRoles(a: ColumnRole, b: ColumnRole): number {
   return ROLE_RANKS[a] - ROLE_RANKS[b];
 }
 
-/** The columns a statement uses, with unqualified ones placed by the catalog. */
+/**
+ * What the statement does with a parameter. `lower` and `upper` are the bounds of a BETWEEN, `array` is the list of an
+ * `ANY` or `ALL`, and `other` covers every use that says nothing more about the value.
+ */
+export type ParameterRole =
+  | 'equality'
+  | 'range'
+  | 'lower'
+  | 'upper'
+  | 'pattern'
+  | 'array'
+  | 'arithmetic'
+  | 'limit'
+  | 'offset'
+  | 'other';
+
+/** One `$n` as written in the statement. */
+export interface ParameterUse {
+  /** `ParamRef.location`: a UTF-8 byte offset into the SQL. */
+  readonly location: number;
+  readonly use: ParameterRole;
+  /** The column the parameter is compared with or assigned to; `table` is set when the column can be placed. */
+  readonly column?: { readonly name: string; readonly table?: string };
+  /** The innermost cast around the parameter; `literal` marks the typed-literal form (`interval $1`). */
+  readonly cast?: { readonly type: string; readonly literal: boolean };
+}
+
+/** The columns and parameters a statement uses, with unqualified columns placed by the catalog. */
 export interface ColumnUsage {
   /** Table, then column, to the strongest role the statement gives it. */
   readonly columns: ReadonlyMap<string, ReadonlyMap<string, ColumnRole>>;
+  /** One entry per parameter location, in ascending location. */
+  readonly parameters: readonly ParameterUse[];
 }
 
 /** A column reference and the role of the place it was found in. */
 type Found = ColumnReference & { readonly role: ColumnRole };
 
-/** The columns of one statement, collected in one walk and resolved through `catalog`. */
+/** The column a parameter goes with: its name, and the reference the catalog places it by, if there is a scope for one. */
+interface ComparedColumn {
+  readonly name: string;
+  readonly reference?: ColumnReference | undefined;
+}
+
+/** What a comparison or clause says about the parameter at a location, before the walk reaches the parameter. */
+interface Note {
+  readonly use: ParameterRole;
+  /** A ColumnRef still to be read at the parameter's level, or the name an UPDATE SET assigns to. */
+  readonly column?: AstNode | string | undefined;
+}
+
+/** A parameter the walk reached. */
+interface FoundParameter {
+  readonly location: number;
+  readonly use: ParameterRole;
+  readonly column: ComparedColumn | undefined;
+  readonly cast: ParameterUse['cast'];
+}
+
+/** The columns and parameters of one statement, collected in one walk and resolved through `catalog`. */
 export async function collectColumns(stmt: AstNode, catalog: CatalogColumns): Promise<ColumnUsage> {
   const walk = new ColumnWalk();
   walk.statement(stmt);
   // Qualified references go first. `SqlBindParams` gives a bare table name to the first table of that name, so the
   // order of the tables matters.
   const found = walk.found.toSorted((a, b) => Number('scopes' in a) - Number('scopes' in b));
-  const owners = await catalog.resolve(found);
+  const parameters = [...walk.parameters.values()].toSorted((a, b) => a.location - b.location);
+  // Resolved in the same call, after the column references, which alone make up `columns`.
+  const compared = parameters.flatMap((parameter) => parameter.column?.reference ?? []);
+  const owners = await catalog.resolve([...found, ...compared]);
+  const tables = new Map(compared.map((reference, index) => [reference, owners[found.length + index]?.[0]]));
   const columns = new Map<string, Map<string, ColumnRole>>();
   for (const [index, { column, role }] of found.entries()) {
     for (const table of owners[index] ?? []) {
@@ -237,7 +291,21 @@ export async function collectColumns(stmt: AstNode, catalog: CatalogColumns): Pr
       }
     }
   }
-  return { columns };
+  return { columns, parameters: parameters.map((parameter) => parameterUse(parameter, tables)) };
+}
+
+/** A found parameter as reported, its column carrying the table `tables` places it in. */
+function parameterUse(
+  { location, use, column, cast }: FoundParameter,
+  tables: ReadonlyMap<ColumnReference, string | undefined>
+): ParameterUse {
+  const table = column?.reference === undefined ? undefined : tables.get(column.reference);
+  return {
+    location,
+    use,
+    ...(column && { column: { name: column.name, ...(table !== undefined && { table }) } }),
+    ...(cast && { cast }),
+  };
 }
 
 /** Where a walk is: the scopes of the query levels around it (innermost last) and the CTE names visible there. */
@@ -287,6 +355,68 @@ function stepsAt(level: Level, nodes: readonly (AstNode | undefined)[], role: Co
   return nodes.flatMap((node) => (node ? [{ node, level, role }] : []));
 }
 
+const COMPARISON_USES: ReadonlyMap<string, ParameterRole> = new Map([
+  ['=', 'equality'],
+  ['<>', 'equality'],
+  ['<', 'range'],
+  ['>', 'range'],
+  ['<=', 'range'],
+  ['>=', 'range'],
+  ['+', 'arithmetic'],
+  ['-', 'arithmetic'],
+  ['*', 'arithmetic'],
+  ['/', 'arithmetic'],
+  ['%', 'arithmetic'],
+]);
+
+/** The A_Expr kinds, besides a plain operator, that compare their two operands. */
+const PAIRED_KIND_USES: ReadonlyMap<string, ParameterRole> = new Map([
+  ['AEXPR_DISTINCT', 'equality'],
+  ['AEXPR_NOT_DISTINCT', 'equality'],
+  ['AEXPR_NULLIF', 'equality'],
+  ['AEXPR_LIKE', 'pattern'],
+  ['AEXPR_ILIKE', 'pattern'],
+  ['AEXPR_SIMILAR', 'pattern'],
+]);
+
+/** The functions the grammar wraps a LIKE or SIMILAR TO pattern in; the pattern is the first argument. */
+const PATTERN_WRAPPERS: ReadonlySet<string> = new Set(['like_escape', 'similar_to_escape']);
+
+/** The ParamRef an operand is, possibly under casts or the function around a pattern. */
+function parameterIn(node: AstNode | undefined): AstNode | undefined {
+  if (node?.is('TypeCast')) {
+    return parameterIn(node.node('arg'));
+  }
+  if (node?.is('FuncCall') && PATTERN_WRAPPERS.has(node.strings('funcname').at(-1) ?? '')) {
+    return parameterIn(node.nodes('args')[0]);
+  }
+  return node?.is('ParamRef') ? node : undefined;
+}
+
+/**
+ * The column a ColumnRef names at `level`, or undefined for a star. It has no reference outside every SelectStmt, nor
+ * for a qualifier no scope knows.
+ */
+function columnAt(node: AstNode, level: Level): ComparedColumn | undefined {
+  const fields = node.nodes('fields').map((field) => (field.is('String') ? (field.string('sval') ?? '') : '*'));
+  const name = fields.at(-1);
+  if (name === undefined || fields.includes('*')) {
+    return undefined;
+  }
+  if (level.scopes.length === 0) {
+    return { name };
+  }
+  if (fields.length === 1) {
+    const scopes = level.scopes.toReversed().map((levelScope) => levelScope.candidate);
+    return { name, reference: { column: name, scopes } };
+  }
+  // Qualified column (u.name, or s.t.name), possibly of an enclosing query (a correlated reference).
+  const relname = fields.length <= 3 ? fields.at(-2) : undefined;
+  const schema = fields.length === 3 ? fields.at(-3) : undefined;
+  const table = relname === undefined ? undefined : tableForQualifier(level.scopes, relname, schema);
+  return { name, reference: table === undefined ? undefined : { column: name, table } };
+}
+
 /** The name a ColumnRef gives when it is a single name, as a target-list alias in ORDER BY would be. */
 function singleName(node: AstNode | undefined): string | undefined {
   const fields = node?.is('ColumnRef') ? node.nodes('fields') : [];
@@ -325,9 +455,16 @@ function isStar(value: AstNode | undefined): boolean {
  * content, GROUP BY, DISTINCT and WINDOW are used (`ColumnRole`). A column a filter compares for equality
  * (`comparesForEquality`) is an equality. A target-list alias or position is resolved only in its own level's
  * ORDER BY and DISTINCT ON, as Postgres does; everywhere else a single name is an input column.
+ *
+ * Every ParamRef reached is recorded once. The node that says how a parameter is used (a comparison, an UPDATE SET,
+ * LIMIT or OFFSET, a cast) is above it in the tree, so it leaves a note under the parameter's location first.
  */
 class ColumnWalk {
   readonly found: Found[] = [];
+  /** By location: an ORDER BY alias walks its target a second time. */
+  readonly parameters = new Map<number, FoundParameter>();
+  private readonly notes = new Map<number, Note>();
+  private readonly casts = new Map<number, NonNullable<ParameterUse['cast']>>();
 
   /** Walks a statement; one that is no SelectStmt contributes the SelectStmts inside it. */
   statement(stmt: AstNode): void {
@@ -344,7 +481,10 @@ class ColumnWalk {
   /** Walks a node, walking each SelectStmt reached as a query level inside the step's level. */
   private walk(step: Step): void {
     const { node, role } = step;
-    if (node.is('SelectStmt')) {
+    this.noteParameters(node);
+    if (node.is('ParamRef')) {
+      this.parameter(node, step.level);
+    } else if (node.is('SelectStmt')) {
       this.select(node, step.level);
     } else if (node.is('ColumnRef')) {
       this.columnRef(node, step.level, role);
@@ -377,6 +517,8 @@ class ColumnWalk {
   private select(select: AstNode, outer: Level): void {
     const own = cteNamesOf(select.node('withClause'));
     const ctes = own.length === 0 ? outer.ctes : new Set([...outer.ctes, ...own]);
+    this.note(select.node('limitCount'), 'limit');
+    this.note(select.node('limitOffset'), 'offset');
     const fromItems = select.nodes('fromClause');
     const setOperation = (select.string('op') ?? 'SETOP_NONE') !== 'SETOP_NONE';
     const level: Level = { scopes: [...outer.scopes, scopeOf(fromItems, ctes, setOperation)], ctes };
@@ -458,23 +600,105 @@ class ColumnWalk {
    */
   private columnRef(node: AstNode, level: Level, role: ColumnRole | undefined): void {
     // A column outside every SelectStmt (in an UPDATE, say) is not collected.
-    const scope = level.scopes.at(-1);
-    const fields = node.nodes('fields').map((field) => (field.is('String') ? (field.string('sval') ?? '') : '*'));
-    const column = fields.at(-1);
-    if (role === undefined || !scope || column === undefined || fields.includes('*')) {
+    const reference = columnAt(node, level)?.reference;
+    if (role !== undefined && reference) {
+      this.found.push({ ...reference, role });
+    }
+  }
+
+  /** Records a parameter with what was noted about its location. */
+  private parameter(node: AstNode, level: Level): void {
+    const location = node.number('location') ?? 0;
+    if (this.parameters.has(location)) {
       return;
     }
-    if (fields.length === 1) {
-      const scopes = level.scopes.toReversed().map((levelScope) => levelScope.candidate);
-      this.found.push({ column, scopes, role });
-    } else if (fields.length === 2 || fields.length === 3) {
-      // Qualified column (u.name, or s.t.name), possibly of an enclosing query (a correlated reference).
-      const relname = fields.at(-2);
-      const schema = fields.length === 3 ? fields.at(-3) : undefined;
-      const table = relname === undefined ? undefined : tableForQualifier(level.scopes, relname, schema);
-      if (table !== undefined) {
-        this.found.push({ column, table, role });
+    const note = this.notes.get(location);
+    const column = note?.column;
+    this.parameters.set(location, {
+      location,
+      use: note?.use ?? 'other',
+      column: typeof column === 'string' ? { name: column } : column && columnAt(column, level),
+      cast: this.casts.get(location),
+    });
+  }
+
+  /** Notes what `node` says about the parameters directly under it. */
+  private noteParameters(node: AstNode): void {
+    if (node.is('A_Expr')) {
+      this.comparison(node);
+    } else if (node.is('TypeCast')) {
+      this.cast(node);
+    } else if (node.is('UpdateStmt')) {
+      for (const target of node.nodes('targetList')) {
+        this.note(target.node('val'), 'equality', target.string('name'));
       }
+    }
+  }
+
+  private cast(node: AstNode): void {
+    const argument = node.node('arg');
+    const type = node.node('typeName')?.strings('names').at(-1);
+    if (argument?.is('ParamRef') && type !== undefined) {
+      // The typed-literal form is the only cast the parser gives no location.
+      const literal = node.number('location') === -1;
+      this.casts.set(argument.number('location') ?? 0, { type: type.toLowerCase(), literal });
+    }
+  }
+
+  private comparison(node: AstNode): void {
+    const kind = node.string('kind') ?? '';
+    const left = node.node('lexpr');
+    const right = node.node('rexpr');
+    const items = right?.is('List') ? right.nodes('items') : [];
+    if (kind === 'AEXPR_OP') {
+      this.pair(left, right, COMPARISON_USES.get(node.strings('name').at(-1) ?? '') ?? 'other');
+    } else if (kind === 'AEXPR_IN') {
+      for (const item of items) {
+        this.pair(left, item, 'equality');
+      }
+    } else if (kind.includes('BETWEEN')) {
+      this.between(left, items);
+    } else if (kind === 'AEXPR_OP_ANY' || kind === 'AEXPR_OP_ALL') {
+      this.note(right, 'array', left);
+    } else {
+      const use = PAIRED_KIND_USES.get(kind);
+      if (use) {
+        this.pair(left, right, use);
+      }
+    }
+  }
+
+  /** Notes the bounds of a BETWEEN, and the value they bound when that is the parameter. */
+  private between(value: AstNode | undefined, bounds: readonly AstNode[]): void {
+    const [lower, upper] = bounds;
+    this.note(
+      value,
+      'range',
+      bounds.find((bound) => bound.is('ColumnRef'))
+    );
+    this.note(lower, 'lower', value);
+    this.note(upper, 'upper', value);
+  }
+
+  /** Notes two compared operands, either of which may be the parameter; rows are compared by position. */
+  private pair(left: AstNode | undefined, right: AstNode | undefined, use: ParameterRole): void {
+    if (left?.is('RowExpr') && right?.is('RowExpr')) {
+      const others = right.nodes('args');
+      for (const [index, item] of left.nodes('args').entries()) {
+        this.pair(item, others[index], use);
+      }
+      return;
+    }
+    this.note(left, use, right);
+    this.note(right, use, left);
+  }
+
+  /** Notes the parameter `operand` is, if it is one. `other` counts as its column only when it is one. */
+  private note(operand: AstNode | undefined, use: ParameterRole, other?: AstNode | string): void {
+    const parameter = parameterIn(operand);
+    if (parameter) {
+      const column = typeof other === 'string' || other?.is('ColumnRef') ? other : undefined;
+      this.notes.set(parameter.number('location') ?? 0, { use, column });
     }
   }
 }

@@ -1,7 +1,7 @@
 import { beforeAll, expect, test } from 'vitest';
 
 import { CatalogColumns } from '../../../src/sql/catalog-columns.ts';
-import type { ColumnRole } from '../../../src/sql/column-collector.ts';
+import type { ColumnRole, ParameterUse } from '../../../src/sql/column-collector.ts';
 import { collectColumns, compareRoles, TableAliasVisitor } from '../../../src/sql/column-collector.ts';
 import { AstNode, loadParser, parseSql } from '../../../src/sql/pg-ast.ts';
 import { catalogExecutor } from '../../support/catalog.ts';
@@ -411,4 +411,132 @@ test('a one-part qualifier does not match the relname of an aliased table', asyn
   });
 
   expect(used).toEqual({ 'a.t': ['id'], 'b.t': ['c', 'id'] });
+});
+
+/** The parameters of a statement, each with its `$n` as written in place of the location. */
+async function parametersOf(
+  sql: string,
+  catalog: Record<string, string[]> = {}
+): Promise<(Omit<ParameterUse, 'location'> & { param: string })[]> {
+  const { stmts } = await parseSql(sql);
+  const stmt = AstNode.from(stmts[0]?.stmt);
+  if (!stmt) {
+    throw new Error(`no statement in ${sql}`);
+  }
+  const { parameters } = await collectColumns(stmt, new CatalogColumns(catalogExecutor(catalog)));
+  return parameters.map(({ location, ...use }) => ({
+    param: /^\$\d+/u.exec(sql.slice(location))?.[0] ?? '',
+    ...use,
+  }));
+}
+
+const id = { name: 'id', table: 'users' };
+const age = { name: 'age', table: 'users' };
+const name = { name: 'name', table: 'users' };
+
+test.each<[string, string, unknown[]]>([
+  [
+    'IN items are equalities',
+    'SELECT 1 FROM users WHERE id IN ($1, $2)',
+    [
+      { param: '$1', use: 'equality', column: id },
+      { param: '$2', use: 'equality', column: id },
+    ],
+  ],
+  [
+    'a NOT IN item is an equality',
+    'SELECT 1 FROM users WHERE id NOT IN ($1)',
+    [{ param: '$1', use: 'equality', column: id }],
+  ],
+  [
+    'the parameter of ANY is an array, with its cast',
+    'SELECT 1 FROM users WHERE id = ANY($1::int[])',
+    [{ param: '$1', use: 'array', column: id, cast: { type: 'int4', literal: false } }],
+  ],
+  [
+    'BETWEEN gives a lower and an upper bound',
+    'SELECT 1 FROM users WHERE age BETWEEN $1 AND $2',
+    [
+      { param: '$1', use: 'lower', column: age },
+      { param: '$2', use: 'upper', column: age },
+    ],
+  ],
+  [
+    'a parameter on the left is compared with the column on the right',
+    'SELECT 1 FROM users WHERE $1 < age',
+    [{ param: '$1', use: 'range', column: age }],
+  ],
+  [
+    'rows pair their items by position',
+    'SELECT 1 FROM users WHERE (id, age) IN (($1, $2))',
+    [
+      { param: '$1', use: 'equality', column: id },
+      { param: '$2', use: 'equality', column: age },
+    ],
+  ],
+  [
+    'patterns are found inside the escape functions of the grammar',
+    'SELECT 1 FROM users WHERE name NOT ILIKE $1 OR name SIMILAR TO $2',
+    [
+      { param: '$1', use: 'pattern', column: name },
+      { param: '$2', use: 'pattern', column: name },
+    ],
+  ],
+  [
+    'a cast keeps the comparison',
+    'SELECT 1 FROM users WHERE id = $1::uuid',
+    [{ param: '$1', use: 'equality', column: id, cast: { type: 'uuid', literal: false } }],
+  ],
+  [
+    'a typed literal is marked, and a computed operand gives no column',
+    'SELECT 1 FROM users WHERE age > now() - interval $1',
+    [{ param: '$1', use: 'arithmetic', cast: { type: 'interval', literal: true } }],
+  ],
+  [
+    'LIMIT and OFFSET',
+    'SELECT 1 FROM users LIMIT $1::int8 OFFSET $2',
+    [
+      { param: '$1', use: 'limit', cast: { type: 'int8', literal: false } },
+      { param: '$2', use: 'offset' },
+    ],
+  ],
+  [
+    'a select-list parameter reached again through ORDER BY is listed once',
+    'SELECT age + $1 AS total FROM users ORDER BY total',
+    [{ param: '$1', use: 'arithmetic', column: age }],
+  ],
+  [
+    'a correlated subquery places each column at its own level',
+    'SELECT 1 FROM users u WHERE EXISTS (SELECT 1 FROM orders o WHERE o.total > $1 AND u.age = $2)',
+    [
+      { param: '$1', use: 'range', column: { name: 'total', table: 'orders' } },
+      { param: '$2', use: 'equality', column: age },
+    ],
+  ],
+  [
+    'outside a SELECT a column has a name only',
+    'DELETE FROM users WHERE id = $1',
+    [{ param: '$1', use: 'equality', column: { name: 'id' } }],
+  ],
+  [
+    'an UPDATE assignment is an equality with its column',
+    'UPDATE users SET name = $1::text WHERE age < $2',
+    [
+      { param: '$1', use: 'equality', column: { name: 'name' }, cast: { type: 'text', literal: false } },
+      { param: '$2', use: 'range', column: { name: 'age' } },
+    ],
+  ],
+  [
+    'a parameter nothing describes is still listed',
+    'INSERT INTO users (id) VALUES ($1)',
+    [{ param: '$1', use: 'other' }],
+  ],
+])('parameters: %s', async (_behaviour, sql, expected) => {
+  await expect(parametersOf(sql, { users: ['id', 'age', 'name'], orders: ['total'] })).resolves.toEqual(expected);
+});
+
+test('a compared column adds nothing to the columns of the statement', async () => {
+  const { used } = await columnsOf('SELECT 1 FROM users LIMIT (CASE WHEN age > $1 THEN 1 END)', { users: ['age'] });
+
+  expect(used).toEqual({});
 });

@@ -9,6 +9,7 @@ export class IdleTimer {
   readonly #idleMs: number;
   readonly #onIdle: () => void;
   #holds = 0;
+  #stopped = false;
   #timer: NodeJS.Timeout | undefined;
   #deadline: number | null = null;
 
@@ -28,7 +29,7 @@ export class IdleTimer {
 
   hold(): void {
     this.#holds += 1;
-    this.clear();
+    this.#cancel();
   }
 
   /** Ends one `hold`; the idle time starts when the last one ends. */
@@ -39,20 +40,25 @@ export class IdleTimer {
     }
   }
 
-  /** Cancels the pending timer and leaves the holds as they are. */
-  clear(): void {
+  /** Ends the timer for good: `onIdle` is not called any more, whichever holds end later. */
+  stop(): void {
+    this.#stopped = true;
+    this.#cancel();
+  }
+
+  #cancel(): void {
     clearTimeout(this.#timer);
     this.#timer = undefined;
     this.#deadline = null;
   }
 
   #arm(): void {
-    if (this.#idleMs <= 0) {
+    if (this.#stopped || this.#idleMs <= 0) {
       return;
     }
     this.#deadline = Date.now() + this.#idleMs;
     this.#timer = setTimeout(() => {
-      this.clear();
+      this.#cancel();
       this.#onIdle();
     }, this.#idleMs);
     this.#timer.unref();

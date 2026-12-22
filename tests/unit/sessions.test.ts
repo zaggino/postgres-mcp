@@ -29,6 +29,7 @@ test('a response that closes after its session was removed closes nothing later'
 
   store.add('s', transport, { closed: false, once });
   store.remove('s');
+  expect(once).toHaveBeenCalledOnce();
   once.mock.lastCall?.[1]();
   await vi.advanceTimersByTimeAsync(60_001);
 

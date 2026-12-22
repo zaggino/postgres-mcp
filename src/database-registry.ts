@@ -152,16 +152,15 @@ class IdlePool {
       return await fn(conn);
     } finally {
       this.#idle.release();
-      if (this.#onDrained && !this.#idle.busy) {
-        // A retired pool closes at once, so the timer `release` started must not stay pending.
-        this.#idle.clear();
-        this.#onDrained(undefined);
+      if (!this.#idle.busy) {
+        this.#onDrained?.(undefined);
       }
     }
   }
 
+  /** Closes the pool now, for good: a `use` after it would open a pool that never closes when idle. */
   async close(): Promise<void> {
-    this.#idle.clear();
+    this.#idle.stop();
     await this.#detach()?.close();
   }
 
@@ -171,7 +170,7 @@ class IdlePool {
    * the pool out first, as the registry does by removing it from `#pools`.
    */
   async retire(): Promise<void> {
-    this.#idle.clear();
+    this.#idle.stop();
     if (this.#idle.busy) {
       const { promise, resolve } = Promise.withResolvers<undefined>();
       this.#onDrained = resolve;

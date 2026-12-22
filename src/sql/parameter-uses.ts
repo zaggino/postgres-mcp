@@ -1,11 +1,13 @@
 import type { ColumnReference } from './catalog-columns.ts';
-import { isTemporal } from './column-profile.ts';
+import type { Cast } from './expressions.ts';
+import { builtInName, castOf, columnIn, isInterval, isNull, resultsOf } from './expressions.ts';
 import type { AstNode } from './pg-ast.ts';
+import { differsByInterval } from './pg-types.ts';
 import type { ComparedColumn, Level } from './query-scope.ts';
 import { comparedColumnAt, levelsOf } from './query-scope.ts';
 
-/** What the statement does with a parameter. */
-export type ParameterUseKind =
+/** The uses that compare or bound, which a column or a type has a value for. */
+export type ComparisonUse =
   /** Compared for equality, or assigned. */
   | 'equality'
   /** Compared with `<`, `>`, `<=` or `>=`. */
@@ -13,11 +15,19 @@ export type ParameterUseKind =
   /** The lower bound of a BETWEEN. */
   | 'lower'
   /** The upper bound of a BETWEEN. */
-  | 'upper'
+  | 'upper';
+
+/** What the statement does with a parameter. */
+export type ParameterUseKind =
+  | ComparisonUse
   /** A LIKE, ILIKE or SIMILAR TO pattern. */
   | 'pattern'
   /** The escape character of a pattern. */
   | 'escape'
+  /** The field name of `date_trunc` or `date_part`. */
+  | 'unit'
+  /** The time zone of `AT TIME ZONE`. */
+  | 'zone'
   /** The list of an `ANY` or `ALL`, or an array operand. */
   | 'array'
   /** Compared with the elements of an array. */
@@ -50,6 +60,10 @@ export type ParameterUseKind =
   /** Every use that says nothing more about the value. */
   | 'other';
 
+export function isComparisonUse(use: ParameterUseKind): use is ComparisonUse {
+  return use === 'equality' || use === 'range' || use === 'lower' || use === 'upper';
+}
+
 /** One `$n` as written in the statement. */
 export interface ParameterUse {
   /** `ParamRef.location`: a UTF-8 byte offset into the SQL. */
@@ -64,7 +78,7 @@ export interface ParameterUse {
    * The type the value must have, an array type ending in `[]`: the innermost cast around the parameter, else the cast
    * of the operand it is compared with. `literal` marks the typed-literal form (`interval $1`).
    */
-  readonly cast?: { readonly type: string; readonly literal: boolean };
+  readonly cast?: Cast;
 }
 
 /** The parameter an operand is. */
@@ -109,9 +123,6 @@ const PAIRED_KIND_USES: ReadonlyMap<string, ParameterUseKind> = new Map([
 /** The operators that read an `ARRAY[...]` operand element by element. */
 const ARRAY_OPERATORS: ReadonlySet<string> = new Set(['=', '<>', '@>', '<@', '&&']);
 
-/** The uses whose value takes the type the other operand is cast to. */
-const TYPED_BY_OPERAND: ReadonlySet<ParameterUseKind> = new Set(['equality', 'range', 'lower', 'upper']);
-
 /** The functions and keywords that give the current timestamp. */
 const INSTANT_FUNCTIONS: ReadonlySet<string> = new Set([
   'now',
@@ -126,15 +137,6 @@ const INSTANT_KEYWORDS: ReadonlySet<string> = new Set([
   'SVFOP_LOCALTIMESTAMP_N',
 ]);
 
-/** The functions whose results are values like one argument's, by the position of that argument. */
-const COLUMN_ARGUMENTS: ReadonlyMap<string, number> = new Map([
-  ['min', 0],
-  ['max', 0],
-  ['date_trunc', 1],
-  // `x AT TIME ZONE zone`
-  ['timezone', 1],
-]);
-
 /** The bit of `WindowDef.frameOptions` that marks a RANGE frame. */
 const FRAMEOPTION_RANGE = 0x00_00_02;
 
@@ -146,68 +148,21 @@ function useOfOperator(names: readonly string[]): ParameterUseKind {
   return COMPARISON_USES.get(names.at(-1) ?? '=') ?? 'other';
 }
 
+/** An `ARRAY[...]` operand: its elements, and the type the innermost array cast around it gives each of them. */
+interface ArrayOperand {
+  readonly elements: readonly AstNode[];
+  readonly elementCast: Cast | undefined;
+}
+
 /** The `ARRAY[...]` an operand is, possibly under casts. */
-function arrayIn(node: AstNode | undefined): AstNode | undefined {
+function arrayIn(node: AstNode | undefined): ArrayOperand | undefined {
   if (node?.is('TypeCast')) {
-    return arrayIn(node.node('arg'));
+    const inner = arrayIn(node.node('arg'));
+    const type = castOf(node)?.type;
+    const elementCast = type?.endsWith('[]') ? { type: type.slice(0, -2), literal: false } : undefined;
+    return inner && { elements: inner.elements, elementCast: inner.elementCast ?? elementCast };
   }
-  return node?.is('A_ArrayExpr') ? node : undefined;
-}
-
-/** The name of a called function, when it is unqualified or in `pg_catalog`. */
-function builtInName(call: AstNode): string | undefined {
-  const names = call.strings('funcname');
-  return names.length === 1 || names[0] === 'pg_catalog' ? names.at(-1) : undefined;
-}
-
-/** The values a CASE, COALESCE, GREATEST or LEAST chooses from; undefined for any other node. */
-function resultsOf(node: AstNode): readonly AstNode[] | undefined {
-  if (node.is('CaseExpr')) {
-    const results = [...node.nodes('args').map((when) => when.node('result')), node.node('defresult')];
-    return results.filter((result) => result !== undefined);
-  }
-  return node.is('CoalesceExpr') || node.is('MinMaxExpr') ? node.nodes('args') : undefined;
-}
-
-function isInterval(node: AstNode | undefined): boolean {
-  return node?.is('TypeCast') === true && castOf(node)?.type === 'interval';
-}
-
-/**
- * The column whose values an expression has: a column itself, the one under a function of `COLUMN_ARGUMENTS`, that of
- * the first result of a CASE, COALESCE, GREATEST or LEAST that has one, or the one an interval is added to or
- * subtracted from.
- */
-function columnIn(operand: AstNode | undefined): AstNode | undefined {
-  if (operand === undefined) {
-    return undefined;
-  }
-  if (operand.is('ColumnRef')) {
-    return operand;
-  }
-  if (operand.is('FuncCall')) {
-    const position = COLUMN_ARGUMENTS.get(builtInName(operand) ?? '');
-    return position === undefined ? undefined : columnIn(operand.nodes('args')[position]);
-  }
-  if (operand.is('A_Expr')) {
-    const operator = operand.strings('name').at(-1);
-    if (operand.string('kind') !== 'AEXPR_OP' || (operator !== '+' && operator !== '-')) {
-      return undefined;
-    }
-    const left = operand.node('lexpr');
-    const right = operand.node('rexpr');
-    if (isInterval(right)) {
-      return columnIn(left);
-    }
-    return isInterval(left) ? columnIn(right) : undefined;
-  }
-  for (const result of resultsOf(operand) ?? []) {
-    const column = columnIn(result);
-    if (column) {
-      return column;
-    }
-  }
-  return undefined;
+  return node?.is('A_ArrayExpr') ? { elements: node.nodes('elements'), elementCast: undefined } : undefined;
 }
 
 function isCurrentInstant(node: AstNode | undefined): boolean {
@@ -220,27 +175,18 @@ function isCurrentInstant(node: AstNode | undefined): boolean {
   return INSTANT_FUNCTIONS.has(builtInName(node) ?? '');
 }
 
-/** The type a TypeCast names. */
-function castOf(node: AstNode): ParameterUse['cast'] {
-  const typeName = node.node('typeName');
-  const element = typeName?.strings('names').at(-1);
-  if (!typeName || element === undefined) {
-    return undefined;
-  }
-  const type = typeName.nodes('arrayBounds').length > 0 ? `${element}[]` : element;
-  // The typed-literal form is the only cast the parser gives no location.
-  return { type, literal: node.number('location') === -1 };
-}
-
 function isPatternWrapper(node: AstNode): boolean {
   return node.is('FuncCall') && PATTERN_WRAPPERS.has(node.strings('funcname').at(-1) ?? '');
 }
 
-/** The parameter an operand is, possibly under casts or the function around a pattern, with its innermost cast. */
+/** The parameter an operand is, possibly under casts, COLLATE or the function around a pattern, with its innermost cast. */
 function parameterIn(node: AstNode | undefined): Operand | undefined {
   if (node?.is('TypeCast')) {
     const inner = parameterIn(node.node('arg'));
     return inner && { location: inner.location, cast: inner.cast ?? castOf(node) };
+  }
+  if (node?.is('CollateClause')) {
+    return parameterIn(node.node('arg'));
   }
   if (node && isPatternWrapper(node)) {
     return parameterIn(node.nodes('args')[0]);
@@ -259,11 +205,6 @@ function operandCast(operand: AstNode | undefined): ParameterUse['cast'] {
   }
   const cast = castOf(operand);
   return cast && { type: cast.type, literal: false };
-}
-
-/** Whether a node is the constant NULL, which has no type of its own. */
-function isNull(node: AstNode): boolean {
-  return node.is('A_Const') && node.fields.isnull === true;
 }
 
 /** Whether no value branch has a type: each is NULL or a parameter without a cast. */
@@ -308,6 +249,7 @@ export class ParameterUses {
       this.record(node.node('node'), 'key', level);
     } else if (node.is('FuncCall')) {
       this.record(node.node('agg_filter'), 'condition', level);
+      this.fieldArguments(node, level);
       if (isPatternWrapper(node)) {
         this.record(node.nodes('args')[1], 'escape', level);
       }
@@ -318,6 +260,18 @@ export class ParameterUses {
       }
     } else if (node.is('TypeCast') || node.is('ParamRef')) {
       this.record(node, 'other', level);
+    }
+  }
+
+  /** The arguments of a built-in call that name a field or a time zone. */
+  private fieldArguments(call: AstNode, level: Level): void {
+    const name = builtInName(call);
+    const args = call.nodes('args');
+    if (name === 'date_trunc' || name === 'date_part') {
+      this.record(args[0], 'unit', level);
+    } else if (name === 'timezone' && args.length === 2) {
+      // `x AT LOCAL` is `timezone(x)`, whose only argument is no zone.
+      this.record(args[0], 'zone', level);
     }
   }
 
@@ -334,7 +288,7 @@ export class ParameterUses {
     const isRange = ((window.number('frameOptions') ?? 0) & FRAMEOPTION_RANGE) !== 0;
     const column = isRange && order.length === 1 ? order[0]?.node('node') : undefined;
     let use: ParameterUseKind = column ? 'distance' : 'number';
-    if (column?.is('TypeCast') && isTemporal(castOf(column)?.type ?? '')) {
+    if (column?.is('TypeCast') && differsByInterval(castOf(column)?.type ?? '')) {
       use = 'duration';
     }
     this.recordAll([window.node('startOffset'), window.node('endOffset')], use, level, column);
@@ -357,9 +311,10 @@ export class ParameterUses {
       const array = arrayIn(right);
       if (array) {
         const use = useOfOperator(node.strings('name'));
-        for (const element of array.nodes('elements')) {
+        for (const element of array.elements) {
           this.pair(left, element, level, use);
         }
+        this.typeElements(array);
       } else {
         this.record(right, 'array', level, left);
         this.record(left, 'element', level, right);
@@ -382,9 +337,10 @@ export class ParameterUses {
     const leftArray = arrayIn(left);
     const array = leftArray ?? arrayIn(right);
     if (array && ARRAY_OPERATORS.has(name)) {
-      for (const element of array.nodes('elements')) {
+      for (const element of array.elements) {
         this.record(element, 'element', level, leftArray ? right : left);
       }
+      this.typeElements(array);
       this.record(leftArray ? right : left, 'array', level);
       return;
     }
@@ -399,6 +355,20 @@ export class ParameterUses {
       this.record(left, 'equality', level, right);
     } else {
       this.pair(left, right, level, useOfOperator(names));
+    }
+  }
+
+  /** An element with no cast of its own has the element type of the cast around its array. */
+  private typeElements({ elements, elementCast }: ArrayOperand): void {
+    if (!elementCast) {
+      return;
+    }
+    for (const element of elements) {
+      const parameter = parameterIn(element);
+      const found = parameter && this.found.get(parameter.location);
+      if (found && parameter.cast === undefined) {
+        this.found.set(found.location, { ...found, cast: elementCast });
+      }
     }
   }
 
@@ -487,10 +457,10 @@ export class ParameterUses {
       }
       return;
     }
-    const beside = (own: ParameterUseKind, other: AstNode | undefined): ParameterUseKind =>
+    const useAgainst = (own: ParameterUseKind, other: AstNode | undefined): ParameterUseKind =>
       own === 'shift' && isInterval(other) ? 'instant' : own;
-    this.side(left, beside(use, right), level, right);
-    this.side(right, beside(rightUse, left), level, left);
+    this.side(left, useAgainst(use, right), level, right);
+    this.side(right, useAgainst(rightUse, left), level, left);
   }
 
   /**
@@ -523,8 +493,8 @@ export class ParameterUses {
    */
   private record(operand: AstNode | undefined, use: ParameterUseKind, level: Level, other?: AstNode): void {
     // Following the column is not worth it for an operand that is no parameter.
-    const reference = parameterIn(operand) && columnIn(other);
-    this.add(operand, use, reference && comparedColumnAt(reference, level), operandCast(other));
+    const column = parameterIn(operand) && columnIn(other);
+    this.add(operand, use, column && comparedColumnAt(column, level), operandCast(other));
   }
 
   /**
@@ -543,7 +513,7 @@ export class ParameterUses {
     }
     this.found.set(parameter.location, {
       location: parameter.location,
-      cast: parameter.cast ?? (TYPED_BY_OPERAND.has(use) ? cast : undefined),
+      cast: parameter.cast ?? (isComparisonUse(use) ? cast : undefined),
       use,
       column: compared,
     });

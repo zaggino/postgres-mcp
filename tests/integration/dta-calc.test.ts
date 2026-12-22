@@ -1469,6 +1469,14 @@ describeWithPostgres('database tuning advisor', (postgres) => {
         'SELECT 1 FROM (SELECT count(*) AS type_count FROM dta_bind GROUP BY int_col) s WHERE type_count > $1',
         "SELECT 1 FROM (SELECT created + interval '1 day' AS due_date FROM dta_bind) s WHERE due_date BETWEEN $1 AND $2",
         'SELECT count(*) OVER (ORDER BY int_col RANGE $1 PRECEDING) FROM dta_bind',
+        'SELECT 1 FROM (SELECT max(created) AS last_seen FROM dta_bind GROUP BY int_col) s WHERE last_seen < $1',
+        'WITH d AS (SELECT date_trunc($1, created) AS bucket FROM dta_bind GROUP BY 1) SELECT 1 FROM d WHERE bucket >= $2',
+        'SELECT note FROM dta_bind WHERE created >= date_trunc($1, now())',
+        'SELECT note FROM dta_bind WHERE date_part($1, created) = $2',
+        'SELECT id FROM dta_bind WHERE note = $1 COLLATE "C"',
+        'SELECT note FROM dta_bind WHERE int_col = ANY($1::bigint[])',
+        'SELECT note FROM dta_bind WHERE int_col = ANY(ARRAY[$1, $2]::bigint[])',
+        'SELECT note FROM dta_bind WHERE created AT TIME ZONE $1 > now()',
       ];
 
       for (const driver of [sqlDriver, restrictedDriver(sqlDriver)]) {

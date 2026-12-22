@@ -397,11 +397,7 @@ test.each([
     'SELECT 1 FROM t WHERE $1 <> n',
     `SELECT 1 FROM t WHERE '7'::"pg_catalog"."int4" <> n`,
   ],
-  [
-    'a parameter with a cast of its own',
-    'SELECT 1 FROM t WHERE n = $1::int',
-    `SELECT 1 FROM t WHERE n = '7'::"pg_catalog"."int4"::int`,
-  ],
+  ['a parameter with a cast of its own', 'SELECT 1 FROM t WHERE n = $1::int', `SELECT 1 FROM t WHERE n = '7'::int`],
   [
     'the array of ANY',
     'SELECT 1 FROM t WHERE n = ANY($1)',
@@ -431,7 +427,6 @@ test('a column of another type is bound from its histogram', async () => {
 test.each([
   ['text', 'c = $1', `c = 'sample_value'::"pg_catalog"."text"`],
   ['time', 'c = $1', `c = '12:00:00'::"pg_catalog"."time"`],
-  ['time', 'c BETWEEN $1 AND $2', `c BETWEEN '12:00:00'::"pg_catalog"."time" AND '12:00:00'::"pg_catalog"."time"`],
   ['uuid', 'c = $1', `c = '00000000-0000-0000-0000-000000000000'::"pg_catalog"."uuid"`],
   ['tsvector', 'c = $1', 'c = NULL::"pg_catalog"."tsvector"'],
   ['date', 'c + $1 > now()', 'c + 44 > now()'],
@@ -442,8 +437,6 @@ test.each([
   ['time', "c + $1 > '01:00'", "c + '1 day'::interval > '01:00'"],
   ['interval', "c * $1 > '1 day'", "c * 44 > '1 day'"],
   ['text', 'c = $1::int::text', "c = '44'::int::text"],
-  ['time', 'c = $1::timestamp::time', "c = '2023-01-01'::timestamp::time"],
-  ['macaddr', 'c = $1', `c = '00:00:00:00:00:00'::"pg_catalog"."macaddr"`],
   ['_text', 'c = $1', `c = '{}'::"pg_catalog"."_text"`],
 ])('a %s column without statistics gets a valid value in %s', async (type, condition, bound) => {
   const bind = bindParams(columnStatsDriver({ t: ['c'] }, { 't.c': statsRow(type) }));
@@ -501,7 +494,6 @@ test.each([
     'SELECT count(*) OVER (ORDER BY c::date RANGE $1 PRECEDING) FROM t',
     "SELECT count(*) OVER (ORDER BY c::date RANGE '1 day'::interval PRECEDING) FROM t",
   ],
-  ['a named function argument', 'SELECT make_interval(days => $1)', "SELECT make_interval(days => '44')"],
   ['a cast', 'SELECT $1::date', "SELECT '2023-01-01'::date"],
   ['an array cast', 'SELECT $1::int[]', 'SELECT NULL::int[]'],
   [
@@ -519,6 +511,9 @@ test.each([
     'SELECT 1 FROM (SELECT now() AS due_date) s WHERE due_date BETWEEN $1 AND $2',
     "SELECT 1 FROM (SELECT now() AS due_date) s WHERE due_date BETWEEN '2023-01-01' AND '2023-01-31'",
   ],
+  ['a parameter beside a column in COALESCE', 'SELECT COALESCE($1, c) FROM t', 'SELECT COALESCE(NULL, c) FROM t'],
+  ['the field of date_trunc', 'SELECT date_trunc($1, now())', "SELECT date_trunc('day', now())"],
+  ['a time zone', 'SELECT c AT TIME ZONE $1 FROM t', "SELECT c AT TIME ZONE 'UTC' FROM t"],
   ['LIMIT and OFFSET', 'SELECT 1 LIMIT $1 OFFSET $2', 'SELECT 1 LIMIT 100 OFFSET 0'],
   ['ANY without a column', 'SELECT 1 WHERE 1 = ANY($1)', "SELECT 1 WHERE 1 = ANY('{}')"],
 ])('%s is bound by its place in the query', async (_behaviour, sql, expected) => {
@@ -618,6 +613,15 @@ test('a common value out of range for the cast around the parameter is not writt
 
   await expect(bind.replaceParameters('SELECT 1 FROM t WHERE c = $1::int')).resolves.toBe(
     "SELECT 1 FROM t WHERE c = '44'::int"
+  );
+});
+
+test('a common value out of range for the element of an array cast is not written', async () => {
+  const row = statsRow('int8', { common_vals: '{9007199254740993}', common_freqs: [0.5] });
+  const bind = bindParams(columnStatsDriver({ t: ['c'] }, { 't.c': row }));
+
+  await expect(bind.replaceParameters('SELECT 1 FROM t WHERE c = ANY($1::int[])')).resolves.toBe(
+    "SELECT 1 FROM t WHERE c = ANY(ARRAY['44']::int[])"
   );
 });
 

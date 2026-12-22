@@ -3,6 +3,8 @@ import { log } from '../log.ts';
 import type { CatalogColumns } from './catalog-columns.ts';
 import * as cell from './cells.ts';
 import { identifier } from './literal.ts';
+import type { ColumnKind } from './pg-types.ts';
+import { columnKind } from './pg-types.ts';
 import type { SqlExecutor } from './safe-sql.ts';
 import { SafeSqlDriver } from './safe-sql.ts';
 import type { Row } from './sql-driver.ts';
@@ -41,9 +43,6 @@ const PROFILE_QUERY = `
             WHERE c.typtype <> 'd'
             `;
 
-/** How a column's values are written, classified once from the column's type. */
-export type ColumnKind = 'integer' | 'float' | 'interval' | 'text' | 'temporal' | 'timeOfDay' | 'boolean' | 'other';
-
 /** A column's type and the pg_stats statistics of it; a list is absent when pg has none. */
 export interface ColumnProfile {
   readonly kind: ColumnKind;
@@ -59,72 +58,6 @@ export interface ColumnProfile {
   readonly commonFreqs: number[] | null;
   /** Null also for a type whose histogram bounds are not to be written into a query. */
   readonly histogramBounds: (string | null)[] | null;
-}
-
-const INT2_RANGE = [-32_768n, 32_767n] as const;
-const INT4_RANGE = [-2_147_483_648n, 2_147_483_647n] as const;
-const INT8_RANGE = [-(2n ** 63n), 2n ** 63n - 1n] as const;
-
-/** The lowest and highest value of an integer type, by its name in `pg_type`. */
-export function integerRange(typeName: string): readonly [bigint, bigint] {
-  switch (typeName) {
-    case 'int2': {
-      return INT2_RANGE;
-    }
-    case 'int4': {
-      return INT4_RANGE;
-    }
-    default: {
-      return INT8_RANGE;
-    }
-  }
-}
-
-/** The kind of a column, by its type's name in `pg_type`. */
-export function columnKind(typeName: string): ColumnKind {
-  switch (typeName) {
-    case 'int2':
-    case 'int4':
-    case 'int8': {
-      return 'integer';
-    }
-    case 'float4':
-    case 'float8':
-    case 'numeric': {
-      return 'float';
-    }
-    case 'text':
-    case 'varchar':
-    case 'bpchar':
-    case 'char':
-    case 'name': {
-      return 'text';
-    }
-    case 'date':
-    case 'timestamp':
-    case 'timestamptz': {
-      return 'temporal';
-    }
-    case 'time':
-    case 'timetz': {
-      return 'timeOfDay';
-    }
-    case 'interval': {
-      return 'interval';
-    }
-    case 'bool': {
-      return 'boolean';
-    }
-    default: {
-      return 'other';
-    }
-  }
-}
-
-/** Whether two values of a type are an interval apart, or a number of days for a date. */
-export function isTemporal(typeName: string): boolean {
-  const kind = columnKind(typeName);
-  return kind === 'temporal' || kind === 'timeOfDay' || kind === 'interval';
 }
 
 function isStatList(value: unknown): value is (string | null)[] {
@@ -155,7 +88,7 @@ function toColumnProfile(row: Row): ColumnProfile {
   // A histogram bound is one row's value and ends up in the advisor's output. Text, JSON and binary bounds are dropped
   // because they are often an email, a token or a document. Number, date and uuid bounds are row values too and are
   // kept because the plan depends on them. Common values of every type, JSON and binary included, are written into the
-  // query: they are values many rows share.
+  // query, although Postgres lists a value as common once it repeats, which can be in only a few rows.
   const keepsHistogram = (kind !== 'text' && kind !== 'other') || typeName === 'uuid' || cell.boolean(row, 'is_enum');
   return {
     kind,

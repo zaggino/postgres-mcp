@@ -28,7 +28,7 @@ async function rolesOf(
   return Object.fromEntries([...columns].map(([table, roles]) => [table, Object.fromEntries(roles)]));
 }
 
-test('only the columns of WHERE count as conditions', async () => {
+test('only the columns WHERE reads are equalities or filters', async () => {
   await expect(
     rolesOf("SELECT hobby FROM users WHERE name = 'Alice' AND age > 25", { users: ['hobby', 'name', 'age'] })
   ).resolves.toEqual({
@@ -36,7 +36,7 @@ test('only the columns of WHERE count as conditions', async () => {
   });
 });
 
-test('JOIN conditions count as conditions', async () => {
+test('the columns ON and WHERE compare with = are equalities', async () => {
   await expect(
     rolesOf(`
       SELECT u.name, o.order_date
@@ -111,7 +111,7 @@ test('condition columns of a comma join are attributed to their tables', async (
   });
 });
 
-test('ORDER BY columns count as conditions but not as filters', async () => {
+test('an ORDER BY column has the sort role', async () => {
   await expect(
     rolesOf(`
     SELECT u.name, o.order_date, o.amount
@@ -154,7 +154,7 @@ test('only columns a filter compares with =, IN or = ANY count as equalities', a
   });
 });
 
-test('an ORDER BY on a column alias counts as a condition on the column it names, not as a filter', async () => {
+test('an ORDER BY on a column alias gives the column it names the sort role', async () => {
   await expect(
     rolesOf(`
     SELECT u.name, COUNT(o.id) as order_count
@@ -171,7 +171,7 @@ test('an ORDER BY on a column alias counts as a condition on the column it names
   });
 });
 
-test('the ON conditions of a three-way join count as conditions', async () => {
+test('the columns the ON clauses of a three-way join compare are equalities', async () => {
   await expect(
     rolesOf(`
     SELECT a.x FROM a
@@ -485,10 +485,10 @@ test.each<[string, string, unknown[]]>([
   ],
   [
     'the elements of an ARRAY under ANY are compared one by one',
-    'SELECT 1 FROM users WHERE id = ANY(ARRAY[$1, $2]::int[])',
+    'SELECT 1 FROM users WHERE id = ANY(ARRAY[$1, $2::int8]::int[])',
     [
-      { param: '$1', use: 'equality', column: id },
-      { param: '$2', use: 'equality', column: id },
+      { param: '$1', use: 'equality', column: id, cast: { type: 'int4', literal: false } },
+      { param: '$2', use: 'equality', column: id, cast: { type: 'int8', literal: false } },
     ],
   ],
   [
@@ -668,7 +668,7 @@ test.each<[string, string, unknown[]]>([
   [
     'the elements of an ARRAY beside a containment operator are elements of the other side',
     'SELECT 1 FROM users WHERE ARRAY[$1]::text[] <@ tags',
-    [{ param: '$1', use: 'element', column: { name: 'tags', table: 'users' } }],
+    [{ param: '$1', use: 'element', column: { name: 'tags', table: 'users' }, cast: { type: 'text', literal: false } }],
   ],
   [
     'an interval is added to or subtracted from an instant',
@@ -860,6 +860,45 @@ test.each<[string, string, unknown[]]>([
     'a value compared with ALL of a subquery gets the column of the subquery',
     'SELECT 1 FROM users WHERE $1 > ALL (SELECT total FROM orders)',
     [{ param: '$1', use: 'range', column: total }],
+  ],
+  [
+    'max of a column behind a subquery leads to the column',
+    'SELECT 1 FROM (SELECT max(age) AS oldest FROM users) s WHERE s.oldest > $1',
+    [{ param: '$1', use: 'range', column: age }],
+  ],
+  [
+    'the field of date_trunc and date_part is a unit, and a truncated column behind a CTE is still the column',
+    'WITH c AS (SELECT date_trunc($1, age) AS bucket, date_part($2, age) FROM users) SELECT 1 FROM c WHERE bucket = $3',
+    [
+      { param: '$1', use: 'unit' },
+      { param: '$2', use: 'unit' },
+      { param: '$3', use: 'equality', column: age },
+    ],
+  ],
+  [
+    'COLLATE on either side keeps the comparison',
+    'SELECT 1 FROM users WHERE name = $1 COLLATE "C" AND name COLLATE "C" = $2 AND name LIKE $3 COLLATE "C"',
+    [
+      { param: '$1', use: 'equality', column: name },
+      { param: '$2', use: 'equality', column: name },
+      { param: '$3', use: 'pattern', column: name },
+    ],
+  ],
+  [
+    'the zone of AT TIME ZONE is a zone',
+    'SELECT 1 FROM users WHERE age AT TIME ZONE $1 > $2',
+    [
+      { param: '$1', use: 'zone' },
+      { param: '$2', use: 'range', column: age },
+    ],
+  ],
+  [
+    'array containment is an equality in both directions',
+    'SELECT 1 FROM users WHERE tags @> $1 AND tags <@ $2',
+    [
+      { param: '$1', use: 'equality', column: { name: 'tags', table: 'users' } },
+      { param: '$2', use: 'equality', column: { name: 'tags', table: 'users' } },
+    ],
   ],
 ])('parameters: %s', async (_behaviour, sql, expected) => {
   const catalog = { users: ['id', 'age', 'name', 'tags'], orders: ['id', 'total'] };

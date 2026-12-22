@@ -1,6 +1,7 @@
 import type { JsonObject } from '../json.ts';
 import type { CandidateScope, ColumnReference } from './catalog-columns.ts';
 import { writtenTableName } from './catalog-columns.ts';
+import { columnIn } from './expressions.ts';
 import type { AstNode } from './pg-ast.ts';
 
 /** A FROM subquery or CTE: the query behind it and where that is written. */
@@ -28,9 +29,15 @@ interface Scope {
   readonly opaque: boolean;
 }
 
-/** A FROM item that is no join, and the level it is walked at. */
-interface FromLeaf {
-  readonly item: AstNode;
+/**
+ * A step of walking a FROM clause: an item that is no join, with the level it is walked at, or a join, which comes after
+ * its two sides.
+ */
+type FromStep = { readonly item: AstNode; readonly level: Level } | { readonly join: AstNode };
+
+/** A CTE and the level its body is walked at. */
+interface CteBody {
+  readonly cte: AstNode;
   readonly level: Level;
 }
 
@@ -57,11 +64,14 @@ function derivedFrom(select: AstNode | undefined, level: Level, columns: readonl
 export function withScope(
   withClause: AstNode | undefined,
   outer: Level
-): { readonly ctes: Level['ctes']; readonly bodies: readonly { readonly cte: AstNode; readonly level: Level }[] } {
-  const recursive = withClause?.fields.recursive === true;
+): { readonly ctes: Level['ctes']; readonly bodies: readonly CteBody[] } {
+  if (!withClause) {
+    return { ctes: outer.ctes, bodies: [] };
+  }
+  const recursive = withClause.fields.recursive === true;
   const visible = new Map(outer.ctes);
-  const bodies: { cte: AstNode; level: Level }[] = [];
-  const ctes = withClause?.nodes('ctes') ?? [];
+  const bodies: CteBody[] = [];
+  const ctes = withClause.nodes('ctes');
   if (recursive) {
     for (const cte of ctes) {
       visible.set(cte.string('ctename') ?? '', undefined);
@@ -92,7 +102,7 @@ function fromItemLevel(item: AstNode, beside: Level, before: Scope): Level {
 }
 
 /**
- * The scope of the FROM items of a SelectStmt that a column can name or come from, and the items that are no join, both
+ * The scope of the FROM items of a SelectStmt that a column can name or come from, and the steps of walking them, both
  * in FROM order. Joins and TABLESAMPLE are entered for the scope. `beside` is the level the items are written in. A
  * `setOperation` scope is opaque from the start: its names are the output columns of its arms.
  */
@@ -100,9 +110,9 @@ function scopeOf(
   fromItems: readonly AstNode[],
   beside: Level,
   setOperation: boolean
-): { readonly scope: Scope; readonly items: readonly FromLeaf[] } {
+): { readonly scope: Scope; readonly from: readonly FromStep[] } {
   let opaque = setOperation;
-  const items: FromLeaf[] = [];
+  const from: FromStep[] = [];
   const sources: Source[] = [];
   const scopeSoFar = (): Scope => ({ sources: [...sources], opaque });
   const addSource = (item: AstNode | undefined, level: Level): void => {
@@ -148,33 +158,38 @@ function scopeOf(
       if ((item.node('alias')?.strings('colnames') ?? []).length > 0) {
         opaque = true;
       }
+      from.push({ join: item });
       return;
     }
     const level = fromItemLevel(item, beside, scopeSoFar());
-    items.push({ item, level });
+    from.push({ item, level });
     addSource(item.is('RangeTableSample') ? item.node('relation') : item, level);
   };
   for (const item of fromItems) {
     add(item);
   }
-  return { scope: scopeSoFar(), items };
+  return { scope: scopeSoFar(), from };
 }
 
 /**
  * The level a SelectStmt opens inside `outer`, and the one beside it: set-operation arms, VALUES and LIMIT see its
- * CTEs but not its FROM, and so do the subqueries in its FROM that are not LATERAL. `items` are the FROM items that are
- * no join, each with its own level.
+ * CTEs but not its FROM, and so do the subqueries in its FROM that are not LATERAL. `bodies` are those of its WITH, and
+ * `from` the steps of walking its FROM.
  */
 export function levelsOf(
   select: AstNode,
   outer: Level
-): { readonly level: Level; readonly beside: Level; readonly items: readonly FromLeaf[] } {
-  const withClause = select.node('withClause');
-  const ctes = withClause ? withScope(withClause, outer).ctes : outer.ctes;
+): {
+  readonly level: Level;
+  readonly beside: Level;
+  readonly bodies: readonly CteBody[];
+  readonly from: readonly FromStep[];
+} {
+  const { ctes, bodies } = withScope(select.node('withClause'), outer);
   const beside: Level = { scopes: outer.scopes, ctes };
   const setOperation = (select.string('op') ?? 'SETOP_NONE') !== 'SETOP_NONE';
-  const { scope, items } = scopeOf(select.nodes('fromClause'), beside, setOperation);
-  return { level: { scopes: [...outer.scopes, scope], ctes }, beside, items };
+  const { scope, from } = scopeOf(select.nodes('fromClause'), beside, setOperation);
+  return { level: { scopes: [...outer.scopes, scope], ctes }, beside, bodies, from };
 }
 
 /**
@@ -277,7 +292,7 @@ export function targetAt(targets: readonly AstNode[], index: number | undefined)
 
 /**
  * The references behind the output column `name` of a derived table. A star stands for the FROM of its query, and a set
- * operation takes its column names from its leftmost arm. An expression leads to no table.
+ * operation takes its column names from its leftmost arm. An expression leads to the column `columnIn` finds in it.
  */
 function followed({ select, level, columns }: Derived, name: string, seen: Seen): ColumnReference[] {
   // Column aliases differ between the references to one CTE, so they are part of what was followed.
@@ -296,10 +311,12 @@ function followed({ select, level, columns }: Derived, name: string, seen: Seen)
   }
   const inner = levelsOf(arm, outer).level;
   const behind = (value: AstNode | undefined): ColumnReference[] => {
-    if (!value?.is('ColumnRef')) {
+    // A composite star, `(expr).*`, is no column.
+    const column = columnIn(value);
+    if (!column) {
       return [];
     }
-    const names = fieldNames(value);
+    const names = fieldNames(column);
     const last = names.at(-1);
     return referencesTo(names.slice(0, -1), last === undefined || last === '*' ? name : last, inner, seen);
   };

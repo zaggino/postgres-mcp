@@ -149,23 +149,24 @@ class ColumnWalk {
       for (const child of node.children()) {
         this.walk(child, level, child.is('ColumnRef') ? 'equality' : role);
       }
-    } else if (node.is('WithClause')) {
-      for (const body of withScope(node, level).bodies) {
+    } else {
+      // A WITH on a data-modifying statement makes its CTEs visible to the whole statement, and each CTE body has a
+      // level of its own.
+      const { ctes, bodies } = withScope(node.node('withClause'), level);
+      for (const body of bodies) {
         this.walk(body.cte, body.level, role);
       }
-    } else {
-      // A WITH on a data-modifying statement makes its CTEs visible to the whole statement but its own WITH clause.
-      const withClause = node.node('withClause');
-      const inner: Level = withClause ? { ...level, ctes: withScope(withClause, level).ctes } : level;
       for (const child of node.children()) {
-        this.walk(child, child.is('WithClause') ? level : inner, role);
+        if (!child.is('WithClause')) {
+          this.walk(child, { ...level, ctes }, role);
+        }
       }
     }
   }
 
   /** Walks the clauses of a SelectStmt, then its other fields, which only subqueries can be in. */
   private select(select: AstNode, outer: Level): void {
-    const { level, beside, items } = levelsOf(select, outer);
+    const { level, beside, bodies, from } = levelsOf(select, outer);
     const targets = select.nodes('targetList');
     const aliases = new Map<string, AstNode>();
     for (const target of targets) {
@@ -184,9 +185,14 @@ class ColumnWalk {
       return named ?? targetAt(targets, position(node)) ?? node;
     };
     this.walkAll([select.node('whereClause')], level, 'filter');
-    const leaves = items.values();
-    for (const item of select.nodes('fromClause')) {
-      this.fromItem(item, level, leaves);
+    // The ON condition of a join is a filter; the joined items are not.
+    for (const step of from) {
+      if ('join' in step) {
+        this.parameters.claim(step.join, level);
+        this.walkAll([step.join.node('quals')], level, 'filter');
+      } else {
+        this.walk(step.item, step.level, 'used');
+      }
     }
     this.walkAll(select.nodes('groupClause'), level, 'used');
     this.walkAll(select.nodes('distinctClause').map(outputFirst), level, 'used');
@@ -197,32 +203,12 @@ class ColumnWalk {
       this.walkAll([outputFirst(sortItem.node('node'))], level, 'sort');
     }
 
-    // The WITH clause sees the CTEs around it (the walk adds its own per CTE body).
     const nested = [...select.nodes('valuesLists'), select.node('limitOffset'), select.node('limitCount')];
     this.walkAll(nested, beside, undefined);
-    this.walkAll([select.node('withClause')], outer, undefined);
-    this.walkAll([select.node('larg'), select.node('rarg')], beside, undefined);
-  }
-
-  /**
-   * A FROM item of `level`. `leaves` gives the items that are no join, in FROM order, each with the level to walk it at.
-   * The ON condition of a join is a filter; the joined items are not.
-   */
-  private fromItem(item: AstNode, level: Level, leaves: Iterator<{ item: AstNode; level: Level }>): void {
-    if (item.is('JoinExpr')) {
-      this.parameters.claim(item, level);
-      for (const joined of [item.node('larg'), item.node('rarg')]) {
-        if (joined) {
-          this.fromItem(joined, level, leaves);
-        }
-      }
-      this.walkAll([item.node('quals')], level, 'filter');
-    } else {
-      const leaf = leaves.next();
-      if (!leaf.done) {
-        this.walk(leaf.value.item, leaf.value.level, 'used');
-      }
+    for (const body of bodies) {
+      this.walk(body.cte, body.level, undefined);
     }
+    this.walkAll([select.node('larg'), select.node('rarg')], beside, undefined);
   }
 
   /**

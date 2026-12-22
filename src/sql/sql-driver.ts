@@ -5,10 +5,9 @@ import pg from 'pg';
 
 import { errorMessage } from '../errors.ts';
 import { log, logLine } from '../log.ts';
-import * as cell from './cells.ts';
 import type { QueuedPool } from './connection-queue.ts';
 import { PoolClosedError, queuedPool } from './connection-queue.ts';
-import { requireOneStatement } from './one-statement.ts';
+import { inferParameterTypes } from './parameter-types.ts';
 import type { SessionOptions } from './session.ts';
 import { resetSession, sessionSettings } from './session.ts';
 import { customTypes } from './type-parsers.ts';
@@ -116,6 +115,17 @@ export function isStatementError(error: unknown): error is pg.DatabaseError {
     error.severity !== 'PANIC' &&
     !CONNECTION_SQLSTATE.test(error.code ?? '')
   );
+}
+
+/**
+ * SQLSTATEs of a statement error that says nothing about the query: lack of resources (53), a cancel or a timeout the
+ * server did not set itself (57014), a system error (58) and a lock timeout (55P03).
+ */
+const TRANSIENT_SQLSTATE = /^(?:53|57|58|55P03$)/u;
+
+/** Whether Postgres rejected the statement because of what it says, so sending it again would fail the same way. */
+export function isStatementRejection(error: unknown): error is pg.DatabaseError {
+  return isStatementError(error) && !TRANSIENT_SQLSTATE.test(error.code ?? '');
 }
 
 /** Raised when the caller's AbortSignal cancelled the statement. Deliberately not a pg.DatabaseError. */
@@ -998,22 +1008,8 @@ export class SqlDriver implements SqlExecutor {
     return await this.#run(fn, { restrictedSession, readOnly });
   }
 
-  async parameterTypes(query: string, { restrictedSession, precheck }: ParameterTypesOptions = {}): Promise<number[]> {
-    // Before anything is sent: in `PREPARE name AS a; b`, Postgres would run b.
-    await requireOneStatement(query);
-    // Read-only also sets standard_conforming_strings, so Postgres splits statements as the parser does.
-    const rows = await this.transaction(
-      async (tx) => {
-        await tx.executeResultSet(`PREPARE postgres_mcp_types AS ${query}`, null, { precheck });
-        // The operator is qualified because the search_path is untrusted in unrestricted mode.
-        const lookup = await tx.executeResultSet(
-          "SELECT parameter_types::pg_catalog.oid[] AS parameter_types FROM pg_catalog.pg_prepared_statements WHERE name OPERATOR(pg_catalog.=) 'postgres_mcp_types'"
-        );
-        return lookup.rows;
-      },
-      { restrictedSession, readOnly: true }
-    );
-    return cell.numberArray(cell.single(rows), 'parameter_types');
+  async parameterTypes(query: string, options: ParameterTypesOptions = {}): Promise<number[]> {
+    return await inferParameterTypes(this, query, options);
   }
 
   async #run<R>(

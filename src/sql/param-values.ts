@@ -61,10 +61,10 @@ const OTHER_CONSTANTS: ReadonlyMap<string, string> = new Map([
 ]);
 
 /**
- * Constants for a parameter that is cast to the type or inferred to have it. A column of one of these types without
- * statistics is compared with NULL, so they are not in `OTHER_CONSTANTS`.
+ * Constants for a parameter inferred to have the type, before those of `KIND_DEFAULTS` and `OTHER_CONSTANTS`. A column
+ * of one of these types without statistics is compared with NULL, so they are not in `OTHER_CONSTANTS`.
  */
-const PARAMETER_CONSTANTS: ReadonlyMap<string, string> = new Map([
+const INFERRED_CONSTANTS: ReadonlyMap<string, string> = new Map([
   ['regconfig', 'simple'],
   ['regclass', 'pg_class'],
   ['jsonpath', '$'],
@@ -98,7 +98,7 @@ function constantOf(kind: ColumnKind, typeName: string, use: ComparisonUse): str
 
 /** The constant of a type named by a cast; an array type has no safe one. */
 function typeConstant({ type, isArray }: SqlType, use: ComparisonUse): string | undefined {
-  return isArray ? undefined : (constantOf(columnKind(type), type, use) ?? PARAMETER_CONSTANTS.get(type));
+  return isArray ? undefined : constantOf(columnKind(type), type, use);
 }
 
 /** A small +/- adjustment (5%, 1 around zero) around the most common value, by the column's type; never out of range. */
@@ -343,17 +343,24 @@ type UseValue = (profile: ColumnProfile | null, parameter: ParameterUse) => stri
 interface UseRule {
   /** Whether a cast on the parameter decides the value in place of `value`. */
   readonly castDecides: boolean;
+  /** Whether the value depends on a type, which Postgres is asked for when neither a cast nor a column gives one. */
+  readonly dependsOnType: boolean;
   readonly value: UseValue;
 }
 
 /** A use whose value a cast on the parameter decides, as it says more about the type than the use does. */
 function underCast(value: UseValue): UseRule {
-  return { castDecides: true, value };
+  return { castDecides: true, dependsOnType: false, value };
 }
 
 /** A use whose value does not follow from a cast on the parameter alone. */
 function ownValue(value: UseValue): UseRule {
-  return { castDecides: false, value };
+  return { castDecides: false, dependsOnType: false, value };
+}
+
+/** A use whose value depends on a type. */
+function typed(rule: UseRule): UseRule {
+  return { ...rule, dependsOnType: true };
 }
 
 /** The element types that have a range type, by the name of that type. */
@@ -408,21 +415,23 @@ function compared(use: ComparisonUse): UseRule {
 }
 
 const USE_VALUES: Readonly<Record<ParameterUseKind, UseRule>> = {
-  equality: compared('equality'),
-  range: compared('range'),
-  lower: compared('lower'),
-  upper: compared('upper'),
-  container: containerValue(),
-  beside: besideValue(),
+  equality: typed(compared('equality')),
+  range: typed(compared('range')),
+  lower: typed(compared('lower')),
+  upper: typed(compared('upper')),
+  container: typed(containerValue()),
+  beside: typed(besideValue()),
   limit: ownValue(() => '100'),
   offset: ownValue(() => '0'),
-  element: underCast((profile) => (profile ? elementValue(profile) : QUOTED_SAMPLE_NUMBER)),
+  element: typed(underCast((profile) => (profile ? elementValue(profile) : QUOTED_SAMPLE_NUMBER))),
   array: ownValue((profile, parameter) => (profile ? arrayValue(profile, parameter) : literal(EMPTY_ARRAY))),
   path: ownValue(() => literal(EMPTY_ARRAY)),
   pattern: ownValue(() => SAMPLE_PATTERN),
-  shift: underCast((profile) => (shiftsByInterval(profile) ? SAMPLE_INTERVAL : SAMPLE_NUMBER)),
+  shift: typed(underCast((profile) => (shiftsByInterval(profile) ? SAMPLE_INTERVAL : SAMPLE_NUMBER))),
   // Postgres has no integer offset for a date frame.
-  distance: underCast((profile) => (profile && differsByInterval(profile.typeName) ? SAMPLE_INTERVAL : SAMPLE_NUMBER)),
+  distance: typed(
+    underCast((profile) => (profile && differsByInterval(profile.typeName) ? SAMPLE_INTERVAL : SAMPLE_NUMBER))
+  ),
   instant: underCast(() => `${literal(SAMPLE_DATE)}::timestamp`),
   duration: underCast(() => SAMPLE_INTERVAL),
   number: underCast(() => SAMPLE_NUMBER),
@@ -435,7 +444,7 @@ const USE_VALUES: Readonly<Record<ParameterUseKind, UseRule>> = {
   unit: ownValue(() => "'day'"),
   zone: ownValue(() => "'UTC'"),
   // Postgres reads a quoted number as text and as a number.
-  other: underCast(() => QUOTED_SAMPLE_NUMBER),
+  other: typed(underCast(() => QUOTED_SAMPLE_NUMBER)),
 };
 
 /** The SQL to write in place of a parameter; `profile` is null when the column or its type is unknown. */
@@ -449,20 +458,40 @@ export function parameterValue(parameter: ParameterUse, profile: ColumnProfile |
   return cast && castDecides ? castValue(cast, use, profile) : value(profile, parameter);
 }
 
+/** Whether Postgres is to be asked for the parameter's type. */
+export function needsInferredType({ use, cast }: ParameterUse, profile: ColumnProfile | null): boolean {
+  return !cast && !profile && USE_VALUES[use].dependsOnType;
+}
+
+/**
+ * The text of a value whose type Postgres inferred. The inferred type has no length or precision, and Postgres rejects
+ * a value that is too long for the column an INSERT or UPDATE writes it to. The text and the number are therefore ones
+ * that fit nearly every column. A bit(n) column takes only n bits, so that type has no such value but NULL.
+ */
+function inferredText(type: ColumnProfile, use: ParameterUseKind): string | undefined {
+  const { cast, elementType, firstLabel, kind, typeName } = type;
+  // An extension type can share the name of a built-in one and reject its constant.
+  const isUnknown = cast === undefined && kind === 'other' && firstLabel === null && elementType === null;
+  if (isUnknown || typeName === 'bit') {
+    return undefined;
+  }
+  // The bounds of a BETWEEN need constants that differ.
+  if (use !== 'lower' && use !== 'upper') {
+    if (kind === 'text') {
+      return '';
+    }
+    // Also in range as a month, a scale or a fraction, which a function argument often is.
+    if (kind === 'integer' || kind === 'float') {
+      return '1';
+    }
+  }
+  return INFERRED_CONSTANTS.get(typeName) ?? columnText(type, isComparisonUse(use) ? use : 'equality');
+}
+
 /**
  * The value of a parameter whose type Postgres inferred. That is the type of the parameter itself, not of an operand
  * beside it, so the rules of `USE_VALUES` do not apply.
  */
 export function inferredValue({ use }: ParameterUse, type: ColumnProfile): string {
-  const { cast, elementType, firstLabel, kind, typeName } = type;
-  // An extension type can share the name of a built-in one and reject its constant.
-  if (cast === undefined && kind === 'other' && firstLabel === null && elementType === null) {
-    return columnLiteral(undefined, type);
-  }
-  // A function argument is often a month, a scale or a fraction, where the sample number is out of range.
-  if (use === 'other' && (kind === 'integer' || kind === 'float')) {
-    return columnLiteral('1', type);
-  }
-  const text = columnText(type, isComparisonUse(use) ? use : 'equality') ?? PARAMETER_CONSTANTS.get(typeName);
-  return columnLiteral(text, type);
+  return columnLiteral(inferredText(type, use), type);
 }

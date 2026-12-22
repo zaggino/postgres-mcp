@@ -1,31 +1,18 @@
+import { errorMessage } from '../errors.ts';
 import { log } from '../log.ts';
 import type { CatalogColumns } from './catalog-columns.ts';
 import { collectParameters } from './column-collector.ts';
 import type { ColumnProfile } from './column-profile.ts';
 import { ColumnProfiles } from './column-profile.ts';
-import { inferredValue, parameterValue } from './param-values.ts';
-import type { ParameterUse, ParameterUseKind } from './parameter-uses.ts';
+import { inferredValue, needsInferredType, parameterValue } from './param-values.ts';
+import type { ParameterUse } from './parameter-uses.ts';
 import type { ParseTree } from './pg-ast.ts';
 import { AstNode, parseSql, SqlParseError } from './pg-ast.ts';
 import type { SqlExecutor } from './safe-sql.ts';
-import { CallRefusedError, isStatementError } from './sql-driver.ts';
+import { CallRefusedError, isStatementRejection } from './sql-driver.ts';
 
 const HAS_PARAM_PATTERN = /\$\d+/u;
 const PARAM_AT_START_PATTERN = /^\$\d+/u;
-
-/** The uses whose value depends on a type, which Postgres is asked for when neither a cast nor a column gives one. */
-const TYPED_USES: ReadonlySet<ParameterUseKind> = new Set([
-  'equality',
-  'range',
-  'lower',
-  'upper',
-  'beside',
-  'container',
-  'element',
-  'shift',
-  'distance',
-  'other',
-]);
 
 /** One `$n` with the profile of its column and the value the two give. */
 interface Occurrence {
@@ -106,9 +93,7 @@ export class SqlBindParams {
     occurrences: readonly Occurrence[]
   ): Promise<ReadonlyMap<Occurrence, string>> {
     const values = new Map<Occurrence, string>();
-    const untyped = occurrences.filter(
-      ({ parameter, profile }) => !parameter.cast && !profile && TYPED_USES.has(parameter.use)
-    );
+    const untyped = occurrences.filter(({ parameter, profile }) => needsInferredType(parameter, profile));
     if (untyped.length === 0) {
       return values;
     }
@@ -121,13 +106,11 @@ export class SqlBindParams {
       types = await this.sqlDriver.parameterTypes(text);
     } catch (error) {
       const isAboutQuery =
-        isStatementError(error) || error instanceof CallRefusedError || error instanceof SqlParseError;
+        isStatementRejection(error) || error instanceof CallRefusedError || error instanceof SqlParseError;
       if (!isAboutQuery) {
         throw error;
       }
-      return values;
-    }
-    if (types.length !== untyped.length) {
+      log('WARNING', `Guessing parameter values, as their types cannot be inferred: ${errorMessage(error)}`);
       return values;
     }
     for (const [index, occurrence] of untyped.entries()) {

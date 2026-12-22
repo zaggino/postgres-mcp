@@ -16,7 +16,7 @@ import { QueryValidationError } from '../sql/query-validator.ts';
 import type { SqlExecutor } from '../sql/safe-sql.ts';
 import { SafeSqlDriver, queryRows } from '../sql/safe-sql.ts';
 import type { Row } from '../sql/sql-driver.ts';
-import { isStatementError } from '../sql/sql-driver.ts';
+import { isStatementRejection } from '../sql/sql-driver.ts';
 
 export const MAX_NUM_INDEX_TUNING_QUERIES = 10;
 
@@ -61,18 +61,10 @@ export interface SkippedQuery {
   readonly error: unknown;
 }
 
-/**
- * SQLSTATEs of a statement error that says nothing about the query: lack of resources (53), a cancel or a timeout the
- * server did not set itself (57014), a system error (58) and a lock timeout (55P03).
- */
-const TRANSIENT_SQLSTATE = /^(?:53|57|58|55P03$)/u;
-
 /** Whether an EXPLAIN failed because of its query: it holds several statements, or Postgres or restricted mode refused it. */
 function isAboutQuery(error: unknown): boolean {
   return (
-    error instanceof MultipleStatementsError ||
-    error instanceof QueryValidationError ||
-    (isStatementError(error) && !TRANSIENT_SQLSTATE.test(error.code ?? ''))
+    error instanceof MultipleStatementsError || error instanceof QueryValidationError || isStatementRejection(error)
   );
 }
 

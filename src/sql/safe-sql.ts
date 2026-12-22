@@ -75,9 +75,7 @@ export class SafeSqlDriver extends SafeQueryExecutor<SqlExecutor> implements Sql
   }
 
   async parameterTypes(query: string): Promise<number[]> {
-    return await this.restricted(query, (prefixed, { restrictedSession, precheck }) =>
-      this.inner.parameterTypes(prefixed, { restrictedSession, precheck })
-    );
+    return await this.restricted(query, (prefixed, options) => this.inner.parameterTypes(prefixed, options));
   }
 
   static sqlToQuery(sql: string | Identifier): string {

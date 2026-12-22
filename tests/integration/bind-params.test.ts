@@ -16,18 +16,25 @@ const TYPES: readonly (readonly [string, string])[] = [
     'int4range int8range numrange daterange tsrange tstzrange',
     'int4multirange int8multirange nummultirange datemultirange tsmultirange tstzmultirange',
     'int2 int4 int8 float4 float8 numeric text varchar bpchar date time timetz timestamp timestamptz interval bool',
-    'regconfig jsonpath tsvector',
+    'regconfig regclass jsonpath tsvector xml point box line lseg path polygon circle',
   ]
     .flatMap((line) => line.split(' '))
     .map((type) => [type, type] as const),
   ['enum', 'bind_mood'],
   ['domain', 'bind_quantity'],
   ['int4_array', 'int4[]'],
+  ['char_1', 'char(1)'],
+  ['varchar_2', 'varchar(2)'],
+  ['numeric_3_2', 'numeric(3,2)'],
+  ['bit_8', 'bit(8)'],
+  ['varbit_4', 'varbit(4)'],
   ['enum_array', 'bind_mood[]'],
 ];
 
 /** The types with neither `=` nor `<`. */
-const UNCOMPARABLE: ReadonlySet<string> = new Set(['json', 'jsonpath']);
+const UNCOMPARABLE: ReadonlySet<string> = new Set(['json', 'jsonpath', 'xml', 'point', 'polygon']);
+/** The types with `=` but no `<`. */
+const UNORDERED: ReadonlySet<string> = new Set(['line']);
 
 /** Calls of allowlisted functions whose argument types only Postgres knows. */
 const SHAPES: readonly string[] = [
@@ -39,6 +46,7 @@ const SHAPES: readonly string[] = [
   'make_date($1, $2, $3) > day',
   "to_tsvector($1, note) @@ to_tsquery('a')",
   'jsonb_path_exists(doc, $1)',
+  "decode($1, 'hex') = decode(note, 'hex')",
   'note LIKE $1 AND $2 = (SELECT max(day) FROM bind_shapes)',
 ];
 
@@ -51,7 +59,7 @@ interface Position {
 /** The positions both access modes allow. */
 function readPositions(): Position[] {
   const subqueries = TYPES.filter(([name]) => !UNCOMPARABLE.has(name)).flatMap(([name]) =>
-    ['=', '<'].map((operator) => ({
+    (UNORDERED.has(name) ? ['='] : ['=', '<']).map((operator) => ({
       label: `${name} ${operator} subquery`,
       query: `SELECT 1 FROM bind_types WHERE $1 ${operator} (SELECT c_${name} FROM bind_types LIMIT 1)`,
     }))
@@ -123,15 +131,5 @@ describeWithPostgres('binding parameters', ({ connectionString }) => {
     ];
 
     expect(failures).toEqual([]);
-  });
-
-  test('a value compared with a subquery is bound by the inferred type, unrestricted and restricted', async () => {
-    for (const driver of [sqlDriver, restrictedDriver(sqlDriver)]) {
-      const bind = new SqlBindParams(driver, new CatalogColumns(driver));
-
-      await expect(
-        bind.replaceParameters('SELECT 1 FROM bind_shapes WHERE (SELECT max(day) FROM bind_shapes) = $1')
-      ).resolves.toMatch(/::"pg_catalog"\."date"$/u);
-    }
   });
 });

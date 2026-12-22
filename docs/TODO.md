@@ -141,7 +141,7 @@ Three tests in `tests/integration/dta-calc.test.ts` are about `SqlBindParams` (`
 
 ## 2026-12-22 · Minor · Bug · One parameter Postgres cannot type sends every untyped parameter to a guess
 
-`SqlBindParams` (`src/sql/bind-params.ts`) asks Postgres for all the untyped parameters of a statement with one `PREPARE`. In `$1 + $2` or `date + $1` Postgres cannot choose the operator (SQLSTATE 42725), so every untyped parameter of that statement gets a guess, which Postgres can reject.
+`SqlBindParams` (`src/sql/bind-params.ts`) asks Postgres for all the untyped parameters of a statement with one `PREPARE`. One of them that has no type fails the `PREPARE`, so every untyped parameter of that statement gets a guess, which Postgres can reject. That is the case for `$1 IS NULL` (each occurrence of a `$n` is asked for on its own, so in `$1 IS NULL OR f(a) = $1` the second one does not help), for an argument of type `"any"` such as `count($1)` or `concat(a, $1)` (SQLSTATE 42P18), and for `$1 + $2` or `date + $1`, where Postgres cannot choose the operator (42725). When the `PREPARE` fails, ask for each untyped parameter alone, with NULL for the others.
 
 ## 2026-12-22 · Minor · Feature · Parameters of an UPDATE, DELETE or INSERT get no value from column statistics
 

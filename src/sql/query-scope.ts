@@ -25,9 +25,19 @@ interface Source {
   readonly opaque: boolean;
 }
 
+/** The alias of a join, which hides the names of the sources from `start` up to `end`. */
+interface JoinAlias {
+  readonly name: string;
+  readonly start: number;
+  readonly end: number;
+  /** Negative, so that it is the position of no source. */
+  readonly item: number;
+}
+
 /** The FROM items a query level reads. */
 interface Scope {
   readonly sources: readonly Source[];
+  readonly joins: readonly JoinAlias[];
   /** Something other than a table of this level could produce an unqualified column. */
   readonly opaque: boolean;
 }
@@ -151,8 +161,10 @@ function scopeOf(
 ): { readonly scope: Scope; readonly from: readonly FromStep[] } {
   const from: FromStep[] = [];
   const sources: Source[] = [];
+  const joins: JoinAlias[] = [];
   const scopeSoFar = (): Scope => ({
     sources: [...sources],
+    joins: [...joins],
     opaque: setOperation || sources.some((source) => source.opaque),
   });
   const add = (item: AstNode | undefined): void => {
@@ -160,11 +172,17 @@ function scopeOf(
       return;
     }
     if (item.is('JoinExpr')) {
+      const start = sources.length;
       add(item.node('larg'));
       add(item.node('rarg'));
+      const alias = item.node('alias');
       // Added after the joined items, whose levels the column aliases of their join do not change.
-      if ((item.node('alias')?.strings('colnames') ?? []).length > 0) {
+      if ((alias?.strings('colnames') ?? []).length > 0) {
         sources.push({ name: undefined, schema: undefined, origin: undefined, opaque: true });
+      }
+      const name = alias?.string('aliasname');
+      if (name !== undefined) {
+        joins.push({ name, start, end: sources.length, item: -1 - joins.length });
       }
       from.push({ join: item });
       return;
@@ -417,8 +435,30 @@ export interface Place {
   readonly depth: number;
   /** The first FROM item of the level it reads. It is the same object wherever the walk is in that level. */
   readonly level: object;
-  /** The position in that FROM of the item it is a column of: the one its qualifier names, or the only one. */
+  /**
+   * The item of that FROM it is a column of: the one its qualifier names, or the only one. It is the position of a source,
+   * or the `item` of a join alias.
+   */
   readonly item: number | undefined;
+}
+
+/**
+ * `sourceNamed` for `placeAt`, which also reads a join alias, and `s.t` as a FROM item `t` that writes no schema when no
+ * FROM item is written `s.t`. Postgres refuses the latter unless `t` resolves into `s`.
+ */
+function itemNamed(
+  scopes: readonly Scope[],
+  qualifier: readonly string[]
+): { readonly item: number; readonly depth: number } | undefined {
+  for (const [depth, scope] of [...scopes.entries()].toReversed()) {
+    const join = qualifier.length === 1 ? scope.joins.findLast(({ name }) => name === qualifier[0]) : undefined;
+    const item = join?.item ?? sourceNamed([scope], qualifier)?.item;
+    if (item !== undefined) {
+      return { item, depth };
+    }
+  }
+  const unschemed = qualifier.length === 2 ? sourceNamed(scopes, qualifier.slice(1)) : undefined;
+  return unschemed?.source.origin === writtenTableName(undefined, qualifier.at(-1) ?? '') ? unschemed : undefined;
 }
 
 /**
@@ -432,13 +472,15 @@ export function placeAt(node: AstNode, { scopes }: Level): Place | undefined {
   }
   const { name, qualifier } = column;
   if (qualifier.length > 0) {
-    const named = sourceNamed(scopes, qualifier);
+    const named = itemNamed(scopes, qualifier);
     const level = named && scopes[named.depth]?.sources[0];
     return level && { name, depth: named.depth, level, item: named.item };
   }
   const depth = scopes.findLastIndex(({ sources }) => sources.length > 0);
-  const [level, ...others] = scopes[depth]?.sources ?? [];
-  return level && { name, depth, level, item: others.length === 0 ? 0 : undefined };
+  const { sources = [], joins = [] } = scopes[depth] ?? {};
+  const [level, ...others] = sources;
+  const covering = joins.find(({ start, end }) => start === 0 && end === sources.length);
+  return level && { name, depth, level, item: covering?.item ?? (others.length === 0 ? 0 : undefined) };
 }
 
 /** The reference of a ColumnRef to a table; none for a star or a column of a derived table. */

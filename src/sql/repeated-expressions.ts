@@ -10,10 +10,10 @@ import { namedExpressions, placeAt } from './query-scope.ts';
 const LOCATION_FIELD = /location$|list_(?:start|end)$/u;
 
 /**
- * The text each ColumnRef of `stmt` is compared by, keyed by its `fields`: the depth of the level it reads, the position
- * of its FROM item there, and its name. A column without a qualifier in a FROM of several items has the position the
- * qualifiers written before that name at that level agree on, or none. A star, and a column that no FROM of the
- * statement places, are absent.
+ * The text each ColumnRef of `stmt` is compared by, keyed by its `fields`: the depth of the level it reads, its FROM
+ * item there (a position, or a join alias), and its name. A column without a qualifier in a FROM of several items has
+ * the alias of the join that covers them all, else the item the qualifiers written before that name at that level agree
+ * on, or none. A star, and a column that no FROM of the statement places, are absent.
  */
 function columnTexts(stmt: AstNode): ReadonlyMap<object, string> {
   const columns: { readonly fields: JsonObject; readonly place: Place }[] = [];
@@ -41,9 +41,9 @@ function columnTexts(stmt: AstNode): ReadonlyMap<object, string> {
 
 /**
  * Numbers parse trees so that two get one number when they differ only in locations, in their parameters, in a
- * `pg_catalog` before a function name, and in how they spell a column that `columnTexts` reads as one. The text a
- * number stands for names the numbers of the children, not their subtrees, so numbering a long chain of operators stays
- * linear.
+ * `pg_catalog` before a function or type name, and in how they spell a column that `columnTexts` reads as one. The text
+ * a number stands for names the numbers of the children, not their subtrees, so numbering a long chain of operators
+ * stays linear.
  */
 class Fingerprints {
   private readonly ids = new Map<string, number>();
@@ -81,9 +81,9 @@ class Fingerprints {
     for (const [key, value] of Object.entries(tree)) {
       if (key === 'ParamRef') {
         parts.push(key);
-      } else if (key === 'funcname') {
-        const call = AstNode.from({ FuncCall: tree });
-        parts.push(`${key}:${this.part((call && builtInName(call)) ?? value)}`);
+      } else if (key === 'funcname' || key === 'names') {
+        const owner = AstNode.from({ [key === 'names' ? 'TypeName' : 'FuncCall']: tree });
+        parts.push(`${key}:${this.part((owner && builtInName(owner, key)) ?? value)}`);
       } else if (!LOCATION_FIELD.test(key)) {
         parts.push(`${key}:${this.part(value)}`);
       }

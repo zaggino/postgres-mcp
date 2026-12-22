@@ -117,6 +117,26 @@ test.each([
     'SELECT to_char(t.a, $1) FROM public.t GROUP BY to_char(public.t.a, $1) ORDER BY to_char(a, $1)',
   ],
   [
+    'a copy that writes the schema its FROM leaves out shares the number',
+    'SELECT to_char(created, $1) FROM s GROUP BY to_char(public.s.created, $2)',
+    'SELECT to_char(created, $1) FROM s GROUP BY to_char(public.s.created, $1)',
+  ],
+  [
+    'columns of same-named tables in two schemas keep their own numbers',
+    'SELECT to_char(a.t.x, $1) FROM a.t, b.t GROUP BY to_char(b.t.x, $2)',
+    'SELECT to_char(a.t.x, $1) FROM a.t, b.t GROUP BY to_char(b.t.x, $2)',
+  ],
+  [
+    'a copy that names a column by its join alias shares the number',
+    'SELECT to_char(j.created, $1) FROM (s JOIN u ON true) AS j GROUP BY to_char(created, $2)',
+    'SELECT to_char(j.created, $1) FROM (s JOIN u ON true) AS j GROUP BY to_char(created, $1)',
+  ],
+  [
+    'a copy that casts to a type in pg_catalog shares the number',
+    'SELECT round(n, $1)::text FROM s GROUP BY round(n, $2)::pg_catalog.text',
+    'SELECT round(n, $1)::text FROM s GROUP BY round(n, $1)::pg_catalog.text',
+  ],
+  [
     'copies that hold a list share a number',
     'SELECT f(ARRAY[a, $1]) FROM t GROUP BY f(ARRAY[a, $2])',
     'SELECT f(ARRAY[a, $1]) FROM t GROUP BY f(ARRAY[a, $1])',

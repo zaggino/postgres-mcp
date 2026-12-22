@@ -153,7 +153,7 @@ type Spelled = (schema: string, table: string) => string;
 const REPEATED: readonly Spelled[] = [
   (schema, table) => `${schema}to_char(${table}created, ?)`,
   (schema, table) => `${schema}date_trunc('day', ${schema}age(${table}created) + ?)`,
-  (schema, table) => `${schema}round(${table}n, ?)`,
+  (schema, table) => `${schema}round(${table}n, ?)::${schema}text`,
 ];
 
 /** The FROM item of a query, and the qualifier its columns can take there. */
@@ -162,6 +162,8 @@ const COLUMN_SPELLINGS: readonly (readonly [string, string])[] = [
   ['bind_shapes AS s', 's.'],
   ['bind_shapes', 'bind_shapes.'],
   ['public.bind_shapes', 'public.bind_shapes.'],
+  ['bind_shapes', 'public.bind_shapes.'],
+  ['(bind_shapes JOIN bind_types ON true) AS j', 'j.'],
 ];
 
 const FUNCTION_SPELLINGS: readonly string[] = ['', 'pg_catalog.'];

@@ -56,9 +56,9 @@ export function castOf(node: AstNode): SqlType | undefined {
   return { type: element, isArray: typeName.nodes('arrayBounds').length > 0 };
 }
 
-/** The name of a called function, when it is unqualified or in `pg_catalog`. */
-export function builtInName(call: AstNode): string | undefined {
-  const names = call.strings('funcname');
+/** The name of a called function, or of a TypeName, when it is unqualified or in `pg_catalog`. */
+export function builtInName(node: AstNode, field: 'funcname' | 'names' = 'funcname'): string | undefined {
+  const names = node.strings(field);
   return names.length === 1 || names[0] === 'pg_catalog' ? names.at(-1) : undefined;
 }
 

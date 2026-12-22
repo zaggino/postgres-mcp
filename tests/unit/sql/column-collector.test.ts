@@ -2,7 +2,7 @@ import { beforeAll, expect, test } from 'vitest';
 
 import { CatalogColumns } from '../../../src/sql/catalog-columns.ts';
 import type { ColumnRole } from '../../../src/sql/column-collector.ts';
-import { collectColumns } from '../../../src/sql/column-collector.ts';
+import { collectColumns, collectParameters } from '../../../src/sql/column-collector.ts';
 import type { ParameterUse } from '../../../src/sql/parameter-uses.ts';
 import { AstNode, loadParser, parseSql } from '../../../src/sql/pg-ast.ts';
 import { catalogExecutor } from '../../support/catalog.ts';
@@ -24,10 +24,7 @@ async function rolesOf(
   if (!stmt) {
     throw new Error(`no statement in ${sql}`);
   }
-  const { columns } = await collectColumns(
-    stmt,
-    new CatalogColumns(catalogExecutor(catalog, undefined, { canonical }))
-  );
+  const columns = await collectColumns(stmt, new CatalogColumns(catalogExecutor(catalog, undefined, { canonical })));
   return Object.fromEntries([...columns].map(([table, roles]) => [table, Object.fromEntries(roles)]));
 }
 
@@ -460,7 +457,7 @@ async function parametersOf(
   if (!stmt) {
     throw new Error(`no statement in ${sql}`);
   }
-  const { parameters } = await collectColumns(stmt, new CatalogColumns(catalogExecutor(catalog)));
+  const parameters = await collectParameters(stmt, new CatalogColumns(catalogExecutor(catalog)));
   return parameters.map(({ location, ...use }) => ({
     param: /^\$\d+/u.exec(sql.slice(location))?.[0] ?? '',
     ...use,
@@ -773,9 +770,9 @@ test.each<[string, string, unknown[]]>([
     ],
   ],
   [
-    'the offsets of a RANGE frame shift the ORDER BY column',
+    'the offsets of a RANGE frame are distances in the ORDER BY column',
     'SELECT count(*) OVER w FROM users WINDOW w AS (ORDER BY age RANGE $1 PRECEDING)',
-    [{ param: '$1', use: 'shift', column: age }],
+    [{ param: '$1', use: 'distance', column: age }],
   ],
   [
     'the elements of an ARRAY compared with = or <> are elements of the other side',
@@ -821,16 +818,40 @@ test.each<[string, string, unknown[]]>([
     'SELECT CASE WHEN true THEN $1 ELSE NULL END',
     [{ param: '$1', use: 'number' }],
   ],
+  [
+    'a target of a later UNION arm under IN is compared with the tested column',
+    'SELECT 1 FROM users WHERE age IN (SELECT id FROM orders UNION SELECT $1)',
+    [{ param: '$1', use: 'equality', column: age }],
+  ],
+  [
+    'a value compared with max of a column is a value of that column',
+    'SELECT 1 FROM users GROUP BY name HAVING max(age) > $1',
+    [{ param: '$1', use: 'range', column: age }],
+  ],
+  [
+    'a value compared with date_trunc of a column is a value of that column',
+    "SELECT 1 FROM users WHERE date_trunc('day', age) = $1",
+    [{ param: '$1', use: 'equality', column: age }],
+  ],
+  [
+    'an ON CONFLICT DO UPDATE assignment is an equality with its column',
+    'INSERT INTO users (id) VALUES (1) ON CONFLICT (id) DO UPDATE SET name = $1',
+    [{ param: '$1', use: 'equality', column: { name: 'name' } }],
+  ],
+  [
+    'column aliases rename the outputs of a FROM subquery',
+    'SELECT 1 FROM (SELECT age FROM users) s(k) WHERE s.k = $1',
+    [{ param: '$1', use: 'equality', column: age }],
+  ],
+  [
+    'column aliases on a CTE reference rename its outputs',
+    'WITH c AS (SELECT age FROM users) SELECT 1 FROM c AS x(k) WHERE x.k = $1',
+    [{ param: '$1', use: 'equality', column: age }],
+  ],
 ])('parameters: %s', async (_behaviour, sql, expected) => {
   const catalog = { users: ['id', 'age', 'name', 'tags'], orders: ['id', 'total'] };
 
   await expect(parametersOf(sql, catalog)).resolves.toEqual(expected);
-});
-
-test('a compared column adds nothing to the columns of the statement', async () => {
-  await expect(
-    rolesOf('SELECT 1 FROM users LIMIT (CASE WHEN age > $1 THEN 1 END)', { users: ['age'] })
-  ).resolves.toEqual({});
 });
 
 test('an aliased CTE does not hide the enclosing table that has its name', async () => {

@@ -24,13 +24,8 @@ export function strongerRole(a: ColumnRole | undefined, b: ColumnRole): ColumnRo
   return a !== undefined && compareRoles(a, b) < 0 ? a : b;
 }
 
-/** The columns and parameters a statement uses, with unqualified columns placed by the catalog. */
-export interface ColumnUsage {
-  /** Table, then column, to the strongest role the statement gives it. */
-  readonly columns: ReadonlyMap<string, ReadonlyMap<string, ColumnRole>>;
-  /** One entry per parameter location, in ascending location. */
-  readonly parameters: readonly ParameterUse[];
-}
+/** Table, then column, to the strongest role a statement gives it. */
+export type TableColumns = ReadonlyMap<string, ReadonlyMap<string, ColumnRole>>;
 
 /** A column reference and the role of the place it was found in. */
 interface Found {
@@ -38,16 +33,13 @@ interface Found {
   readonly role: ColumnRole;
 }
 
-/** The columns and parameters of one statement, collected in one walk and resolved through `catalog`. */
-export async function collectColumns(stmt: AstNode, catalog: CatalogColumns): Promise<ColumnUsage> {
+/** The columns a statement uses, with unqualified ones placed by the catalog. */
+export async function collectColumns(stmt: AstNode, catalog: CatalogColumns): Promise<TableColumns> {
   const walk = new ColumnWalk();
   walk.statement(stmt);
   // Qualified references go first. The order of the tables is the order of the advisor's candidates.
   const found = walk.found.toSorted((a, b) => Number('scopes' in a.reference) - Number('scopes' in b.reference));
-  const parameters = [...walk.parameters.found.values()].toSorted((a, b) => a.location - b.location);
-  // Resolved in the same call, after the column references, which alone make up `columns`.
-  const compared = parameters.flatMap((parameter) => parameter.column?.references ?? []);
-  const owners = await catalog.resolve([...found.map(({ reference }) => reference), ...compared]);
+  const owners = await catalog.resolve(found.map(({ reference }) => reference));
   const columns = new Map<string, Map<string, ColumnRole>>();
   for (const { reference, role } of found) {
     for (const table of owners.get(reference) ?? []) {
@@ -59,7 +51,16 @@ export async function collectColumns(stmt: AstNode, catalog: CatalogColumns): Pr
       roles.set(reference.column, strongerRole(roles.get(reference.column), role));
     }
   }
-  return { columns, parameters: parameters.map((parameter) => parameterUse(parameter, owners)) };
+  return columns;
+}
+
+/** The parameters of a statement, one entry per location in ascending order, their columns placed by the catalog. */
+export async function collectParameters(stmt: AstNode, catalog: CatalogColumns): Promise<ParameterUse[]> {
+  const walk = new ColumnWalk();
+  walk.statement(stmt);
+  const parameters = [...walk.parameters.found.values()].toSorted((a, b) => a.location - b.location);
+  const owners = await catalog.resolve(parameters.flatMap((parameter) => parameter.column?.references ?? []));
+  return parameters.map((parameter) => parameterUse(parameter, owners));
 }
 
 /** The relnames of the tables a statement reads, without the references to a CTE visible where they are written. */
@@ -67,13 +68,6 @@ export function tablesRead(stmt: AstNode): ReadonlySet<string> {
   const walk = new ColumnWalk();
   walk.statement(stmt);
   return walk.tables;
-}
-
-/** A node to walk: its level and the role of the column references in it, undefined when they are not collected. */
-interface Step {
-  readonly level: Level;
-  readonly node: AstNode;
-  readonly role: ColumnRole | undefined;
 }
 
 const OUTSIDE: Level = { scopes: [], ctes: new Map() };
@@ -93,11 +87,6 @@ function comparesForEquality(node: AstNode): boolean {
     (kind === 'AEXPR_OP' || kind === 'AEXPR_IN' || kind === 'AEXPR_OP_ANY') &&
     node.strings('name').at(-1) === '='
   );
-}
-
-/** One step per node of `nodes`, skipping absent ones. */
-function stepsAt(level: Level, nodes: readonly (AstNode | undefined)[], role: ColumnRole | undefined): Step[] {
-  return nodes.flatMap((node) => (node ? [{ node, level, role }] : []));
 }
 
 /** The name a ColumnRef gives when it is a single name, as a target-list alias in ORDER BY would be. */
@@ -128,41 +117,45 @@ class ColumnWalk {
 
   /** Walks a statement; one that is no SelectStmt contributes the SelectStmts inside it. */
   statement(stmt: AstNode): void {
-    this.walk({ node: stmt, level: OUTSIDE, role: undefined });
+    this.walk(stmt, OUTSIDE, undefined);
   }
 
-  /** Walks each step in order. */
-  private walkAll(steps: readonly Step[]): void {
-    for (const step of steps) {
-      this.walk(step);
+  /**
+   * Walks each present node in order. `role` is that of the column references in it, undefined when they are not
+   * collected.
+   */
+  private walkAll(nodes: readonly (AstNode | undefined)[], level: Level, role: ColumnRole | undefined): void {
+    for (const node of nodes) {
+      if (node) {
+        this.walk(node, level, role);
+      }
     }
   }
 
-  /** Walks a node, walking each SelectStmt reached as a query level inside the step's level. */
-  private walk(step: Step): void {
-    const { node, role } = step;
-    this.parameters.claim(node, step.level);
+  /** Walks a node, walking each SelectStmt reached as a query level inside `level`. */
+  private walk(node: AstNode, level: Level, role: ColumnRole | undefined): void {
+    this.parameters.claim(node, level);
     if (node.is('SelectStmt')) {
-      this.select(node, step.level);
+      this.select(node, level);
     } else if (node.is('ColumnRef')) {
-      this.columnRef(node, step.level, role);
+      this.columnRef(node, level, role);
     } else if (node.is('RangeVar')) {
-      this.rangeVar(node, step.level);
+      this.rangeVar(node, level);
     } else if (role === 'filter' && comparesForEquality(node)) {
       // Only a column that is itself an operand is compared for equality, not one inside an operand's expression.
       for (const child of node.children()) {
-        this.walk({ ...step, node: child, role: child.is('ColumnRef') ? 'equality' : role });
+        this.walk(child, level, child.is('ColumnRef') ? 'equality' : role);
       }
     } else if (node.is('WithClause')) {
-      for (const { cte, level } of withScope(node, step.level).bodies) {
-        this.walk({ ...step, node: cte, level });
+      for (const body of withScope(node, level).bodies) {
+        this.walk(body.cte, body.level, role);
       }
     } else {
       // A WITH on a data-modifying statement makes its CTEs visible to the whole statement but its own WITH clause.
       const withClause = node.node('withClause');
-      const inner: Level = withClause ? { ...step.level, ctes: withScope(withClause, step.level).ctes } : step.level;
+      const inner: Level = withClause ? { ...level, ctes: withScope(withClause, level).ctes } : level;
       for (const child of node.children()) {
-        this.walk({ ...step, node: child, level: child.is('WithClause') ? step.level : inner });
+        this.walk(child, child.is('WithClause') ? level : inner, role);
       }
     }
   }
@@ -171,10 +164,6 @@ class ColumnWalk {
   private select(select: AstNode, outer: Level): void {
     const { level, beside } = levelsOf(select, outer);
     const fromItems = select.nodes('fromClause');
-    const walkAt = (nodes: readonly (AstNode | undefined)[], role: ColumnRole): void => {
-      this.walkAll(stepsAt(level, nodes, role));
-    };
-
     const targets = select.nodes('targetList');
     const aliases = new Map<string, AstNode>();
     for (const target of targets) {
@@ -183,7 +172,7 @@ class ColumnWalk {
       if (name && expression) {
         aliases.set(name, expression);
       }
-      walkAt([expression], 'used');
+      this.walkAll([expression], level, 'used');
     }
     // ORDER BY and DISTINCT ON read a single name as the output column of that name first, and an integer as the
     // output column at that position: its expression counts.
@@ -192,24 +181,24 @@ class ColumnWalk {
       const named = name === undefined ? undefined : aliases.get(name);
       return named ?? targetAt(targets, position(node)) ?? node;
     };
-    walkAt([select.node('whereClause')], 'filter');
+    this.walkAll([select.node('whereClause')], level, 'filter');
     for (const [index, item] of fromItems.entries()) {
       this.fromItem(item, level, beside, fromItems.slice(0, index));
     }
-    walkAt(select.nodes('groupClause'), 'used');
-    walkAt(select.nodes('distinctClause').map(outputFirst), 'used');
-    walkAt(select.nodes('windowClause'), 'used');
-    walkAt([select.node('havingClause')], 'filter');
+    this.walkAll(select.nodes('groupClause'), level, 'used');
+    this.walkAll(select.nodes('distinctClause').map(outputFirst), level, 'used');
+    this.walkAll(select.nodes('windowClause'), level, 'used');
+    this.walkAll([select.node('havingClause')], level, 'filter');
     for (const sortItem of select.nodes('sortClause')) {
       this.parameters.claim(sortItem, level);
-      walkAt([outputFirst(sortItem.node('node'))], 'sort');
+      this.walkAll([outputFirst(sortItem.node('node'))], level, 'sort');
     }
 
     // The WITH clause sees the CTEs around it (the walk adds its own per CTE body).
     const nested = [...select.nodes('valuesLists'), select.node('limitOffset'), select.node('limitCount')];
-    this.walkAll(stepsAt(beside, nested, undefined));
-    this.walkAll(stepsAt(outer, [select.node('withClause')], undefined));
-    this.walkAll(stepsAt(beside, [select.node('larg'), select.node('rarg')], undefined));
+    this.walkAll(nested, beside, undefined);
+    this.walkAll([select.node('withClause')], outer, undefined);
+    this.walkAll([select.node('larg'), select.node('rarg')], beside, undefined);
   }
 
   /**
@@ -227,10 +216,10 @@ class ColumnWalk {
       if (right) {
         this.fromItem(right, level, beside, left ? [...before, left] : before);
       }
-      this.walkAll(stepsAt(level, [item.node('quals')], 'filter'));
+      this.walkAll([item.node('quals')], level, 'filter');
     } else {
       const itemLevel = fromItemLevel(item, beside, () => scopeOf(before, beside));
-      this.walk({ node: item, level: itemLevel, role: 'used' });
+      this.walk(item, itemLevel, 'used');
     }
   }
 

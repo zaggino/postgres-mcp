@@ -216,21 +216,16 @@ function fieldNames(node: AstNode): string[] {
   return node.nodes('fields').map((field) => (field.is('String') ? (field.string('sval') ?? '') : '*'));
 }
 
-/** What has been followed for one compared column. */
-interface Trail {
-  /** The queries being followed, since a recursive CTE reads itself. */
-  readonly path: readonly JsonObject[];
-  /**
-   * The output columns already followed in each query. A chain of CTEs that each read the previous one twice would
-   * otherwise be followed an exponential number of times.
-   */
-  readonly seen: Map<JsonObject, Set<string>>;
-}
+/**
+ * The output columns already followed in each query, for one compared column. A recursive CTE reads itself, and a chain
+ * of CTEs that each read the previous one twice would otherwise be followed an exponential number of times.
+ */
+type Seen = Map<JsonObject, Set<string>>;
 
 /** Every reference that can place a column: the one to a table first, then those the derived tables lead to. */
-function referencesTo(qualifier: readonly string[], name: string, level: Level, trail: Trail): ColumnReference[] {
+function referencesTo(qualifier: readonly string[], name: string, level: Level, seen: Seen): ColumnReference[] {
   const { reference, sources } = lookup(qualifier, name, level);
-  return [...(reference ? [reference] : []), ...sources.flatMap((source) => followed(source, name, trail))];
+  return [...(reference ? [reference] : []), ...sources.flatMap((source) => followed(source, name, seen))];
 }
 
 /** Whether a select-list expression is a star: `*`, `t.*` or `(expr).*`. */
@@ -257,29 +252,28 @@ export function targetAt(targets: readonly AstNode[], index: number | undefined)
  * The references behind the output column `name` of a derived table. A star stands for the FROM of its query, and a set
  * operation takes its column names from its leftmost arm. An expression leads to no table.
  */
-function followed({ select, level, columns }: Derived, name: string, { path, seen }: Trail): ColumnReference[] {
+function followed({ select, level, columns }: Derived, name: string, seen: Seen): ColumnReference[] {
   // Column aliases differ between the references to one CTE, so they are part of what was followed.
   const key = JSON.stringify([name, columns]);
   const done = seen.get(select.fields) ?? new Set();
-  if (path.includes(select.fields) || done.has(key)) {
+  if (done.has(key)) {
     return [];
   }
   seen.set(select.fields, done.add(key));
   let arm = select;
   let outer = level;
-  for (let left = arm.node('larg'); left; left = arm.node('larg')) {
+  for (let left = arm.node('larg'); left; left = left.node('larg')) {
     outer = levelsOf(arm, outer).beside;
     arm = left;
   }
   const inner = levelsOf(arm, outer).level;
-  const deeper: Trail = { path: [...path, select.fields], seen };
   const behind = (value: AstNode | undefined): ColumnReference[] => {
     if (!value?.is('ColumnRef')) {
       return [];
     }
     const names = fieldNames(value);
     const last = names.at(-1);
-    return referencesTo(names.slice(0, -1), last === undefined || last === '*' ? name : last, inner, deeper);
+    return referencesTo(names.slice(0, -1), last === undefined || last === '*' ? name : last, inner, seen);
   };
   const targets = arm.nodes('targetList');
   const renamed = columns.indexOf(name);
@@ -300,21 +294,26 @@ function followed({ select, level, columns }: Derived, name: string, { path, see
   });
 }
 
-/** The reference of a ColumnRef to a table; none for a star or a column of a derived table. */
-export function referenceAt(node: AstNode, level: Level): ColumnReference | undefined {
+/** The qualifier and the column name of a ColumnRef, or undefined for a star. */
+function columnName(node: AstNode): { readonly qualifier: readonly string[]; readonly name: string } | undefined {
   const fields = fieldNames(node);
   const name = fields.at(-1);
-  return name === undefined || fields.includes('*') ? undefined : lookup(fields.slice(0, -1), name, level).reference;
+  return name === undefined || fields.includes('*') ? undefined : { qualifier: fields.slice(0, -1), name };
+}
+
+/** The reference of a ColumnRef to a table; none for a star or a column of a derived table. */
+export function referenceAt(node: AstNode, level: Level): ColumnReference | undefined {
+  const column = columnName(node);
+  return column && lookup(column.qualifier, column.name, level).reference;
 }
 
 /** The column a ColumnRef names at `level`, or undefined for a star. */
 export function comparedColumnAt(node: AstNode, level: Level): ComparedColumn | undefined {
-  const fields = fieldNames(node);
-  const name = fields.at(-1);
-  if (name === undefined || fields.includes('*')) {
+  const column = columnName(node);
+  if (!column) {
     return undefined;
   }
-  const references = referencesTo(fields.slice(0, -1), name, level, { path: [], seen: new Map() });
+  const references = referencesTo(column.qualifier, column.name, level, new Map());
   const unique = new Map(references.map((reference) => [JSON.stringify(reference), reference]));
-  return { name, references: [...unique.values()] };
+  return { name: column.name, references: [...unique.values()] };
 }

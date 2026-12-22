@@ -19,7 +19,7 @@ async function resolveColumns(catalog: CatalogColumns, sql: string): Promise<Rec
   if (!stmt) {
     throw new Error(`no statement in ${sql}`);
   }
-  const { columns } = await collectColumns(stmt, catalog);
+  const columns = await collectColumns(stmt, catalog);
   return Object.fromEntries([...columns].map(([table, roles]) => [table, [...roles.keys()].sort()]));
 }
 

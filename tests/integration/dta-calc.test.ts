@@ -37,7 +37,7 @@ async function usedColumns(driver: SqlExecutor, sql: string): Promise<Record<str
   if (!stmt) {
     throw new Error(`Cannot parse: ${sql}`);
   }
-  const { columns } = await collectColumns(stmt, new CatalogColumns(driver));
+  const columns = await collectColumns(stmt, new CatalogColumns(driver));
   return Object.fromEntries([...columns].map(([table, roles]) => [table, [...roles.keys()].sort()]));
 }
 
@@ -1406,11 +1406,11 @@ describeWithPostgres('database tuning advisor', (postgres) => {
        CREATE TYPE dta_mood AS ENUM ('happy', 'sad', 'calm');
        CREATE TABLE dta_bind (
          id serial, int_col integer, uuid_col uuid, enum_col dta_mood, note text,
-         created timestamp, span interval, doc jsonb, int_array integer[]
+         created timestamp, day date, span interval, doc jsonb, int_array integer[]
        );
-       INSERT INTO dta_bind (int_col, uuid_col, enum_col, note, created, span, doc, int_array)
+       INSERT INTO dta_bind (int_col, uuid_col, enum_col, note, created, day, span, doc, int_array)
          SELECT i % 1000, gen_random_uuid(), (ARRAY['happy', 'sad', 'calm'])[1 + i % 3]::dta_mood, 'note ' || i,
-           timestamp '2024-01-01' + i * interval '1 minute', i * interval '1 second', jsonb_build_object('n', i), ARRAY[i % 10]
+           timestamp '2024-01-01' + i * interval '1 minute', date '2024-01-01' + i % 365, i * interval '1 second', jsonb_build_object('n', i), ARRAY[i % 10]
          FROM generate_series(1, 10000) AS i;
        CREATE TABLE dta_bind_notes (id serial, text_col text, uuid_col uuid) WITH (autovacuum_enabled = false);
        INSERT INTO dta_bind_notes (text_col, uuid_col)
@@ -1419,13 +1419,16 @@ describeWithPostgres('database tuning advisor', (postgres) => {
        ANALYZE dta_bind`
     );
     try {
-      const queries = [
+      const workload = [
         'SELECT note FROM dta_bind WHERE int_col IN ($1, $2)',
         'SELECT note FROM dta_bind WHERE uuid_col = $1',
         'SELECT note FROM dta_bind WHERE enum_col = $1',
         'SELECT note FROM dta_bind WHERE enum_col = ANY($1)',
         'SELECT note FROM dta_bind WHERE int_col = ANY($1)',
         'SELECT note FROM dta_bind WHERE int_col = ANY(ARRAY[$1, $2])',
+      ];
+      const queries = [
+        ...workload,
         'SELECT id FROM dta_bind_notes WHERE text_col = $1',
         'SELECT id FROM dta_bind_notes WHERE uuid_col = $1',
         'SELECT id FROM dta_bind_view WHERE uuid_col = $1',
@@ -1446,6 +1449,17 @@ describeWithPostgres('database tuning advisor', (postgres) => {
         'SELECT note FROM dta_bind WHERE int_array = ARRAY[$1, $2]',
         'SELECT note FROM dta_bind WHERE GREATEST(int_col - $1, $2) > 0',
         'SELECT note FROM dta_bind WHERE int_col IN (VALUES ($1))',
+        'SELECT note FROM dta_bind WHERE created > now() - make_interval(days => $1)',
+        'SELECT note FROM dta_bind WHERE int_array[$1] = 1',
+        'SELECT note FROM dta_bind WHERE (int_col & $1) = 0',
+        'SELECT note FROM dta_bind WHERE created <@ $1::tsrange',
+        'SELECT note FROM dta_bind WHERE created BETWEEN timestamp $1 AND timestamp $2',
+        'SELECT note FROM dta_bind WHERE int_col IN (SELECT id FROM dta_bind_notes UNION SELECT $1)',
+        'SELECT int_col FROM dta_bind GROUP BY int_col HAVING max(created) > $1',
+        "SELECT note FROM dta_bind WHERE date_trunc('day', created) = $1",
+        'SELECT count(*) OVER (ORDER BY day RANGE BETWEEN $1 PRECEDING AND CURRENT ROW) FROM dta_bind',
+        'SELECT count(*) OVER (ORDER BY created::date RANGE BETWEEN $1 PRECEDING AND CURRENT ROW) FROM dta_bind',
+        'SELECT note FROM dta_bind WHERE created <@ tsrange $1',
       ];
 
       for (const driver of [sqlDriver, restrictedDriver(sqlDriver)]) {
@@ -1458,11 +1472,11 @@ describeWithPostgres('database tuning advisor', (postgres) => {
 
         await queryRows(sqlDriver, 'SELECT hypopg_reset()');
         const dta = new DatabaseTuningAdvisor(driver, { budgetMb: 100, maxRuntimeSeconds: 120, maxIndexWidth: 3 });
-        const session = await dta.analyzeWorkload({ queryList: queries, minCalls: 1, minAvgTimeMs: 0 });
+        const session = await dta.analyzeWorkload({ queryList: workload, minCalls: 1, minAvgTimeMs: 0 });
 
-        expect(session.recommendations.map((rec) => [rec.index.table, rec.index.columns])).toContainEqual([
+        expect(session.recommendations.map((rec) => [rec.index.table, rec.index.columns[0]])).toContainEqual([
           'dta_bind',
-          expect.arrayContaining(['int_col']),
+          'int_col',
         ]);
       }
     } finally {

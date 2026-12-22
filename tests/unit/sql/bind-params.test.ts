@@ -313,11 +313,13 @@ test('an int2 BETWEEN bound is clamped to the type range', async () => {
 });
 
 test('a statistics value containing a placeholder is not rescanned', async () => {
-  const bind = bindParams(statsDriver({ ...TEXT, common_vals: '{a$5b}', common_freqs: [0.5], histogram_bounds: null }));
+  const bind = bindParams(
+    statsDriver({ ...TEXT, common_vals: '{a$$$&5b}', common_freqs: [0.5], histogram_bounds: null })
+  );
 
   const result = await bind.replaceParameters('SELECT * FROM t WHERE t.name BETWEEN $1 AND $2 AND t.id = $3');
 
-  expect(result.split(`'a$5b'::"pg_catalog"."text"`)).toHaveLength(4);
+  expect(result.split(`'a$$$&5b'::"pg_catalog"."text"`)).toHaveLength(4);
   expect(result).not.toContain('sample_value');
 });
 
@@ -436,8 +438,10 @@ test.each([
   ['date', 'c + $1 > now()', 'c + 44 > now()'],
   ['int4', 'c + $1 > 5', 'c + 44 > 5'],
   ['int4', 'c % $1 = 0', "c % '44' = 0"],
-  ['_int4', 'c @> ARRAY[$1]', `c @> ARRAY['41'::"pg_catalog"."int4"]`],
-  ['int4range', 'c @> $1::int', "c @> '41'::int"],
+  ['_int4', 'c @> ARRAY[$1]', `c @> ARRAY['44'::"pg_catalog"."int4"]`],
+  ['int4range', 'c @> $1::int', "c @> '44'::int"],
+  ['timestamp', 'c <@ $1::tsrange', "c <@ 'empty'::tsrange"],
+  ['int4', '$1::int4range @> c', "'empty'::int4range @> c"],
   ['time', "c + $1 > '01:00'", "c + '1 day'::interval > '01:00'"],
   ['interval', "c * $1 > '1 day'", "c * 44 > '1 day'"],
 ])('a %s column without statistics gets a valid value in %s', async (type, condition, bound) => {
@@ -478,8 +482,25 @@ test.each([
     'DELETE FROM t WHERE candidate_id = $1',
     "DELETE FROM t WHERE candidate_id = '44'",
   ],
-  ['an inserted value', 'INSERT INTO t (a) VALUES ($1)', "INSERT INTO t (a) VALUES ('sample_value')"],
+  ['an inserted value', 'INSERT INTO t (a) VALUES ($1)', "INSERT INTO t (a) VALUES ('44')"],
   ['a span taken from the current time', 'SELECT now() - $1', "SELECT now() - '1 day'::interval"],
+  [
+    'a number beside a cast column in a BETWEEN',
+    'SELECT 1 FROM t WHERE c::int BETWEEN $1 AND $2',
+    "SELECT 1 FROM t WHERE c::int BETWEEN '10' AND '20'",
+  ],
+  [
+    'a value bounded by two dates',
+    "SELECT $1 BETWEEN '2020-01-01'::date AND '2020-02-01'::date",
+    "SELECT '2023-01-01' BETWEEN '2020-01-01'::date AND '2020-02-01'::date",
+  ],
+  ['a range literal', 'SELECT tsrange $1', "SELECT tsrange 'empty'"],
+  [
+    'the offset of a RANGE frame over a cast to a date',
+    'SELECT count(*) OVER (ORDER BY c::date RANGE $1 PRECEDING) FROM t',
+    "SELECT count(*) OVER (ORDER BY c::date RANGE '1 day'::interval PRECEDING) FROM t",
+  ],
+  ['a named function argument', 'SELECT make_interval(days => $1)', "SELECT make_interval(days => '44')"],
   ['a cast', 'SELECT $1::date', "SELECT '2023-01-01'::date"],
   ['an array cast', 'SELECT $1::int[]', 'SELECT NULL::int[]'],
   ['LIMIT and OFFSET', 'SELECT 1 LIMIT $1 OFFSET $2', 'SELECT 1 LIMIT 100 OFFSET 0'],
@@ -511,7 +532,7 @@ test('a parameter compared with the elements of an array column gets a value of 
   const bind = bindParams(columnStatsDriver({ t: ['tags'] }, { 't.tags': tags }));
 
   await expect(bind.replaceParameters('SELECT 1 FROM t WHERE $1 = ANY(tags)')).resolves.toBe(
-    `SELECT 1 FROM t WHERE '41'::"pg_catalog"."int4" = ANY(tags)`
+    `SELECT 1 FROM t WHERE '44'::"pg_catalog"."int4" = ANY(tags)`
   );
 });
 
@@ -541,4 +562,37 @@ test.each([
   await expect(bind.replaceParameters(`SELECT 1 FROM t WHERE ${condition}`)).resolves.toBe(
     `SELECT 1 FROM t WHERE ${bound}`
   );
+});
+
+test.each([
+  [
+    'date',
+    '{2024-01-01,2024-02-01,2024-03-01}',
+    'c BETWEEN date $1 AND date $2',
+    "c BETWEEN date '2024-01-01' AND date '2024-03-01'",
+  ],
+  ['uuid', '{a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11}', 'c = uuid $1', "c = uuid 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11'"],
+])('a typed literal compared with a %s column is bound from its histogram', async (type, bounds, condition, bound) => {
+  const bind = bindParams(columnStatsDriver({ t: ['c'] }, { 't.c': statsRow(type, { histogram_bounds: bounds }) }));
+
+  await expect(bind.replaceParameters(`SELECT 1 FROM t WHERE ${condition}`)).resolves.toBe(
+    `SELECT 1 FROM t WHERE ${bound}`
+  );
+});
+
+test('an enum column with only a histogram is bound to a label from it', async () => {
+  const mood = { ...NO_VALUES, ...typeRow('mood', 'public'), histogram_bounds: '{calm,happy,sad}' };
+  const bind = bindParams(columnStatsDriver({ t: ['feeling'] }, { 't.feeling': mood }));
+
+  await expect(bind.replaceParameters('SELECT 1 FROM t WHERE feeling = $1')).resolves.toBe(
+    "SELECT 1 FROM t WHERE feeling = 'calm'"
+  );
+});
+
+test('the RANGE frame offset over a date column is bound to an interval', async () => {
+  const bind = bindParams(columnStatsDriver({ t: ['d'] }, { 't.d': statsRow('date') }));
+  const query = (offset: string) =>
+    `SELECT count(*) OVER (ORDER BY d RANGE BETWEEN ${offset} PRECEDING AND CURRENT ROW) FROM t`;
+
+  await expect(bind.replaceParameters(query('$1'))).resolves.toBe(query("'1 day'::interval"));
 });

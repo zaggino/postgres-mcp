@@ -1,6 +1,6 @@
 import type { CatalogTable } from '../sql/catalog-columns.ts';
 import * as cell from '../sql/cells.ts';
-import type { ColumnRole, ColumnUsage } from '../sql/column-collector.ts';
+import type { ColumnRole, TableColumns } from '../sql/column-collector.ts';
 import { collectColumns, compareRoles, strongerRole } from '../sql/column-collector.ts';
 import type { IndexDefinition } from '../sql/index-definition.ts';
 import { AstNode, loadParser, parseSqlSync } from '../sql/pg-ast.ts';
@@ -60,9 +60,9 @@ interface WorkloadColumn {
 }
 
 /** table -> column -> how the workload uses it */
-function workloadColumns(usages: readonly ColumnUsage[]): Map<string, Map<string, WorkloadColumn>> {
+function workloadColumns(statements: readonly TableColumns[]): Map<string, Map<string, WorkloadColumn>> {
   const tables = new Map<string, Map<string, WorkloadColumn>>();
-  for (const { columns } of usages) {
+  for (const columns of statements) {
     for (const [table, roles] of columns) {
       let merged = tables.get(table);
       if (!merged) {
@@ -188,14 +188,14 @@ export class DatabaseTuningAdvisor extends IndexTuningBase {
     // The parser must be loaded before the synchronous index comparison.
     await loadParser();
 
-    const usages: ColumnUsage[] = [];
+    const statements: TableColumns[] = [];
     for (const { stmt } of workload) {
-      usages.push(await collectColumns(stmt, this.catalogColumns));
+      statements.push(await collectColumns(stmt, this.catalogColumns));
     }
-    // Filter out columns that appear in fewer than minColumnUsage queries or in no condition, and order the rest. A
-    // column takes the strongest role any query of the workload gives it.
+    // Filter out columns that appear in fewer than minColumnUsage queries or that no WHERE, JOIN, HAVING or ORDER BY
+    // reads, and order the rest. A column takes the strongest role any query of the workload gives it.
     const tableColumns = new Map<string, string[]>();
-    for (const [tbl, columns] of workloadColumns(usages)) {
+    for (const [tbl, columns] of workloadColumns(statements)) {
       const keptCols = orderIndexColumns(
         [...columns].filter(([, { role, queries }]) => queries >= this.minColumnUsage && role !== 'used')
       );

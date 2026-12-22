@@ -1,6 +1,7 @@
 import { beforeAll, expect, test, vi } from 'vitest';
 
 import { ExplainPlanArtifact } from '../../../src/artifacts.ts';
+import type { DatabaseTuningAdvisorOptions } from '../../../src/index/dta-calc.ts';
 import { DatabaseTuningAdvisor } from '../../../src/index/dta-calc.ts';
 import type { IndexConfiguration, IndexCandidate, QueryWeight } from '../../../src/index/index-opt-base.ts';
 import { IndexTuningBase, indexCandidate } from '../../../src/index/index-opt-base.ts';
@@ -51,10 +52,11 @@ function sequential(responses: Row[][]): QueryHandler {
   };
 }
 
-function createAdvisor(driver: SqlExecutor = createDriver()) {
+function createAdvisor(driver: SqlExecutor = createDriver(), options: DatabaseTuningAdvisorOptions = {}) {
   return new DatabaseTuningAdvisor(driver, {
     budgetMb: 10,
     maxRuntimeSeconds: 60,
+    ...options,
   });
 }
 
@@ -123,8 +125,15 @@ test('generate candidates creates single-column candidates', async () => {
   expect(tableColumns(candidates)).toContainEqual(['users', ['name']]);
 });
 
-/** The candidates for `queries`, with every column of users a short integer column. */
 async function usersCandidates(...queries: string[]): Promise<(string | string[])[][]> {
+  return await candidatesWith({}, queries);
+}
+
+/** The candidates for `queries`, with every column of users a short integer column. */
+async function candidatesWith(
+  options: DatabaseTuningAdvisorOptions,
+  queries: readonly string[]
+): Promise<(string | string[])[][]> {
   const column = (name: string): Row => ({
     table_name: 'users',
     column_name: name,
@@ -133,10 +142,19 @@ async function usersCandidates(...queries: string[]): Promise<(string | string[]
     avg_width: 4,
     potential_long_text: false,
   });
-  const dta = createAdvisor(createDriver(sequential([rows(...CATALOG.users.map(column))])));
+  const dta = createAdvisor(createDriver(sequential([rows(...CATALOG.users.map(column))])), options);
   const weights = await Promise.all(queries.map(queryWeight));
   return tableColumns(await dta.generateCandidates(weights));
 }
+
+test('generate candidates leave out a column that fewer queries than minColumnUsage read', async () => {
+  await expect(
+    candidatesWith({ minColumnUsage: 2 }, [
+      'SELECT 1 FROM users WHERE name = 1 AND age = 2',
+      'SELECT 1 FROM users WHERE name = 3',
+    ])
+  ).resolves.toEqual([['users', ['name']]]);
+});
 
 test('generate candidates puts filter columns before ORDER BY-only columns', async () => {
   // The select list names age first, so the query walk meets it before status.

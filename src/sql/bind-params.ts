@@ -1,6 +1,6 @@
 import { log } from '../log.ts';
 import type { CatalogColumns } from './catalog-columns.ts';
-import { collectColumns } from './column-collector.ts';
+import { collectParameters } from './column-collector.ts';
 import { ColumnProfiles } from './column-profile.ts';
 import { parameterValue } from './param-values.ts';
 import type { ParameterUse } from './parameter-uses.ts';
@@ -65,8 +65,7 @@ export class SqlBindParams {
     for (const { stmt } of tree.stmts) {
       const node = AstNode.from(stmt);
       if (node) {
-        const usage = await collectColumns(node, this.catalogColumns);
-        parameters.push(...usage.parameters);
+        parameters.push(...(await collectParameters(node, this.catalogColumns)));
       }
     }
     return parameters;

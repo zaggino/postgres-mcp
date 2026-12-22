@@ -3,34 +3,50 @@ import type { AstNode } from './pg-ast.ts';
 import type { ComparedColumn, Level } from './query-scope.ts';
 import { comparedColumnAt, levelsOf } from './query-scope.ts';
 
-/**
- * What the statement does with a parameter. `lower` and `upper` are the bounds of a BETWEEN, `array` is the list of an
- * `ANY` or `ALL`, `element` is compared with the elements of an array, `shift` is added or subtracted, `instant` has an
- * interval or the current timestamp added or subtracted, `duration` is added to or subtracted from the current timestamp, `number` is multiplied,
- * divided or counts the rows of a window frame, `modulo` is an operand of `%`, `untyped` takes its
- * type from a sibling branch of a CASE or COALESCE, `condition` is a boolean condition of its own, `key` is a sort,
- * group or DISTINCT ON item, `escape` is the escape character of a pattern, and `other` covers every use that says
- * nothing more about the value.
- */
+/** What the statement does with a parameter. */
 export type ParameterRole =
+  /** Compared for equality, or assigned. */
   | 'equality'
+  /** Compared with `<`, `>`, `<=` or `>=`. */
   | 'range'
+  /** The lower bound of a BETWEEN. */
   | 'lower'
+  /** The upper bound of a BETWEEN. */
   | 'upper'
+  /** A LIKE, ILIKE or SIMILAR TO pattern. */
   | 'pattern'
+  /** The escape character of a pattern. */
   | 'escape'
+  /** The list of an `ANY` or `ALL`, or an array operand. */
   | 'array'
+  /** Compared with the elements of an array. */
   | 'element'
+  /** Added or subtracted. */
   | 'shift'
+  /** The offset of a RANGE frame, a distance in the ORDER BY column. */
+  | 'distance'
+  /** Has an interval or the current timestamp added or subtracted. */
   | 'instant'
+  /** Added to or subtracted from the current timestamp, or the offset of a RANGE frame over a cast to a date or time. */
   | 'duration'
+  /**
+   * Multiplied, divided, counts the rows of a window frame, or is a CASE result or GREATEST or LEAST argument
+   * with no typed sibling.
+   */
   | 'number'
+  /** An operand of `%`. */
   | 'modulo'
+  /** Takes its type from a sibling branch of a CASE, COALESCE, GREATEST or LEAST. */
   | 'untyped'
+  /** A boolean condition of its own. */
   | 'condition'
+  /** A sort, group or DISTINCT ON item. */
   | 'key'
+  /** The LIMIT count. */
   | 'limit'
+  /** The OFFSET count. */
   | 'offset'
+  /** Every use that says nothing more about the value. */
   | 'other';
 
 /** One `$n` as written in the statement. */
@@ -109,6 +125,16 @@ const INSTANT_KEYWORDS: ReadonlySet<string> = new Set([
   'SVFOP_LOCALTIMESTAMP_N',
 ]);
 
+/** The functions whose results are values like one argument's, by the position of that argument. */
+const COLUMN_ARGUMENTS: ReadonlyMap<string, number> = new Map([
+  ['min', 0],
+  ['max', 0],
+  ['date_trunc', 1],
+]);
+
+/** The types whose values are an interval apart. */
+const TEMPORAL_TYPES: ReadonlySet<string> = new Set(['date', 'timestamp', 'timestamptz', 'time', 'timetz', 'interval']);
+
 /** The bit of `WindowDef.frameOptions` that marks a RANGE frame. */
 const FRAMEOPTION_RANGE = 0x00_00_02;
 
@@ -128,6 +154,27 @@ function arrayIn(node: AstNode | undefined): AstNode | undefined {
   return node?.is('A_ArrayExpr') ? node : undefined;
 }
 
+/** The name of a called function, when it is unqualified or in `pg_catalog`. */
+function builtInName(call: AstNode): string | undefined {
+  const names = call.strings('funcname');
+  return names.length === 1 || names[0] === 'pg_catalog' ? names.at(-1) : undefined;
+}
+
+/**
+ * The column a compared operand stands for: itself, or the one under `min`, `max` or `date_trunc` (`COLUMN_ARGUMENTS`).
+ */
+function columnIn(operand: AstNode): AstNode | undefined {
+  if (operand.is('ColumnRef')) {
+    return operand;
+  }
+  if (!operand.is('FuncCall')) {
+    return undefined;
+  }
+  const position = COLUMN_ARGUMENTS.get(builtInName(operand) ?? '');
+  const argument = position === undefined ? undefined : operand.nodes('args')[position];
+  return argument?.is('ColumnRef') ? argument : undefined;
+}
+
 function isCurrentInstant(node: AstNode | undefined): boolean {
   if (node?.is('SQLValueFunction')) {
     return INSTANT_KEYWORDS.has(node.string('op') ?? '');
@@ -135,9 +182,7 @@ function isCurrentInstant(node: AstNode | undefined): boolean {
   if (!node?.is('FuncCall')) {
     return false;
   }
-  const names = node.strings('funcname');
-  const builtIn = names.length === 1 || names[0] === 'pg_catalog';
-  return builtIn && INSTANT_FUNCTIONS.has(names.at(-1) ?? '');
+  return INSTANT_FUNCTIONS.has(builtInName(node) ?? '');
 }
 
 /** The type a TypeCast names. */
@@ -223,7 +268,7 @@ export class ParameterUses {
       if (isPatternWrapper(node)) {
         this.record(node.nodes('args')[1], 'escape', level);
       }
-    } else if (node.is('UpdateStmt')) {
+    } else if (node.is('UpdateStmt') || node.is('OnConflictClause')) {
       for (const target of node.nodes('targetList')) {
         this.record(target.node('val'), 'equality', level, target.string('name'));
       }
@@ -244,9 +289,11 @@ export class ParameterUses {
     // oxlint-disable-next-line no-bitwise -- frameOptions is a bit set
     const isRange = ((window.number('frameOptions') ?? 0) & FRAMEOPTION_RANGE) !== 0;
     const column = isRange && order.length === 1 ? order[0]?.node('node') : undefined;
-    for (const offset of [window.node('startOffset'), window.node('endOffset')]) {
-      this.record(offset, column ? 'shift' : 'number', level, column);
+    let use: ParameterRole = column ? 'distance' : 'number';
+    if (column?.is('TypeCast') && TEMPORAL_TYPES.has(castOf(column)?.type ?? '')) {
+      use = 'duration';
     }
+    this.recordAll([window.node('startOffset'), window.node('endOffset')], use, level, column);
   }
 
   private comparison(node: AstNode, level: Level): void {
@@ -329,13 +376,32 @@ export class ParameterUses {
     }
     const test = node.node('testexpr');
     const items = test?.is('RowExpr') ? test.nodes('args') : [test];
-    const targets = subselect.nodes('targetList').map((target) => target.node('val'));
-    const use = useOfOperator(node.strings('operName'));
-    const inner = levelsOf(subselect, level).level;
+    this.compareWithQuery(items, subselect, level, level, useOfOperator(node.strings('operName')));
+  }
+
+  /**
+   * Pairs `items`, the operands at `level`, with the outputs of a query written at `outer` by position: the targets of
+   * every arm of a set operation, each at its own level, and every row of a VALUES list.
+   */
+  private compareWithQuery(
+    items: readonly (AstNode | undefined)[],
+    select: AstNode,
+    outer: Level,
+    level: Level,
+    use: ParameterRole
+  ): void {
+    const { level: inner, beside } = levelsOf(select, outer);
+    for (const arm of [select.node('larg'), select.node('rarg')]) {
+      if (arm) {
+        this.compareWithQuery(items, arm, beside, level, use);
+      }
+    }
+    const targets = select.nodes('targetList').map((target) => target.node('val'));
     for (const [index, item] of items.entries()) {
       this.record(item, use, inner, targets[index]);
+      this.record(targets[index], use, level, item);
     }
-    for (const row of subselect.nodes('valuesLists')) {
+    for (const row of select.nodes('valuesLists')) {
       const values = row.is('List') ? row.nodes('items') : [];
       for (const [index, value] of values.entries()) {
         this.record(value, use, level, items[index]);
@@ -389,16 +455,22 @@ export class ParameterUses {
     this.record(right, beside(rightUse, left), level, left);
   }
 
-  private recordAll(operands: readonly (AstNode | undefined)[], use: ParameterRole, level: Level): void {
+  private recordAll(
+    operands: readonly (AstNode | undefined)[],
+    use: ParameterRole,
+    level: Level,
+    column?: AstNode
+  ): void {
     for (const operand of operands) {
-      this.record(operand, use, level);
+      this.record(operand, use, level, column);
     }
   }
 
   /**
    * Records the parameter `operand` is, if it is one that is not recorded yet. `column` is what it goes with: the other
-   * operand, which counts when it is a column of `level` or a cast, or the name an UPDATE SET assigns to. The first
-   * record wins: the outer node is walked first, and an ORDER BY alias walks its target a second time.
+   * operand, which counts when it stands for a column of `level` (`columnIn`) or is a cast, or the name an UPDATE SET
+   * assigns to. The first record wins: the outer node is walked first, and an ORDER BY alias walks its target a second
+   * time.
    */
   private record(operand: AstNode | undefined, use: ParameterRole, level: Level, column?: AstNode | string): void {
     const parameter = parameterIn(operand);
@@ -408,8 +480,9 @@ export class ParameterUses {
     let compared: ComparedColumn | undefined;
     if (typeof column === 'string') {
       compared = { name: column, references: [] };
-    } else if (column?.is('ColumnRef')) {
-      compared = comparedColumnAt(column, level);
+    } else if (column) {
+      const reference = columnIn(column);
+      compared = reference && comparedColumnAt(reference, level);
     }
     const cast = parameter.cast ?? (TYPED_BY_OPERAND.has(use) ? operandCast(column) : undefined);
     this.found.set(parameter.location, { location: parameter.location, cast, use, column: compared });

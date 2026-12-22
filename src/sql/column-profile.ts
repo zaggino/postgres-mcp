@@ -47,21 +47,21 @@ export type ColumnKind = 'integer' | 'float' | 'interval' | 'text' | 'temporal' 
 
 /** A column's type and the pg_stats statistics of it; a list is absent when pg has none. */
 export interface ColumnProfile {
-  kind: ColumnKind;
+  readonly kind: ColumnKind;
   /** The type's name in `pg_type`, the base type's for a domain. */
-  typeName: string;
+  readonly typeName: string;
   /** The element type's name in `pg_type` for an array type, else null. */
-  elementType: string | null;
+  readonly elementType: string | null;
   /** A range or multirange type. */
-  isRange: boolean;
+  readonly isRange: boolean;
   /** The cast to the column's type; undefined for a type outside `pg_catalog`, which restricted mode refuses to name. */
-  cast: string | undefined;
+  readonly cast: string | undefined;
   /** Raw text of each element; null is a NULL element. */
-  commonVals: (string | null)[] | null;
+  readonly commonVals: (string | null)[] | null;
   /** Frequencies of `commonVals`, in the same order. */
-  commonFreqs: number[] | null;
+  readonly commonFreqs: number[] | null;
   /** Null also for a type whose histogram bounds are not to be written into a query. */
-  histogramBounds: (string | null)[] | null;
+  readonly histogramBounds: (string | null)[] | null;
 }
 
 const INT2_RANGE = [-32_768n, 32_767n] as const;
@@ -168,8 +168,9 @@ function toColumnProfile(row: Row): ColumnProfile {
   const typeName = cell.text(row, 'type_name');
   // A string type from an extension or a domain, such as citext, has no name `columnKind` knows.
   const kind = cell.boolean(row, 'is_string') ? 'text' : columnKind(typeName);
-  // A histogram bound is one row's value (an email, a token, a hash), and a unique column has nothing else, so only
-  // types whose values carry no such data keep theirs: it would end up in the advisor's output.
+  // A histogram bound is one row's value and ends up in the advisor's output. Text, JSON and binary bounds are dropped
+  // because they are often an email, a token or a document. Number, date and uuid bounds are row values too and are
+  // kept because the plan depends on them.
   const keepsHistogram = HISTOGRAM_KINDS.has(kind) || typeName === 'uuid' || cell.boolean(row, 'is_enum');
   return {
     kind,

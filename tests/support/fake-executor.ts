@@ -41,7 +41,7 @@ export function fakeExecutor(handler: RowHandler, options: Partial<Pick<SqlExecu
     return {
       columns: columns.map((name) => ({ name, typeOid: pg.types.builtins.TEXT })),
       rows: rows.map((row) => columns.map((name) => row[name])),
-      hasResultSet: columns.length > 0,
+      hasResultSet: columns.length > 0 || rows.length > 0,
     };
   });
   // A Mock would lose the generic signature of `transaction`.

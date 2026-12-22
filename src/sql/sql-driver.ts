@@ -38,7 +38,10 @@ export interface TableColumn {
 export interface Table {
   columns: readonly TableColumn[];
   rows: unknown[][];
-  /** Whether the statement returned a result set, which can have no columns (`SELECT FROM t`). */
+  /**
+   * Whether the statement returned a result set, which can have no columns (`SELECT FROM t`). False too for one with no
+   * columns and no rows that did not come from a SELECT (an `EXECUTE` or `FETCH`).
+   */
   hasResultSet: boolean;
 }
 
@@ -984,7 +987,7 @@ class ClientExecutor implements QueryExecutor {
     return {
       columns,
       rows,
-      // pg reports an empty result set without columns like no result set, and only the SQL tells the two apart.
+      // `fields` and `rows` are empty both for no result set and for one with no columns and no rows.
       hasResultSet: columns.length > 0 || rows.length > 0 || (await endsWithSelect(query)),
     };
   }

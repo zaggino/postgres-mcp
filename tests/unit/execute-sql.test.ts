@@ -309,12 +309,14 @@ test('execute_sql returns the result of a VACUUM that finished before its cancel
 });
 
 test.each([
-  { sql: 'SELECT FROM t', rows: [[], []], expected: '[{},{}]' },
-  { sql: 'SELECT FROM t WHERE false', rows: [], expected: '[]' },
-  { sql: 'EXECUTE p', rows: [[], []], expected: '[{},{}]' },
-])('execute_sql answers $sql, which returns no columns, with $expected', async ({ sql, rows, expected }) => {
+  { sql: 'SELECT FROM t', names: [], rows: [[], []], expected: '[{},{}]' },
+  { sql: 'SELECT FROM t WHERE false', names: [], rows: [], expected: '[]' },
+  { sql: 'EXECUTE p', names: [], rows: [[], []], expected: '[{},{}]' },
+  { sql: 'DELETE FROM t WHERE false RETURNING a', names: ['a'], rows: [], expected: '[]' },
+])('execute_sql answers $sql, a result set without columns or rows, with $expected', async (scenario) => {
+  const { sql, names, rows, expected } = scenario;
   const { result } = await callSql(sql, {
-    handler: ({ text }) => [text === sql ? arrayRowsResult([], rows) : noRowsResult],
+    handler: ({ text }) => [text === sql ? arrayRowsResult(names, rows) : noRowsResult],
   });
 
   expect(result).toEqual({ content: [{ type: 'text', text: expected }] });

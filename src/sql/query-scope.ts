@@ -310,6 +310,28 @@ export function targetAt(targets: readonly AstNode[], index: number | undefined)
   return upTo.length === index && !upTo.some(isStar) ? upTo.at(-1) : undefined;
 }
 
+/** The name a ColumnRef gives when it is a single name, as a target-list alias in ORDER BY would be. */
+function singleName(node: AstNode): string | undefined {
+  const fields = node.is('ColumnRef') ? node.nodes('fields') : [];
+  return fields.length === 1 ? fields[0]?.string('sval') : undefined;
+}
+
+/** The position an integer constant gives, as an ORDER BY item would; undefined for anything else. */
+function position(node: AstNode): number | undefined {
+  const value = node.is('A_Const') ? node.node('ival')?.number('ival') : undefined;
+  return value !== undefined && value > 0 ? value : undefined;
+}
+
+/**
+ * The expression an ORDER BY or DISTINCT ON item names: a single name is read as the output column of that name first,
+ * and an integer as the output column at that position. Any other item is its own expression.
+ */
+export function namedExpression(targets: readonly AstNode[], item: AstNode): AstNode {
+  const name = singleName(item);
+  const named = name === undefined ? undefined : targets.find((target) => target.string('name') === name);
+  return named?.node('val') ?? targetAt(targets, position(item)) ?? item;
+}
+
 /**
  * The references behind the output column `name` of a derived table. A star stands for the FROM of its query, and a set
  * operation takes its column names from its leftmost arm. An expression leads to the column `columnIn` finds in it.

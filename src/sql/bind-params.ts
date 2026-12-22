@@ -2,14 +2,15 @@ import { log } from '../log.ts';
 import type { CatalogColumns } from './catalog-columns.ts';
 import { collectParameters } from './column-collector.ts';
 import { ColumnProfiles } from './column-profile.ts';
+import type { Occurrence } from './occurrences.ts';
+import { splice } from './occurrences.ts';
 import { inferredValue, needsInferredType, parameterValue } from './param-values.ts';
 import type { ParameterUse } from './parameter-uses.ts';
 import type { ParseTree } from './pg-ast.ts';
 import { AstNode, parseSql, SqlParseError } from './pg-ast.ts';
 import { repeatedParameters } from './repeated-expressions.ts';
 import type { SqlExecutor } from './safe-sql.ts';
-import type { Occurrence } from './type-inference.ts';
-import { inferTypes, splice } from './type-inference.ts';
+import { inferTypes } from './type-inference.ts';
 
 const HAS_PARAM_PATTERN = /\$\d+/u;
 
@@ -56,8 +57,7 @@ export class SqlBindParams {
       occurrences.push({ parameter, profile, value: parameterValue(parameter, profile) });
     }
     // PREPARE takes one statement.
-    const [only, ...others] = tree.stmts;
-    const stmt = others.length === 0 ? AstNode.from(only?.stmt) : undefined;
+    const stmt = tree.stmts.length === 1 ? AstNode.from(tree.stmts[0]?.stmt) : undefined;
     const inferred = stmt && (await this.inferredValues(query, stmt, occurrences));
     return splice(query, occurrences, (occurrence) => inferred?.get(occurrence) ?? occurrence.value);
   }
@@ -70,7 +70,10 @@ export class SqlBindParams {
   ): Promise<ReadonlyMap<Occurrence, string>> {
     const values = new Map<Occurrence, string>();
     const untyped = occurrences.filter(({ parameter, profile }) => needsInferredType(parameter, profile));
-    const copies = untyped.length > 0 ? repeatedParameters(stmt) : new Map<number, number>();
+    if (untyped.length === 0) {
+      return values;
+    }
+    const copies = repeatedParameters(stmt);
     // Each occurrence has its own number, since one `$n` can stand where two types are needed. The copies of a
     // parameter in a repeated expression share one.
     const units = [

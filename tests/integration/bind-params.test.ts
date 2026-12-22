@@ -133,16 +133,24 @@ function repeatingQueries(expression: string, having: string, where: string): st
   ];
 }
 
+/** Aggregates whose ORDER BY has to repeat an argument of theirs, parameter numbers included. */
+const DISTINCT_AGGREGATES: readonly string[] = [
+  'string_agg(DISTINCT to_char(created, ?), ? ORDER BY to_char(created, ?))',
+  'array_agg(DISTINCT age(created) + ? ORDER BY age(created) + ?)',
+];
+
 function repeatedPositions(): Position[] {
   const beside: readonly (readonly [string, string])[] = [
     ['', ''],
     [`count(?) > 0 AND ${equalsColumn('date')}`, `concat(note, ?) <> '' AND ${equalsColumn('date')}`],
   ];
-  return REPEATED.flatMap((expression) =>
-    beside.flatMap(([having, where]) =>
-      repeatingQueries(expression, having, where).map((query) => ({ label: query, query: numbered(query) }))
-    )
-  );
+  const queries = [
+    ...REPEATED.flatMap((expression) =>
+      beside.flatMap(([having, where]) => repeatingQueries(expression, having, where))
+    ),
+    ...DISTINCT_AGGREGATES.map((aggregate) => `SELECT ${aggregate} FROM bind_shapes`),
+  ];
+  return queries.map((query) => ({ label: query, query: numbered(query) }));
 }
 
 /** The positions both access modes allow. */

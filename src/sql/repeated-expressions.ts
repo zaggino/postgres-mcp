@@ -1,46 +1,60 @@
 import { isJsonObject } from '../json.ts';
-import { position, singleName } from './column-collector.ts';
 import type { AstNode } from './pg-ast.ts';
-import { targetAt } from './query-scope.ts';
+import { namedExpression } from './query-scope.ts';
 
 /** `location`, and the bounds of a list, which say where a node is written rather than what it is. */
 const LOCATION_FIELD = /location$|list_(?:start|end)$/u;
 
-/** The locations of two parameters at the same place in two equal trees. */
-type Pair = readonly [number, number];
+/**
+ * Numbers parse trees so that two get one number exactly when they differ only in locations and in their parameters.
+ * The text a number stands for names the numbers of the children, not their subtrees, so numbering a long chain of
+ * operators stays linear.
+ */
+class Fingerprints {
+  private readonly ids = new Map<string, number>();
+  private readonly known = new Map<object, number>();
 
-function comparedFields(tree: Readonly<Record<string, unknown>>): string[] {
-  return Object.keys(tree).filter((key) => !LOCATION_FIELD.test(key));
+  of(node: AstNode): number {
+    return this.tree({ [node.type]: node.fields });
+  }
+
+  private tree(tree: object): number {
+    let id = this.known.get(tree);
+    if (id === undefined) {
+      const text = Array.isArray(tree)
+        ? `[${tree.map((item) => this.part(item)).join(',')}]`
+        : Object.entries(tree)
+            .filter(([key]) => !LOCATION_FIELD.test(key))
+            .map(([key, value]) => (key === 'ParamRef' ? key : `${key}:${this.part(value)}`))
+            .join(',');
+      id = this.ids.get(text) ?? this.ids.size;
+      this.ids.set(text, id);
+      this.known.set(tree, id);
+    }
+    return id;
+  }
+
+  private part(value: unknown): string {
+    return Array.isArray(value) || isJsonObject(value) ? `#${this.tree(value)}` : JSON.stringify(value);
+  }
 }
 
-/** Whether two parse trees differ only in locations and parameter numbers; adds their parameters to `pairs`. */
-function sameTree(first: unknown, second: unknown, pairs: Pair[]): boolean {
-  if (Array.isArray(first)) {
-    return (
-      Array.isArray(second) &&
-      first.length === second.length &&
-      first.every((item, index) => sameTree(item, second[index], pairs))
-    );
-  }
-  if (!isJsonObject(first) || !isJsonObject(second)) {
-    return first === second;
-  }
-  const keys = comparedFields(first);
-  return (
-    keys.length === comparedFields(second).length &&
-    keys.every((key) => {
-      if (key !== 'ParamRef') {
-        return sameTree(first[key], second[key], pairs);
+/** Adds the locations of the parameters of a parse tree to `found`, in the order of its fields. */
+function parameterLocations(tree: unknown, found: number[]): number[] {
+  if (Array.isArray(tree)) {
+    for (const item of tree) {
+      parameterLocations(item, found);
+    }
+  } else if (isJsonObject(tree)) {
+    for (const [key, value] of Object.entries(tree)) {
+      if (key === 'ParamRef' && isJsonObject(value)) {
+        found.push(Number(value.location));
+      } else {
+        parameterLocations(value, found);
       }
-      const one = first[key];
-      const other = second[key];
-      if (!isJsonObject(one) || !isJsonObject(other)) {
-        return false;
-      }
-      pairs.push([Number(one.location), Number(other.location)]);
-      return true;
-    })
-  );
+    }
+  }
+  return found;
 }
 
 function holdsParameter(node: AstNode): boolean {
@@ -62,6 +76,11 @@ function groupingItems(items: readonly AstNode[]): AstNode[] {
   });
 }
 
+/** A parameter on its own takes its type from no expression, and it would equal every other parameter. */
+function isKey(node: AstNode): boolean {
+  return !isParameter(node) && holdsParameter(node);
+}
+
 /** The expressions of a SelectStmt that Postgres matches against its other expressions. */
 function keysOf(select: AstNode): AstNode[] {
   const targets = select.nodes('targetList');
@@ -71,13 +90,7 @@ function keysOf(select: AstNode): AstNode[] {
     ...select.nodes('distinctClause'),
     ...sorted.flatMap((sort) => sort.node('node') ?? []),
   ];
-  return items.flatMap((item) => {
-    const name = singleName(item);
-    const named = name === undefined ? undefined : targets.find((target) => target.string('name') === name);
-    const key = named?.node('val') ?? targetAt(targets, position(item)) ?? item;
-    // A parameter on its own takes its type from no expression, and it would equal every other parameter.
-    return !isParameter(key) && holdsParameter(key) ? [key] : [];
-  });
+  return items.map((item) => namedExpression(targets, item)).filter(isKey);
 }
 
 /** The nodes of the clauses of a SelectStmt that can repeat a key, without those of the queries inside them. */
@@ -107,37 +120,53 @@ function expressionsOf(select: AstNode): AstNode[] {
 
 /**
  * From the location of a parameter to the location of its first copy, for the parameters of the expressions a query
- * level repeats in GROUP BY, DISTINCT ON, or the ORDER BY of a DISTINCT. Postgres compares such expressions by
- * parameter number, so the copies need one number. The first copy maps to itself, and a parameter with no copy is
- * absent.
+ * level repeats in GROUP BY, DISTINCT ON, or the ORDER BY of a DISTINCT, and of the arguments an aggregate with
+ * DISTINCT repeats in its ORDER BY. Postgres compares such expressions by parameter number, so the copies need one
+ * number. The first copy maps to itself, and a parameter with no copy is absent.
  */
 export function repeatedParameters(stmt: AstNode): ReadonlyMap<number, number> {
+  const fingerprints = new Fingerprints();
   const earlier = new Map<number, number>();
   const first = (location: number): number => {
     const before = earlier.get(location);
-    return before === undefined || before === location ? location : first(before);
+    if (before === undefined || before === location) {
+      return location;
+    }
+    const found = first(before);
+    earlier.set(location, found);
+    return found;
   };
-  const link = ([one, other]: Pair): void => {
+  const link = (one: number, other: number): void => {
     const [low, high] = [first(one), first(other)].toSorted((a, b) => a - b);
     if (one !== other && low !== undefined && high !== undefined) {
       earlier.set(low, low);
       earlier.set(high, low);
     }
   };
+  /** Links the parameters of each key with those of the other keys and the expressions equal to it. */
+  const linkCopies = (keys: readonly AstNode[], expressions: readonly AstNode[]): void => {
+    const copies = Map.groupBy(expressions, (expression) => fingerprints.of(expression));
+    for (const [fingerprint, equalKeys] of Map.groupBy(keys, (key) => fingerprints.of(key))) {
+      const [one, ...others] = [...equalKeys, ...(copies.get(fingerprint) ?? [])].map((node) =>
+        parameterLocations(node.fields, [])
+      );
+      for (const other of others) {
+        for (const [index, location] of other.entries()) {
+          link(one?.[index] ?? location, location);
+        }
+      }
+    }
+  };
   const visit = (node: AstNode): void => {
     if (node.is('SelectStmt')) {
       const keys = keysOf(node);
-      const expressions = keys.length > 0 ? expressionsOf(node) : [];
-      for (const key of keys) {
-        for (const expression of expressions) {
-          const pairs: Pair[] = [];
-          if (sameTree({ [key.type]: key.fields }, { [expression.type]: expression.fields }, pairs)) {
-            for (const pair of pairs) {
-              link(pair);
-            }
-          }
-        }
+      if (keys.length > 0) {
+        linkCopies(keys, expressionsOf(node));
       }
+    } else if (node.is('FuncCall') && node.fields.agg_distinct === true) {
+      // An integer or a name in the ORDER BY of an aggregate is no position or output name.
+      const sorted = node.nodes('agg_order').flatMap((sort) => sort.node('node') ?? []);
+      linkCopies(sorted.filter(isKey), node.nodes('args'));
     }
     for (const child of node.children()) {
       visit(child);

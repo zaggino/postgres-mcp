@@ -4,7 +4,7 @@ import type { ParameterUse } from './parameter-uses.ts';
 import { parameterUse, ParameterUses } from './parameter-uses.ts';
 import type { AstNode } from './pg-ast.ts';
 import type { Level } from './query-scope.ts';
-import { isCteReference, levelsOf, referenceAt, targetAt, withScope } from './query-scope.ts';
+import { isCteReference, levelsOf, namedExpression, referenceAt, withScope } from './query-scope.ts';
 
 /**
  * What a statement does with a column, strongest first. `equality`: a WHERE, JOIN or HAVING condition compares it for
@@ -93,18 +93,6 @@ function comparesForEquality(node: AstNode): boolean {
   );
 }
 
-/** The name a ColumnRef gives when it is a single name, as a target-list alias in ORDER BY would be. */
-export function singleName(node: AstNode | undefined): string | undefined {
-  const fields = node?.is('ColumnRef') ? node.nodes('fields') : [];
-  return fields.length === 1 ? fields[0]?.string('sval') : undefined;
-}
-
-/** The position an integer constant gives, as an ORDER BY item would; undefined for anything else. */
-export function position(node: AstNode | undefined): number | undefined {
-  const value = node?.is('A_Const') ? node.node('ival')?.number('ival') : undefined;
-  return value !== undefined && value > 0 ? value : undefined;
-}
-
 /**
  * One recursive walk over a statement. Each SelectStmt is walked once, with the scopes of the levels around it; the
  * columns of its WHERE, JOIN and HAVING are filters, those of ORDER BY sort, and those of its select list, other FROM
@@ -177,22 +165,9 @@ class ColumnWalk {
     this.selects.add(select.fields);
     const { level, beside, bodies, from } = levelsOf(select, outer);
     const targets = select.nodes('targetList');
-    const aliases = new Map<string, AstNode>();
     for (const target of targets) {
-      const name = target.string('name');
-      const expression = target.node('val');
-      if (name && expression) {
-        aliases.set(name, expression);
-      }
-      this.walkAll([expression], level, 'used');
+      this.walkAll([target.node('val')], level, 'used');
     }
-    // ORDER BY and DISTINCT ON read a single name as the output column of that name first, and an integer as the
-    // output column at that position: its expression counts.
-    const outputFirst = (node: AstNode | undefined): AstNode | undefined => {
-      const name = singleName(node);
-      const named = name === undefined ? undefined : aliases.get(name);
-      return named ?? targetAt(targets, position(node)) ?? node;
-    };
     this.walkAll([select.node('whereClause')], level, 'filter');
     // The ON condition of a join is a filter; the joined items are not.
     for (const step of from) {
@@ -204,12 +179,14 @@ class ColumnWalk {
       }
     }
     this.walkAll(select.nodes('groupClause'), level, 'used');
-    this.walkAll(select.nodes('distinctClause').map(outputFirst), level, 'used');
+    const distinct = select.nodes('distinctClause').map((item) => namedExpression(targets, item));
+    this.walkAll(distinct, level, 'used');
     this.walkAll(select.nodes('windowClause'), level, 'used');
     this.walkAll([select.node('havingClause')], level, 'filter');
     for (const sortItem of select.nodes('sortClause')) {
       this.parameters.claim(sortItem, level);
-      this.walkAll([outputFirst(sortItem.node('node'))], level, 'sort');
+      const sorted = sortItem.node('node');
+      this.walkAll([sorted && namedExpression(targets, sorted)], level, 'sort');
     }
 
     const nested = [...select.nodes('valuesLists'), select.node('limitOffset'), select.node('limitCount')];

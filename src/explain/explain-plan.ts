@@ -1,7 +1,6 @@
-import { ErrorResult, ExplainPlanArtifact, HypotheticalPlanComparison, PlanNode } from '../artifacts.ts';
+import type { PlanNode } from '../artifacts.ts';
+import { ErrorResult, ExplainPlanArtifact, HypotheticalPlanComparison } from '../artifacts.ts';
 import { errorMessage } from '../errors.ts';
-import type { JsonObject } from '../json.ts';
-import { isJsonObject } from '../json.ts';
 import { SqlBindParams } from '../sql/bind-params.ts';
 import { CatalogColumns } from '../sql/catalog-columns.ts';
 import * as cell from '../sql/cells.ts';
@@ -142,12 +141,7 @@ export class ExplainPlanTool {
 
   private async runExplainQuery(query: string, options: ExplainOptions): Promise<ExplainPlanArtifact | ErrorResult> {
     try {
-      const planDict = await this.explainObject(query, options);
-      try {
-        return ExplainPlanArtifact.fromJsonData(planDict);
-      } catch (error) {
-        return new ErrorResult(`Internal error converting explain plan - do not retry: ${errorMessage(error)}`);
-      }
+      return await this.explainPlan(query, options);
     } catch (error) {
       if (error instanceof UnreadablePlanError) {
         return new ErrorResult(error.message);
@@ -161,31 +155,24 @@ export class ExplainPlanTool {
     queryText: string,
     indexes: readonly IndexDefinition[]
   ): Promise<PlanNode> {
-    const planDict = await this.explainObject(queryText, { hypotheticalIndexes: indexes });
-    try {
-      return PlanNode.fromJsonData(planDict.Plan);
-    } catch (error) {
-      throw new UnreadablePlanError(`Cannot read the explain plan: ${errorMessage(error)}`, { cause: error });
-    }
+    const { planTree } = await this.explainPlan(queryText, { hypotheticalIndexes: indexes });
+    return planTree;
   }
 
-  /** The object EXPLAIN (FORMAT JSON) wraps its plan in. */
-  private async explainObject(query: string, options: ExplainOptions): Promise<JsonObject> {
-    const planData = await this.explainJson(query, options);
-    if (planData === undefined) {
-      throw new UnreadablePlanError('No results returned from EXPLAIN');
-    }
+  /** Runs the EXPLAIN and reads its plan; throws an UnreadablePlanError when the result is not one. */
+  private async explainPlan(query: string, options: ExplainOptions): Promise<ExplainPlanArtifact> {
+    const planData = (await this.explainJson(query, options)) ?? [];
     if (!Array.isArray(planData)) {
       throw new UnreadablePlanError('Expected a JSON array from EXPLAIN');
     }
     if (planData.length === 0) {
       throw new UnreadablePlanError('No results returned from EXPLAIN');
     }
-    const planDict: unknown = planData[0];
-    if (!isJsonObject(planDict)) {
-      throw new UnreadablePlanError('Expected a JSON object in the EXPLAIN result');
+    try {
+      return ExplainPlanArtifact.fromJsonData(planData[0]);
+    } catch (error) {
+      throw new UnreadablePlanError(`Cannot read the explain plan: ${errorMessage(error)}`, { cause: error });
     }
-    return planDict;
   }
 
   /** The parsed `QUERY PLAN` of the EXPLAIN, or undefined when it returned no row. */

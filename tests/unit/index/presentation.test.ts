@@ -55,6 +55,7 @@ test('a recommendation reports raw numbers, the size in bytes and a long text wa
   expect(parsed.query_impact[0]).toMatchObject({ base_cost: 100, new_cost: 25, improvement_multiple: 4 });
   expect(parsed.query_impact[0]?.before_explain_plan).toMatch(/^→ Seq Scan/u);
   expect(parsed.query_impact[0]?.after_explain_plan).toMatch(/^→ Index Scan/u);
+  expect(parsed.query_impact[0]?.explain_plan_diff).toContain('100.00 → 25.00');
 });
 
 test('a recommendation without a problem reason has no warning', async () => {

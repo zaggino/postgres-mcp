@@ -24,7 +24,7 @@ export class ErrorResult {
 
 function requireField(node: JsonObject, key: string): unknown {
   if (!(key in node)) {
-    throw new Error(`'${key}'`);
+    throw new Error(`Missing '${key}'`);
   }
   return node[key];
 }

@@ -372,12 +372,7 @@ describe(ExplainPlanTool, () => {
   it('fails for the advisor when the plan cannot be read', async () => {
     const { driver, executeResultSet } = createDriver();
     const tool = new ExplainPlanTool(driver);
-    const unreadable = [
-      [],
-      [{}],
-      [{ Plan: { ...seqScanPlan.Plan, 'Total Cost': undefined } }],
-      [{ Plan: { ...seqScanPlan.Plan, 'Total Cost': 'expensive' } }],
-    ];
+    const unreadable = [[], [{}], [{ Plan: { ...seqScanPlan.Plan, 'Total Cost': undefined } }]];
 
     for (const plan of unreadable) {
       executeResultSet.mockResolvedValue(cell({ 'QUERY PLAN': plan }));

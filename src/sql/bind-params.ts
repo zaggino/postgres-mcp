@@ -651,7 +651,8 @@ export class SqlBindParams {
   /** Extract columns from a parsed SelectStmt; an unqualified column goes to the tables of its scope that have it. */
   private async extractStmtColumns(stmt: AstNode): Promise<Map<string, Set<string>>> {
     try {
-      return (await collectColumns(stmt, this.catalogColumns)).used;
+      const { columns } = await collectColumns(stmt, this.catalogColumns);
+      return new Map([...columns].map(([table, roles]) => [table, new Set(roles.keys())]));
     } catch {
       log('WARNING', `Error extracting columns from query: ${stmt.type}`);
       return new Map();

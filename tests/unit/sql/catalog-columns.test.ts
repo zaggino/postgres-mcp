@@ -19,8 +19,8 @@ async function resolveColumns(catalog: CatalogColumns, sql: string): Promise<Rec
   if (!stmt) {
     throw new Error(`no statement in ${sql}`);
   }
-  const { used } = await collectColumns(stmt, catalog);
-  return Object.fromEntries([...used].map(([table, columns]) => [table, [...columns].sort()]));
+  const { columns } = await collectColumns(stmt, catalog);
+  return Object.fromEntries([...columns].map(([table, roles]) => [table, [...roles.keys()].sort()]));
 }
 
 test('an unqualified column is credited only to the joined table that has it', async () => {

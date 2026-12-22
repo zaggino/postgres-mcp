@@ -1,8 +1,8 @@
 import { beforeAll, expect, test } from 'vitest';
 
 import { CatalogColumns } from '../../../src/sql/catalog-columns.ts';
-import type { ColumnUsage } from '../../../src/sql/column-collector.ts';
-import { collectColumns, TableAliasVisitor } from '../../../src/sql/column-collector.ts';
+import type { ColumnRole } from '../../../src/sql/column-collector.ts';
+import { collectColumns, compareRoles, TableAliasVisitor } from '../../../src/sql/column-collector.ts';
 import { AstNode, loadParser, parseSql } from '../../../src/sql/pg-ast.ts';
 import { catalogExecutor } from '../../support/catalog.ts';
 
@@ -19,18 +19,48 @@ function toRecord(columns: ReadonlyMap<string, ReadonlySet<string>>): Record<str
   return Object.fromEntries([...columns].map(([table, cols]) => [table, [...cols].sort()]));
 }
 
+/** Columns by table, cumulative over the roles: each set holds the next one. */
+interface Usage {
+  used: Map<string, Set<string>>;
+  conditions: Map<string, Set<string>>;
+  filters: Map<string, Set<string>>;
+  equalities: Map<string, Set<string>>;
+}
+
+/** The columns whose role is `weakest` or stronger, without the tables that have none. */
+function atLeast(
+  columns: ReadonlyMap<string, ReadonlyMap<string, ColumnRole>>,
+  weakest: ColumnRole
+): Map<string, Set<string>> {
+  return new Map(
+    [...columns].flatMap(([table, roles]) => {
+      const names = [...roles].filter(([, role]) => compareRoles(role, weakest) <= 0).map(([column]) => column);
+      return names.length > 0 ? [[table, new Set(names)] as const] : [];
+    })
+  );
+}
+
 /** The column usage of a statement, with unqualified columns placed through `catalog`. */
 async function usageOf(
   sql: string,
   catalog: Record<string, string[]> = {},
   canonical: Record<string, string> = {}
-): Promise<ColumnUsage> {
+): Promise<Usage> {
   const { stmts } = await parseSql(sql);
   const stmt = AstNode.from(stmts[0]?.stmt);
   if (!stmt) {
     throw new Error(`no statement in ${sql}`);
   }
-  return await collectColumns(stmt, new CatalogColumns(catalogExecutor(catalog, undefined, { canonical })));
+  const { columns } = await collectColumns(
+    stmt,
+    new CatalogColumns(catalogExecutor(catalog, undefined, { canonical }))
+  );
+  return {
+    used: atLeast(columns, 'used'),
+    conditions: atLeast(columns, 'sort'),
+    filters: atLeast(columns, 'filter'),
+    equalities: atLeast(columns, 'equality'),
+  };
 }
 
 /** The used and condition columns of a statement, sorted by column name. */

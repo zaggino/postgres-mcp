@@ -1,5 +1,5 @@
-import type { CandidateScope, CatalogColumns, UnresolvedColumn } from './catalog-columns.ts';
-import { addColumn, writtenTableName } from './catalog-columns.ts';
+import type { CandidateScope, CatalogColumns, ColumnReference } from './catalog-columns.ts';
+import { writtenTableName } from './catalog-columns.ts';
 import type { AstNode } from './pg-ast.ts';
 import { Visitor } from './pg-ast.ts';
 
@@ -192,34 +192,52 @@ function tableForQualifier(scopes: readonly Scope[], relname: string, schema?: s
   return undefined;
 }
 
-/** The columns a statement uses, by table, with unqualified ones placed by the catalog. */
-export interface ColumnUsage {
-  /** Every column the statement reads. */
-  readonly used: Map<string, Set<string>>;
-  /** The columns its WHERE, JOIN, HAVING and ORDER BY conditions read. */
-  readonly conditions: Map<string, Set<string>>;
-  /** The columns its WHERE, JOIN and HAVING conditions read: the conditions without ORDER BY. */
-  readonly filters: Map<string, Set<string>>;
-  /** The filter columns compared directly with `=`, `IN` or `= ANY` (`comparesForEquality`): an index can lead with them. */
-  readonly equalities: Map<string, Set<string>>;
+/**
+ * What a statement does with a column, strongest first. `equality`: a WHERE, JOIN or HAVING condition compares it for
+ * equality (`comparesForEquality`), so an index can lead with it. `filter`: such a condition reads it some other way.
+ * `sort`: ORDER BY reads it. `used`: the statement reads it elsewhere.
+ */
+export type ColumnRole = 'equality' | 'filter' | 'sort' | 'used';
+
+const ROLE_RANKS: Readonly<Record<ColumnRole, number>> = { equality: 0, filter: 1, sort: 2, used: 3 };
+
+/** Negative when `a` is the stronger role, positive when `b` is. */
+export function compareRoles(a: ColumnRole, b: ColumnRole): number {
+  return ROLE_RANKS[a] - ROLE_RANKS[b];
 }
+
+/** The columns a statement uses, with unqualified ones placed by the catalog. */
+export interface ColumnUsage {
+  /** Table, then column, to the strongest role the statement gives it. */
+  readonly columns: ReadonlyMap<string, ReadonlyMap<string, ColumnRole>>;
+}
+
+/** A column reference and the role of the place it was found in. */
+type Found = ColumnReference & { readonly role: ColumnRole };
 
 /** The columns of one statement, collected in one walk and resolved through `catalog`. */
 export async function collectColumns(stmt: AstNode, catalog: CatalogColumns): Promise<ColumnUsage> {
   const walk = new ColumnWalk();
   walk.statement(stmt);
-  return {
-    used: await catalog.resolve(walk.used),
-    conditions: await catalog.resolve(walk.conditions),
-    filters: await catalog.resolve(walk.filters),
-    equalities: await catalog.resolve(walk.equalities),
-  };
-}
-
-/** Columns a walk found, before the catalog places the unqualified ones: the mutable form of `FoundColumns`. */
-interface Found {
-  readonly columns: Map<string, Set<string>>;
-  readonly unresolved: UnresolvedColumn[];
+  // Qualified references go first. `SqlBindParams` gives a bare table name to the first table of that name, so the
+  // order of the tables matters.
+  const found = walk.found.toSorted((a, b) => Number('scopes' in a) - Number('scopes' in b));
+  const owners = await catalog.resolve(found);
+  const columns = new Map<string, Map<string, ColumnRole>>();
+  for (const [index, { column, role }] of found.entries()) {
+    for (const table of owners[index] ?? []) {
+      let roles = columns.get(table);
+      if (!roles) {
+        roles = new Map();
+        columns.set(table, roles);
+      }
+      const current = roles.get(column);
+      if (current === undefined || compareRoles(role, current) < 0) {
+        roles.set(column, role);
+      }
+    }
+  }
+  return { columns };
 }
 
 /** Where a walk is: the scopes of the query levels around it (innermost last) and the CTE names visible there. */
@@ -228,11 +246,11 @@ interface Level {
   readonly scopes: readonly Scope[];
 }
 
-/** A node to walk: its level and where the column references in it are recorded. */
+/** A node to walk: its level and the role of the column references in it, undefined when they are not collected. */
 interface Step {
   readonly level: Level;
   readonly node: AstNode;
-  readonly sinks: readonly Found[];
+  readonly role: ColumnRole | undefined;
 }
 
 const OUTSIDE: Level = { scopes: [], ctes: new Set() };
@@ -265,8 +283,8 @@ function comparesForEquality(node: AstNode): boolean {
 }
 
 /** One step per node of `nodes`, skipping absent ones. */
-function stepsAt(level: Level, nodes: readonly (AstNode | undefined)[], sinks: readonly Found[]): Step[] {
-  return nodes.flatMap((node) => (node ? [{ node, level, sinks }] : []));
+function stepsAt(level: Level, nodes: readonly (AstNode | undefined)[], role: ColumnRole | undefined): Step[] {
+  return nodes.flatMap((node) => (node ? [{ node, level, role }] : []));
 }
 
 /** The name a ColumnRef gives when it is a single name, as a target-list alias in ORDER BY would be. */
@@ -302,21 +320,18 @@ function isStar(value: AstNode | undefined): boolean {
 }
 
 /**
- * One recursive walk over a statement. Each SelectStmt is walked once, with the scopes of the levels around it; its
- * WHERE, JOIN, HAVING and ORDER BY count as conditions (all but ORDER BY also as filters), and its select list, other
- * FROM content, GROUP BY, DISTINCT and WINDOW as used only. A column a filter compares for equality
- * (`comparesForEquality`) is also an equality. A target-list alias or position is resolved only in its own level's
+ * One recursive walk over a statement. Each SelectStmt is walked once, with the scopes of the levels around it; the
+ * columns of its WHERE, JOIN and HAVING are filters, those of ORDER BY sort, and those of its select list, other FROM
+ * content, GROUP BY, DISTINCT and WINDOW are used (`ColumnRole`). A column a filter compares for equality
+ * (`comparesForEquality`) is an equality. A target-list alias or position is resolved only in its own level's
  * ORDER BY and DISTINCT ON, as Postgres does; everywhere else a single name is an input column.
  */
 class ColumnWalk {
-  readonly used: Found = { columns: new Map(), unresolved: [] };
-  readonly conditions: Found = { columns: new Map(), unresolved: [] };
-  readonly filters: Found = { columns: new Map(), unresolved: [] };
-  readonly equalities: Found = { columns: new Map(), unresolved: [] };
+  readonly found: Found[] = [];
 
   /** Walks a statement; one that is no SelectStmt contributes the SelectStmts inside it. */
   statement(stmt: AstNode): void {
-    this.walk({ node: stmt, level: OUTSIDE, sinks: [] });
+    this.walk({ node: stmt, level: OUTSIDE, role: undefined });
   }
 
   /** Walks each step in order. */
@@ -328,15 +343,15 @@ class ColumnWalk {
 
   /** Walks a node, walking each SelectStmt reached as a query level inside the step's level. */
   private walk(step: Step): void {
-    const { node, sinks } = step;
+    const { node, role } = step;
     if (node.is('SelectStmt')) {
       this.select(node, step.level);
     } else if (node.is('ColumnRef')) {
-      this.columnRef(node, step.level, sinks);
-    } else if (sinks.includes(this.filters) && comparesForEquality(node)) {
+      this.columnRef(node, step.level, role);
+    } else if (role === 'filter' && comparesForEquality(node)) {
       // Only a column that is itself an operand is compared for equality, not one inside an operand's expression.
       for (const child of node.children()) {
-        this.walk({ ...step, node: child, sinks: child.is('ColumnRef') ? [...sinks, this.equalities] : sinks });
+        this.walk({ ...step, node: child, role: child.is('ColumnRef') ? 'equality' : role });
       }
     } else if (node.is('WithClause')) {
       // A CTE body sees the levels around the WITH; in a non-recursive WITH, only the CTEs defined before it.
@@ -368,11 +383,8 @@ class ColumnWalk {
     // The other fields sit beside this level: set-operation arms, VALUES and LIMIT see its CTEs, and so do the
     // subqueries in its FROM that are not LATERAL.
     const beside: Level = { scopes: outer.scopes, ctes };
-    const plain = [this.used];
-    const condition = [...plain, this.conditions];
-    const filter = [...condition, this.filters];
-    const walk = (nodes: readonly (AstNode | undefined)[], sinks: readonly Found[]): void => {
-      this.walkAll(stepsAt(level, nodes, sinks));
+    const walk = (nodes: readonly (AstNode | undefined)[], role: ColumnRole): void => {
+      this.walkAll(stepsAt(level, nodes, role));
     };
 
     const targets = select.nodes('targetList');
@@ -383,7 +395,7 @@ class ColumnWalk {
       if (name && expression) {
         aliases.set(name, expression);
       }
-      walk([expression], plain);
+      walk([expression], 'used');
     }
     // ORDER BY and DISTINCT ON read a single name as the output column of that name first, and an integer as the
     // output column at that position: its expression counts.
@@ -392,17 +404,17 @@ class ColumnWalk {
       const named = name === undefined ? undefined : aliases.get(name);
       return named ?? targetAt(targets, position(node)) ?? node;
     };
-    walk([select.node('whereClause')], filter);
+    walk([select.node('whereClause')], 'filter');
     for (const [index, item] of fromItems.entries()) {
       this.fromItem(item, level, beside, fromItems.slice(0, index));
     }
-    walk(select.nodes('groupClause'), plain);
-    walk(select.nodes('distinctClause').map(outputFirst), plain);
-    walk(select.nodes('windowClause'), plain);
-    walk([select.node('havingClause')], filter);
+    walk(select.nodes('groupClause'), 'used');
+    walk(select.nodes('distinctClause').map(outputFirst), 'used');
+    walk(select.nodes('windowClause'), 'used');
+    walk([select.node('havingClause')], 'filter');
     walk(
       select.nodes('sortClause').map((sortItem) => outputFirst(sortItem.node('node'))),
-      condition
+      'sort'
     );
 
     // The WITH clause sees the CTEs around it (the walk adds its own per CTE body).
@@ -410,14 +422,14 @@ class ColumnWalk {
       if (NESTED_ONLY_FIELDS.has(field)) {
         // `operand` gives one node, a list of nodes or nothing; the steps want a list.
         const nodes = [select.operand(field) ?? []].flat();
-        this.walkAll(stepsAt(field === 'withClause' ? outer : beside, nodes, []));
+        this.walkAll(stepsAt(field === 'withClause' ? outer : beside, nodes, undefined));
       }
     }
   }
 
   /**
-   * A FROM item of `level`, after the FROM items `before` it. The ON condition of a join is a condition and a filter;
-   * the joined items are not. As in Postgres, a subquery not marked LATERAL sees the levels around this one but none of
+   * A FROM item of `level`, after the FROM items `before` it. The ON condition of a join is a filter; the joined items
+   * are not. As in Postgres, a subquery not marked LATERAL sees the levels around this one but none of
    * its sibling FROM items, and a LATERAL one sees the FROM items before it.
    */
   private fromItem(item: AstNode, level: Level, beside: Level, before: readonly AstNode[]): void {
@@ -430,13 +442,13 @@ class ColumnWalk {
       if (right) {
         this.fromItem(right, level, beside, left ? [...before, left] : before);
       }
-      this.walkAll(stepsAt(level, [item.node('quals')], [this.used, this.conditions, this.filters]));
+      this.walkAll(stepsAt(level, [item.node('quals')], 'filter'));
     } else if (item.is('RangeSubselect') && item.fields.lateral !== true) {
-      this.walk({ node: item, level: beside, sinks: [this.used] });
+      this.walk({ node: item, level: beside, role: 'used' });
     } else {
       // A function in FROM sees the items before it whether or not it is marked LATERAL.
       const lateral: Level = { scopes: [...beside.scopes, scopeOf(before, level.ctes)], ctes: level.ctes };
-      this.walk({ node: item, level: lateral, sinks: [this.used] });
+      this.walk({ node: item, level: lateral, role: 'used' });
     }
   }
 
@@ -444,28 +456,24 @@ class ColumnWalk {
    * A column reference. A single name is placed by the catalog among the tables of its level, or of the innermost level
    * around it that has the column.
    */
-  private columnRef(node: AstNode, level: Level, sinks: readonly Found[]): void {
+  private columnRef(node: AstNode, level: Level, role: ColumnRole | undefined): void {
     // A column outside every SelectStmt (in an UPDATE, say) is not collected.
     const scope = level.scopes.at(-1);
     const fields = node.nodes('fields').map((field) => (field.is('String') ? (field.string('sval') ?? '') : '*'));
     const column = fields.at(-1);
-    if (!scope || column === undefined || fields.includes('*')) {
+    if (role === undefined || !scope || column === undefined || fields.includes('*')) {
       return;
     }
     if (fields.length === 1) {
       const scopes = level.scopes.toReversed().map((levelScope) => levelScope.candidate);
-      for (const found of sinks) {
-        found.unresolved.push({ column, scopes });
-      }
+      this.found.push({ column, scopes, role });
     } else if (fields.length === 2 || fields.length === 3) {
       // Qualified column (u.name, or s.t.name), possibly of an enclosing query (a correlated reference).
       const relname = fields.at(-2);
       const schema = fields.length === 3 ? fields.at(-3) : undefined;
       const table = relname === undefined ? undefined : tableForQualifier(level.scopes, relname, schema);
       if (table !== undefined) {
-        for (const found of sinks) {
-          addColumn(found.columns, table, column);
-        }
+        this.found.push({ column, table, role });
       }
     }
   }

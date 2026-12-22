@@ -48,29 +48,6 @@ export function writtenTableName(schema: string | undefined, relname: string): s
   return schema === undefined ? part(relname) : `${part(schema)}.${part(relname)}`;
 }
 
-/** Adds `column` to the set of `table` in a by-table column map. */
-export function addColumn(columns: Map<string, Set<string>>, table: string, column: string): void {
-  let set = columns.get(table);
-  if (!set) {
-    set = new Set<string>();
-    columns.set(table, set);
-  }
-  set.add(column);
-}
-
-/** The union of column maps, by table. */
-export function mergeColumns(maps: readonly ReadonlyMap<string, ReadonlySet<string>>[]): Map<string, Set<string>> {
-  const merged = new Map<string, Set<string>>();
-  for (const columns of maps) {
-    for (const [table, cols] of columns) {
-      for (const col of cols) {
-        addColumn(merged, table, col);
-      }
-    }
-  }
-  return merged;
-}
-
 /** The tables of one query level an unqualified column could belong to. */
 export interface CandidateScope {
   readonly tables: readonly string[];
@@ -79,19 +56,13 @@ export interface CandidateScope {
 }
 
 /**
- * An unqualified column and the scopes of the query levels around it, innermost first: the first level with a table
- * that has the column owns it, as in Postgres. The catalog says which.
+ * A column found in a statement. A qualified one names its written table. An unqualified one carries the scopes of the
+ * query levels around it, innermost first: the first level with a table that has the column owns it, as in Postgres.
+ * The catalog says which.
  */
-export interface UnresolvedColumn {
-  readonly column: string;
-  readonly scopes: readonly CandidateScope[];
-}
-
-/** Columns found in a statement: the qualified ones by table, and the unqualified ones the catalog places. */
-export interface FoundColumns {
-  readonly columns: ReadonlyMap<string, ReadonlySet<string>>;
-  readonly unresolved: readonly UnresolvedColumn[];
-}
+export type ColumnReference =
+  | { readonly column: string; readonly table: string }
+  | { readonly column: string; readonly scopes: readonly CandidateScope[] };
 
 /**
  * A table the catalog resolved: `key` is its canonical name (`c.oid::regclass::text`), and `oid` identifies it in
@@ -134,26 +105,19 @@ export class CatalogColumns {
   }
 
   /**
-   * The found `columns` plus each unresolved column added to the tables that own it (`owners`), keyed by canonical
-   * table name: two spellings of one table share a key.
+   * For each reference, in order, the canonical names of the tables that own its column: its written table, or what
+   * `owners` finds for an unqualified one. Two spellings of one table give the same name.
    */
-  async resolve({ columns, unresolved }: FoundColumns): Promise<Map<string, Set<string>>> {
-    await this.loadTables([
-      ...columns.keys(),
-      ...unresolved.flatMap((entry) => entry.scopes.flatMap((scope) => scope.tables)),
-    ]);
-    const resolved = new Map<string, Set<string>>();
-    for (const [table, names] of columns) {
-      for (const name of names) {
-        addColumn(resolved, this.canonicalName(table), name);
-      }
-    }
-    for (const { column, scopes } of unresolved) {
-      for (const table of this.owners(column, scopes)) {
-        addColumn(resolved, this.canonicalName(table), column);
-      }
-    }
-    return resolved;
+  async resolve(references: readonly ColumnReference[]): Promise<(readonly string[])[]> {
+    await this.loadTables(
+      references.flatMap((reference) =>
+        'table' in reference ? [reference.table] : reference.scopes.flatMap((scope) => scope.tables)
+      )
+    );
+    return references.map((reference) => {
+      const tables = 'table' in reference ? [reference.table] : this.owners(reference.column, reference.scopes);
+      return tables.map((table) => this.canonicalName(table));
+    });
   }
 
   /**

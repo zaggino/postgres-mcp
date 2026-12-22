@@ -193,6 +193,14 @@ test('generate candidates puts filter columns before ORDER BY-only columns', asy
   ]);
 });
 
+test('generate candidates puts range filter columns before ORDER BY-only columns', async () => {
+  // By name alone, age would lead.
+  await expect(usersCandidates("SELECT * FROM users WHERE status > 'a' ORDER BY age")).resolves.toContainEqual([
+    'users',
+    ['status', 'age'],
+  ]);
+});
+
 test('generate candidates puts equality filter columns before range filter columns', async () => {
   // By name alone, age would lead.
   await expect(usersCandidates("SELECT * FROM users WHERE age > 30 AND status = 'active'")).resolves.toContainEqual([

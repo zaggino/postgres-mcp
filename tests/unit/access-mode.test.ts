@@ -18,6 +18,15 @@ afterEach(() => {
   vi.unstubAllEnvs();
 });
 
+/** Connects a client to a server from the factory `main` handed to the stdio transport. */
+async function connectStdioClient(transports: ReturnType<typeof stubTransports>) {
+  const factory = transports.stdio.mock.calls[0]?.[0];
+  if (!factory) {
+    throw new Error('stdio was not called');
+  }
+  return await connectClient(factory());
+}
+
 describe(getSqlDriver, () => {
   it.each([
     [AccessMode.UNRESTRICTED, SqlDriver],
@@ -36,14 +45,22 @@ describe('command line access mode', () => {
 
     started.push(await main(['--database=app', '--access-mode=restricted'], transports));
 
-    const factory = transports.stdio.mock.calls[0]?.[0];
-    if (!factory) {
-      throw new Error('stdio was not called');
-    }
-    const client = await connectClient(factory());
+    const client = await connectStdioClient(transports);
     const { tools } = await client.listTools();
     const executeSql = tools.find((tool) => tool.name === 'execute_sql');
     expect(executeSql?.description).toBe('Execute a read-only SQL query');
     expect(executeSql?.annotations?.readOnlyHint).toBe(true);
+  });
+});
+
+describe('command line statement timeout', () => {
+  it('--statement-timeout=45 is the timeout the server instructions state', async () => {
+    vi.stubEnv('MCP_APP_DATABASE_URI', 'postgresql://user:password@localhost/db');
+    const transports = stubTransports();
+
+    started.push(await main(['--database=app', '--statement-timeout=45'], transports));
+
+    const client = await connectStdioClient(transports);
+    expect(client.getInstructions()).toContain('Postgres cancels each statement after 45 s');
   });
 });

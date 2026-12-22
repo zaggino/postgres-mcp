@@ -1,3 +1,4 @@
+import type { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { expect, it as test, vi } from 'vitest';
 import { z } from 'zod';
 
@@ -15,14 +16,11 @@ function setup() {
       return text === SLOW_SQL && fake ? fake.hang() : [noRowsResult];
     },
   });
-  return { fakes, client: connectClient(createServer(registry)) };
+  return { registry, fakes, client: connectClient(createServer(registry)) };
 }
 
-test('cancel_query lists the running call, cancels it by id, and the call ends with Query cancelled', async () => {
-  const { fakes, client: pending } = setup();
-  const client = await pending;
-
-  const running = client.callTool({ name: 'execute_sql', arguments: { database: 'app', sql: SLOW_SQL } });
+/** Waits until the client's `SLOW_SQL` call is running and returns its call id. */
+async function waitUntilRunning(client: Client, fakes: ReturnType<typeof setup>['fakes']): Promise<string> {
   let callId = '';
   await vi.waitFor(async () => {
     const text = await callToolText(client, 'cancel_query', {});
@@ -34,6 +32,15 @@ test('cancel_query lists the running call, cancels it by id, and the call ends w
     expect(fakes.get('app')?.queries.map((query) => query.text)).toContain(SLOW_SQL);
     callId = listed[0]?.call_id ?? '';
   });
+  return callId;
+}
+
+test('cancel_query lists the running call, cancels it by id, and the call ends with Query cancelled', async () => {
+  const { fakes, client: pending } = setup();
+  const client = await pending;
+
+  const running = client.callTool({ name: 'execute_sql', arguments: { database: 'app', sql: SLOW_SQL } });
+  const callId = await waitUntilRunning(client, fakes);
 
   const cancelled: unknown = JSON.parse(await callToolText(client, 'cancel_query', { call_id: callId }));
 
@@ -44,6 +51,25 @@ test('cancel_query lists the running call, cancels it by id, and the call ends w
   });
   expect(fakes.get('app')?.cancel).toHaveBeenCalledOnce();
   expect(JSON.parse(await callToolText(client, 'cancel_query', {}))).toEqual([]);
+});
+
+test("cancel_query neither lists nor cancels another session's calls", async () => {
+  const { registry, fakes, client: pending } = setup();
+  const owner = await pending;
+  const other = await connectClient(createServer(registry));
+
+  const running = owner.callTool({ name: 'execute_sql', arguments: { database: 'app', sql: SLOW_SQL } });
+  const callId = await waitUntilRunning(owner, fakes);
+
+  expect(JSON.parse(await callToolText(other, 'cancel_query', {}))).toEqual([]);
+  await expect(other.callTool({ name: 'cancel_query', arguments: { call_id: callId } })).resolves.toEqual({
+    content: [{ type: 'text', text: `Error: No running call with call_id "${callId}"` }],
+    isError: true,
+  });
+  expect(fakes.get('app')?.cancel).not.toHaveBeenCalled();
+
+  await callToolText(owner, 'cancel_query', { call_id: callId });
+  await running;
 });
 
 test('cancel_query reports an unknown call id as an error', async () => {

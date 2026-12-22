@@ -1398,16 +1398,23 @@ describeWithPostgres('database tuning advisor', (postgres) => {
   test('recommends an index for bound parameters of several column types, unrestricted and restricted', async () => {
     await queryRows(
       sqlDriver,
-      `DROP TABLE IF EXISTS dta_bind;
+      `DROP MATERIALIZED VIEW IF EXISTS dta_bind_view;
+       DROP TABLE IF EXISTS dta_bind;
        DROP TABLE IF EXISTS dta_bind_notes;
        DROP TYPE IF EXISTS dta_mood;
        CREATE TYPE dta_mood AS ENUM ('happy', 'sad', 'calm');
-       CREATE TABLE dta_bind (id serial, int_col integer, uuid_col uuid, enum_col dta_mood, note text);
-       INSERT INTO dta_bind (int_col, uuid_col, enum_col, note)
-         SELECT i % 1000, gen_random_uuid(), (ARRAY['happy', 'sad', 'calm'])[1 + i % 3]::dta_mood, 'note ' || i
+       CREATE TABLE dta_bind (
+         id serial, int_col integer, uuid_col uuid, enum_col dta_mood, note text,
+         created timestamp, span interval, doc jsonb
+       );
+       INSERT INTO dta_bind (int_col, uuid_col, enum_col, note, created, span, doc)
+         SELECT i % 1000, gen_random_uuid(), (ARRAY['happy', 'sad', 'calm'])[1 + i % 3]::dta_mood, 'note ' || i,
+           timestamp '2024-01-01' + i * interval '1 minute', i * interval '1 second', jsonb_build_object('n', i)
          FROM generate_series(1, 10000) AS i;
-       CREATE TABLE dta_bind_notes (id serial, text_col text) WITH (autovacuum_enabled = false);
-       INSERT INTO dta_bind_notes (text_col) SELECT 'text ' || i FROM generate_series(1, 1000) AS i;
+       CREATE TABLE dta_bind_notes (id serial, text_col text, uuid_col uuid) WITH (autovacuum_enabled = false);
+       INSERT INTO dta_bind_notes (text_col, uuid_col)
+         SELECT 'text ' || i, gen_random_uuid() FROM generate_series(1, 1000) AS i;
+       CREATE MATERIALIZED VIEW dta_bind_view AS SELECT id, uuid_col FROM dta_bind;
        ANALYZE dta_bind`
     );
     try {
@@ -1419,6 +1426,13 @@ describeWithPostgres('database tuning advisor', (postgres) => {
         'SELECT note FROM dta_bind WHERE int_col = ANY($1)',
         'SELECT note FROM dta_bind WHERE int_col = ANY(ARRAY[$1, $2])',
         'SELECT id FROM dta_bind_notes WHERE text_col = $1',
+        'SELECT id FROM dta_bind_notes WHERE uuid_col = $1',
+        'SELECT id FROM dta_bind_view WHERE uuid_col = $1',
+        'SELECT note FROM dta_bind WHERE $1 IN (SELECT int_col FROM dta_bind)',
+        'SELECT sum(CASE WHEN int_col = $1 THEN $2 ELSE $3 END) FROM dta_bind',
+        'SELECT s.created FROM (SELECT created FROM dta_bind) AS s WHERE s.created = $1',
+        "SELECT note FROM dta_bind WHERE span * $1 > interval '1 day'",
+        'SELECT note FROM dta_bind WHERE doc @> $1',
       ];
 
       for (const driver of [sqlDriver, restrictedDriver(sqlDriver)]) {
@@ -1434,7 +1448,10 @@ describeWithPostgres('database tuning advisor', (postgres) => {
     } finally {
       await queryRows(
         sqlDriver,
-        'DROP TABLE IF EXISTS dta_bind; DROP TABLE IF EXISTS dta_bind_notes; DROP TYPE IF EXISTS dta_mood'
+        `DROP MATERIALIZED VIEW IF EXISTS dta_bind_view;
+         DROP TABLE IF EXISTS dta_bind;
+         DROP TABLE IF EXISTS dta_bind_notes;
+         DROP TYPE IF EXISTS dta_mood`
       );
     }
   });

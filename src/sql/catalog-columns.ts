@@ -105,19 +105,21 @@ export class CatalogColumns {
   }
 
   /**
-   * For each reference, in order, the canonical names of the tables that own its column: its written table, or what
-   * `owners` finds for an unqualified one. Two spellings of one table give the same name.
+   * For each reference, the canonical names of the tables that own its column: its written table, or what `owners`
+   * finds for an unqualified one. Two spellings of one table give the same name.
    */
-  async resolve(references: readonly ColumnReference[]): Promise<(readonly string[])[]> {
+  async resolve(references: readonly ColumnReference[]): Promise<Map<ColumnReference, readonly string[]>> {
     await this.loadTables(
       references.flatMap((reference) =>
         'table' in reference ? [reference.table] : reference.scopes.flatMap((scope) => scope.tables)
       )
     );
-    return references.map((reference) => {
-      const tables = 'table' in reference ? [reference.table] : this.owners(reference.column, reference.scopes);
-      return tables.map((table) => this.canonicalName(table));
-    });
+    return new Map(
+      references.map((reference) => {
+        const tables = 'table' in reference ? [reference.table] : this.owners(reference.column, reference.scopes);
+        return [reference, tables.map((table) => this.canonicalName(table))];
+      })
+    );
   }
 
   /**

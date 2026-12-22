@@ -127,6 +127,6 @@ Add the retirement and listing cases to `tests/unit/database-registry.test.ts` a
 
 `standaloneStatement` (`src/sql/standalone.ts`) treats SQL that `libpg-query` 18 cannot parse as an ordinary statement, so one that PostgreSQL 19 added and refuses inside a transaction, such as `REPACK`, fails in unrestricted `execute_sql`. Add its node type once the parser knows it.
 
-## 2026-12-22 · Minor · Bug · One query whose EXPLAIN fails aborts the whole workload analysis
+## 2026-12-22 · Major · Bug · One query whose EXPLAIN fails aborts the whole workload analysis
 
-`evaluateConfigurationCost` in `src/index/index-opt-base.ts` runs the EXPLAIN of every workload query without catching its failure, so one query Postgres rejects makes `analyze_workload_indexes` and `analyze_query_indexes` fail although the others could be analyzed. It happens for a query on a dropped table, and for a parameter `parameterValue` (`src/sql/param-values.ts`) cannot type, such as `data @> $1`, a function argument, or `created_at::date = $1`. Skip such a query and name it with its error in a new optional field of the advisor's result (`src/index/advisor-result.ts`).
+`evaluateConfigurationCost` in `src/index/index-opt-base.ts` runs the EXPLAIN of every workload query without catching its failure, so one query Postgres rejects makes `analyze_workload_indexes` and `analyze_query_indexes` fail although the others could be analyzed. It happens for a query on a dropped table, and for a parameter `parameterValue` (`src/sql/param-values.ts`) cannot type, such as a function argument or `created_at::date = $1`. Skip such a query and name it with its error in a new optional field of the advisor's result (`src/index/advisor-result.ts`).

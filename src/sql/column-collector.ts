@@ -25,6 +25,12 @@ function cteNamesOf(withClause: AstNode | undefined): string[] {
   return withClause?.nodes('ctes').flatMap((cte) => cte.string('ctename') ?? []) ?? [];
 }
 
+/** Whether a RangeVar reads a CTE rather than a table: an unqualified name of a CTE visible where it is written. */
+function isCteReference(rangeVar: AstNode, ctes: ReadonlySet<string>): boolean {
+  const relname = rangeVar.string('relname');
+  return rangeVar.string('schemaname') === undefined && relname !== undefined && ctes.has(relname);
+}
+
 /**
  * The tables and table aliases a SelectStmt's FROM items name, in FROM order. Joins and TABLESAMPLE are entered;
  * subqueries, CTEs and functions are not: they name no table of this level. `ctes` are the CTE names visible there.
@@ -50,11 +56,7 @@ function scopeOf(fromItems: readonly AstNode[], ctes: ReadonlySet<string>, setOp
       add(item.node('rarg'));
     } else if (item.is('RangeTableSample')) {
       add(item.node('relation'));
-    } else if (
-      item.is('RangeVar') &&
-      relname !== undefined &&
-      !(item.string('schemaname') === undefined && ctes.has(relname))
-    ) {
+    } else if (item.is('RangeVar') && relname !== undefined && !isCteReference(item, ctes)) {
       const schema = item.string('schemaname');
       const written = writtenTableName(schema, relname);
       entries.push({ schema, relname, written, alias: aliasname });
@@ -81,12 +83,13 @@ function scopeOf(fromItems: readonly AstNode[], ctes: ReadonlySet<string>, setOp
 
 /**
  * The written name of the table a column qualifier names (`t` for `t.col`, `s` and `t` for `s.t.col`): the innermost
- * scope of `scopes` (innermost last) that has it decides, so a correlated reference reaches the enclosing query's table.
- * `t` is a table alias, else an unaliased table of the level whose relname is `t`, whether or not its FROM item names a
- * schema (Postgres accepts `orders.col` for `FROM public.orders`, and hides an aliased table's name behind its alias). `s.t` is an unaliased table written with exactly that schema
- * and relname; an unqualified FROM item `t` is not matched, although Postgres accepts `s.t.col` for it when `t` resolves
- * into `s`, because that needs the catalog. Undefined for a derived-table or CTE name, whose columns are collected in
- * its own subquery's scope, and for a qualifier no scope knows.
+ * scope of `scopes` (innermost last) that has it decides, so a correlated reference reaches the enclosing query's
+ * table. `t` is a table alias, else an unaliased table of the level whose relname is `t`, whether or not its FROM item
+ * names a schema (Postgres accepts `orders.col` for `FROM public.orders`, and hides an aliased table's name behind its
+ * alias). `s.t` is an unaliased table written with exactly that schema and relname; an unqualified FROM item `t` is not
+ * matched, although Postgres accepts `s.t.col` for it when `t` resolves into `s`, because that needs the catalog.
+ * Undefined for a derived-table or CTE name, whose columns are collected in its own subquery's scope, and for a
+ * qualifier no scope knows.
  */
 function tableForQualifier(scopes: readonly Scope[], relname: string, schema?: string): string | undefined {
   for (const scope of scopes.toReversed()) {
@@ -128,7 +131,9 @@ export function compareRoles(a: ColumnRole, b: ColumnRole): number {
 
 /**
  * What the statement does with a parameter. `lower` and `upper` are the bounds of a BETWEEN, `array` is the list of an
- * `ANY` or `ALL`, `element` is compared with the elements of an array column, and `other` covers every use that says nothing more about the value.
+ * `ANY` or `ALL`, `element` is compared with the elements of an array column, `shift` is added or subtracted, `number`
+ * is always a plain number, `untyped` takes its type from a sibling branch of a CASE or COALESCE, and `other` covers
+ * every use that says nothing more about the value.
  */
 export type ParameterRole =
   | 'equality'
@@ -138,7 +143,9 @@ export type ParameterRole =
   | 'pattern'
   | 'array'
   | 'element'
-  | 'arithmetic'
+  | 'shift'
+  | 'number'
+  | 'untyped'
   | 'limit'
   | 'offset'
   | 'other';
@@ -150,7 +157,10 @@ export interface ParameterUse {
   readonly use: ParameterRole;
   /** The column the parameter is compared with or assigned to; `table` is set when the column can be placed. */
   readonly column?: { readonly name: string; readonly table?: string };
-  /** The innermost cast around the parameter, an array type ending in `[]`; `literal` marks the typed-literal form (`interval $1`). */
+  /**
+   * The innermost cast around the parameter, an array type ending in `[]`; `literal` marks the typed-literal form
+   * (`interval $1`).
+   */
   readonly cast?: { readonly type: string; readonly literal: boolean };
 }
 
@@ -163,27 +173,28 @@ export interface ColumnUsage {
 }
 
 /** A column reference and the role of the place it was found in. */
-type Found = ColumnReference & { readonly role: ColumnRole };
+interface Found {
+  readonly reference: ColumnReference;
+  readonly role: ColumnRole;
+}
 
-/** The column a parameter goes with: its name, and the reference the catalog places it by, if there is a scope for one. */
+/** The column a parameter goes with. `scoped` marks one written inside a SelectStmt. */
 interface ComparedColumn {
   readonly name: string;
   readonly reference?: ColumnReference | undefined;
+  readonly scoped?: boolean;
 }
 
-/** What a comparison or clause says about the parameter at a location, before the walk reaches the parameter. */
-interface Note {
-  readonly use: ParameterRole;
-  /** A ColumnRef still to be read at the parameter's level, or the name an UPDATE SET assigns to. */
-  readonly column?: AstNode | string | undefined;
-}
-
-/** A parameter the walk reached. */
-interface FoundParameter {
+/** The parameter an operand is. */
+interface Operand {
   readonly location: number;
+  readonly cast: ParameterUse['cast'];
+}
+
+/** A parameter the walk recorded. */
+interface FoundParameter extends Operand {
   readonly use: ParameterRole;
   readonly column: ComparedColumn | undefined;
-  readonly cast: ParameterUse['cast'];
 }
 
 /** The columns and parameters of one statement, collected in one walk and resolved through `catalog`. */
@@ -191,35 +202,52 @@ export async function collectColumns(stmt: AstNode, catalog: CatalogColumns): Pr
   const walk = new ColumnWalk();
   walk.statement(stmt);
   // Qualified references go first. The order of the tables is the order of the advisor's candidates.
-  const found = walk.found.toSorted((a, b) => Number('scopes' in a) - Number('scopes' in b));
+  const found = walk.found.toSorted((a, b) => Number('scopes' in a.reference) - Number('scopes' in b.reference));
   const parameters = [...walk.parameters.values()].toSorted((a, b) => a.location - b.location);
   // Resolved in the same call, after the column references, which alone make up `columns`.
   const compared = parameters.flatMap((parameter) => parameter.column?.reference ?? []);
-  const owners = await catalog.resolve([...found, ...compared]);
-  const tables = new Map(compared.map((reference, index) => [reference, owners[found.length + index]?.[0]]));
+  const owners = await catalog.resolve([...found.map(({ reference }) => reference), ...compared]);
   const columns = new Map<string, Map<string, ColumnRole>>();
-  for (const [index, { column, role }] of found.entries()) {
-    for (const table of owners[index] ?? []) {
+  for (const { reference, role } of found) {
+    for (const table of owners.get(reference) ?? []) {
       let roles = columns.get(table);
       if (!roles) {
         roles = new Map();
         columns.set(table, roles);
       }
-      const current = roles.get(column);
+      const current = roles.get(reference.column);
       if (current === undefined || compareRoles(role, current) < 0) {
-        roles.set(column, role);
+        roles.set(reference.column, role);
       }
     }
   }
-  return { columns, parameters: parameters.map((parameter) => parameterUse(parameter, tables)) };
+  return { columns, parameters: parameters.map((parameter) => parameterUse(parameter, owners, columns)) };
 }
 
-/** A found parameter as reported, its column carrying the table `tables` places it in. */
+/**
+ * The table of a compared column: the one that owns its reference. A column of a query that no table of its level owns,
+ * an output column of a FROM subquery or CTE say, usually keeps the name of the column behind it, so it gets the first
+ * table of `columns` that has that name.
+ */
+function tableOf(
+  { name, reference, scoped }: ComparedColumn,
+  owners: ReadonlyMap<ColumnReference, readonly string[]>,
+  columns: ColumnUsage['columns']
+): string | undefined {
+  const owner = reference && owners.get(reference)?.[0];
+  if (owner !== undefined || !scoped) {
+    return owner;
+  }
+  return [...columns].find(([, roles]) => roles.has(name))?.[0];
+}
+
+/** A found parameter as reported, its column carrying the table it is placed in. */
 function parameterUse(
   { location, use, column, cast }: FoundParameter,
-  tables: ReadonlyMap<ColumnReference, string | undefined>
+  owners: ReadonlyMap<ColumnReference, readonly string[]>,
+  columns: ColumnUsage['columns']
 ): ParameterUse {
-  const table = column?.reference === undefined ? undefined : tables.get(column.reference);
+  const table = column && tableOf(column, owners, columns);
   return {
     location,
     use,
@@ -249,6 +277,18 @@ interface Step {
 }
 
 const OUTSIDE: Level = { scopes: [], ctes: new Set() };
+
+/**
+ * The level a SelectStmt opens inside `outer`, and the one beside it: set-operation arms, VALUES and LIMIT see its
+ * CTEs but not its FROM, and so do the subqueries in its FROM that are not LATERAL.
+ */
+function levelsOf(select: AstNode, outer: Level): { readonly level: Level; readonly beside: Level } {
+  const own = cteNamesOf(select.node('withClause'));
+  const ctes = own.length === 0 ? outer.ctes : new Set([...outer.ctes, ...own]);
+  const setOperation = (select.string('op') ?? 'SETOP_NONE') !== 'SETOP_NONE';
+  const scope = scopeOf(select.nodes('fromClause'), ctes, setOperation);
+  return { level: { scopes: [...outer.scopes, scope], ctes }, beside: { scopes: outer.scopes, ctes } };
+}
 
 /** The fields of a SelectStmt besides its clauses: only the subqueries in them are walked. */
 const NESTED_ONLY_FIELDS: ReadonlySet<string> = new Set([
@@ -289,11 +329,14 @@ const COMPARISON_USES: ReadonlyMap<string, ParameterRole> = new Map([
   ['>', 'range'],
   ['<=', 'range'],
   ['>=', 'range'],
-  ['+', 'arithmetic'],
-  ['-', 'arithmetic'],
-  ['*', 'arithmetic'],
-  ['/', 'arithmetic'],
-  ['%', 'arithmetic'],
+  ['@>', 'equality'],
+  ['<@', 'equality'],
+  ['&&', 'equality'],
+  ['+', 'shift'],
+  ['-', 'shift'],
+  ['*', 'number'],
+  ['/', 'number'],
+  ['%', 'number'],
 ]);
 
 /** The A_Expr kinds, besides a plain operator, that compare their two operands. */
@@ -317,15 +360,28 @@ function arrayIn(node: AstNode | undefined): AstNode | undefined {
   return node?.is('A_ArrayExpr') ? node : undefined;
 }
 
-/** The ParamRef an operand is, possibly under casts or the function around a pattern. */
-function parameterIn(node: AstNode | undefined): AstNode | undefined {
+/** The type a TypeCast names. */
+function castOf(node: AstNode): ParameterUse['cast'] {
+  const typeName = node.node('typeName');
+  const element = typeName?.strings('names').at(-1);
+  if (!typeName || element === undefined) {
+    return undefined;
+  }
+  const type = typeName.nodes('arrayBounds').length > 0 ? `${element}[]` : element;
+  // The typed-literal form is the only cast the parser gives no location.
+  return { type, literal: node.number('location') === -1 };
+}
+
+/** The parameter an operand is, possibly under casts or the function around a pattern, with its innermost cast. */
+function parameterIn(node: AstNode | undefined): Operand | undefined {
   if (node?.is('TypeCast')) {
-    return parameterIn(node.node('arg'));
+    const inner = parameterIn(node.node('arg'));
+    return inner && { location: inner.location, cast: inner.cast ?? castOf(node) };
   }
   if (node?.is('FuncCall') && PATTERN_WRAPPERS.has(node.strings('funcname').at(-1) ?? '')) {
     return parameterIn(node.nodes('args')[0]);
   }
-  return node?.is('ParamRef') ? node : undefined;
+  return node?.is('ParamRef') ? { location: node.number('location') ?? 0, cast: undefined } : undefined;
 }
 
 /**
@@ -343,13 +399,18 @@ function columnAt(node: AstNode, level: Level): ComparedColumn | undefined {
   }
   if (fields.length === 1) {
     const scopes = level.scopes.toReversed().map((levelScope) => levelScope.candidate);
-    return { name, reference: { column: name, scopes } };
+    return { name, scoped: true, reference: { column: name, scopes } };
   }
   // Qualified column (u.name, or s.t.name), possibly of an enclosing query (a correlated reference).
   const relname = fields.length <= 3 ? fields.at(-2) : undefined;
   const schema = fields.length === 3 ? fields.at(-3) : undefined;
   const table = relname === undefined ? undefined : tableForQualifier(level.scopes, relname, schema);
-  return { name, reference: table === undefined ? undefined : { column: name, table } };
+  return { name, scoped: true, reference: table === undefined ? undefined : { column: name, table } };
+}
+
+/** Whether a node is the constant NULL, which has no type of its own. */
+function isNull(node: AstNode): boolean {
+  return node.is('A_Const') && node.fields.isnull === true;
 }
 
 /** The name a ColumnRef gives when it is a single name, as a target-list alias in ORDER BY would be. */
@@ -391,16 +452,15 @@ function isStar(value: AstNode | undefined): boolean {
  * (`comparesForEquality`) is an equality. A target-list alias or position is resolved only in its own level's
  * ORDER BY and DISTINCT ON, as Postgres does; everywhere else a single name is an input column.
  *
- * Every ParamRef reached is recorded once. The node that says how a parameter is used (a comparison, an UPDATE SET,
- * LIMIT or OFFSET, a cast) is above it in the tree, so it leaves a note under the parameter's location first.
+ * Every ParamRef reached is recorded once. The node that says how a parameter is used (a comparison, a CASE or
+ * COALESCE, an UPDATE SET, LIMIT or OFFSET) is above it in the tree, so it records the parameter first. A cast or
+ * parameter that no such node claimed is recorded as `other`.
  */
 class ColumnWalk {
   readonly found: Found[] = [];
   readonly tables = new Set<string>();
-  /** By location: an ORDER BY alias walks its target a second time. */
+  /** By location. */
   readonly parameters = new Map<number, FoundParameter>();
-  private readonly notes = new Map<number, Note>();
-  private readonly casts = new Map<number, NonNullable<ParameterUse['cast']>>();
 
   /** Walks a statement; one that is no SelectStmt contributes the SelectStmts inside it. */
   statement(stmt: AstNode): void {
@@ -417,10 +477,8 @@ class ColumnWalk {
   /** Walks a node, walking each SelectStmt reached as a query level inside the step's level. */
   private walk(step: Step): void {
     const { node, role } = step;
-    this.noteParameters(node);
-    if (node.is('ParamRef')) {
-      this.parameter(node, step.level);
-    } else if (node.is('SelectStmt')) {
+    this.claim(node, step.level);
+    if (node.is('SelectStmt')) {
       this.select(node, step.level);
     } else if (node.is('ColumnRef')) {
       this.columnRef(node, step.level, role);
@@ -453,16 +511,10 @@ class ColumnWalk {
 
   /** Walks the clauses of a SelectStmt, then its other fields, which only subqueries can be in. */
   private select(select: AstNode, outer: Level): void {
-    const own = cteNamesOf(select.node('withClause'));
-    const ctes = own.length === 0 ? outer.ctes : new Set([...outer.ctes, ...own]);
-    this.note(select.node('limitCount'), 'limit');
-    this.note(select.node('limitOffset'), 'offset');
+    const { level, beside } = levelsOf(select, outer);
+    this.record(select.node('limitCount'), 'limit', level);
+    this.record(select.node('limitOffset'), 'offset', level);
     const fromItems = select.nodes('fromClause');
-    const setOperation = (select.string('op') ?? 'SETOP_NONE') !== 'SETOP_NONE';
-    const level: Level = { scopes: [...outer.scopes, scopeOf(fromItems, ctes, setOperation)], ctes };
-    // The other fields sit beside this level: set-operation arms, VALUES and LIMIT see its CTEs, and so do the
-    // subqueries in its FROM that are not LATERAL.
-    const beside: Level = { scopes: outer.scopes, ctes };
     const walk = (nodes: readonly (AstNode | undefined)[], role: ColumnRole): void => {
       this.walkAll(stepsAt(level, nodes, role));
     };
@@ -540,122 +592,155 @@ class ColumnWalk {
     // A column outside every SelectStmt (in an UPDATE, say) is not collected.
     const reference = columnAt(node, level)?.reference;
     if (role !== undefined && reference) {
-      this.found.push({ ...reference, role });
+      this.found.push({ reference, role });
     }
   }
 
-  /** Records the table a RangeVar names; an unqualified name of a visible CTE is that CTE. */
+  /** Records the table a RangeVar names, unless it reads a CTE. */
   private rangeVar(node: AstNode, level: Level): void {
     const relname = node.string('relname');
-    if (relname !== undefined && !(node.string('schemaname') === undefined && level.ctes.has(relname))) {
+    if (relname !== undefined && !isCteReference(node, level.ctes)) {
       this.tables.add(relname);
     }
   }
 
-  /** Records a parameter with what was noted about its location. */
-  private parameter(node: AstNode, level: Level): void {
-    const location = node.number('location') ?? 0;
-    if (this.parameters.has(location)) {
-      return;
-    }
-    const note = this.notes.get(location);
-    const column = note?.column;
-    this.parameters.set(location, {
-      location,
-      use: note?.use ?? 'other',
-      column: typeof column === 'string' ? { name: column } : column && columnAt(column, level),
-      cast: this.casts.get(location),
-    });
-  }
-
-  /** Notes what `node` says about the parameters directly under it. */
-  private noteParameters(node: AstNode): void {
+  /** Records what `node` says about the parameters under it. */
+  private claim(node: AstNode, level: Level): void {
     if (node.is('A_Expr')) {
-      this.comparison(node);
-    } else if (node.is('TypeCast')) {
-      this.cast(node);
+      this.comparison(node, level);
+    } else if (node.is('SubLink')) {
+      this.subLink(node, level);
+    } else if (node.is('CaseExpr')) {
+      this.caseExpr(node, level);
+    } else if (node.is('CoalesceExpr')) {
+      this.branches(node.nodes('args'), level, 'other');
     } else if (node.is('UpdateStmt')) {
       for (const target of node.nodes('targetList')) {
-        this.note(target.node('val'), 'equality', target.string('name'));
+        this.record(target.node('val'), 'equality', level, target.string('name'));
       }
+    } else if (node.is('TypeCast') || node.is('ParamRef')) {
+      this.record(node, 'other', level);
     }
   }
 
-  private cast(node: AstNode): void {
-    const argument = node.node('arg');
-    const typeName = node.node('typeName');
-    const element = typeName?.strings('names').at(-1);
-    if (argument?.is('ParamRef') && element !== undefined) {
-      const type = typeName && typeName.nodes('arrayBounds').length > 0 ? `${element}[]` : element;
-      // The typed-literal form is the only cast the parser gives no location.
-      const literal = node.number('location') === -1;
-      this.casts.set(argument.number('location') ?? 0, { type: type.toLowerCase(), literal });
-    }
-  }
-
-  private comparison(node: AstNode): void {
+  private comparison(node: AstNode, level: Level): void {
     const kind = node.string('kind') ?? '';
     const left = node.node('lexpr');
     const right = node.node('rexpr');
     const items = right?.is('List') ? right.nodes('items') : [];
     if (kind === 'AEXPR_OP') {
-      this.pair(left, right, COMPARISON_USES.get(node.strings('name').at(-1) ?? '') ?? 'other');
+      this.pair(left, right, level, COMPARISON_USES.get(node.strings('name').at(-1) ?? '') ?? 'other');
     } else if (kind === 'AEXPR_IN') {
       for (const item of items) {
-        this.pair(left, item, 'equality');
+        this.pair(left, item, level, 'equality');
       }
     } else if (kind.includes('BETWEEN')) {
-      this.between(left, items);
+      this.between(left, items, level);
     } else if (kind === 'AEXPR_OP_ANY' || kind === 'AEXPR_OP_ALL') {
       const array = arrayIn(right);
       if (array) {
         const use = COMPARISON_USES.get(node.strings('name').at(-1) ?? '') ?? 'other';
         for (const element of array.nodes('elements')) {
-          this.pair(left, element, use);
+          this.pair(left, element, level, use);
         }
       } else {
-        this.note(right, 'array', left);
-        this.note(left, 'element', right);
+        this.record(right, 'array', level, left);
+        this.record(left, 'element', level, right);
       }
     } else {
       const use = PAIRED_KIND_USES.get(kind);
       if (use) {
-        this.pair(left, right, use);
+        this.pair(left, right, level, use);
       }
     }
   }
 
-  /** Notes the bounds of a BETWEEN, and the value they bound when that is the parameter. */
-  private between(value: AstNode | undefined, bounds: readonly AstNode[]): void {
+  /** Records the bounds of a BETWEEN, and the value they bound when that is the parameter. */
+  private between(value: AstNode | undefined, bounds: readonly AstNode[], level: Level): void {
     const [lower, upper] = bounds;
-    this.note(
+    this.record(
       value,
       'range',
+      level,
       bounds.find((bound) => bound.is('ColumnRef'))
     );
-    this.note(lower, 'lower', value);
-    this.note(upper, 'upper', value);
+    this.pair(value, lower, level, 'range', 'lower');
+    this.pair(value, upper, level, 'range', 'upper');
   }
 
-  /** Notes two compared operands, either of which may be the parameter; rows are compared by position. */
-  private pair(left: AstNode | undefined, right: AstNode | undefined, use: ParameterRole): void {
+  /** `x IN (SELECT ...)` and `x <op> ANY | ALL (SELECT ...)`: the operand is compared with the subquery's targets. */
+  private subLink(node: AstNode, level: Level): void {
+    const type = node.string('subLinkType');
+    const subselect = node.node('subselect');
+    if ((type !== 'ANY_SUBLINK' && type !== 'ALL_SUBLINK') || !subselect) {
+      return;
+    }
+    const test = node.node('testexpr');
+    const items = test?.is('RowExpr') ? test.nodes('args') : [test];
+    const targets = subselect.nodes('targetList').map((target) => target.node('val'));
+    const use = COMPARISON_USES.get(node.strings('operName').at(-1) ?? '=') ?? 'other';
+    const inner = levelsOf(subselect, level).level;
+    for (const [index, item] of items.entries()) {
+      this.record(item, use, inner, targets[index]);
+    }
+  }
+
+  private caseExpr(node: AstNode, level: Level): void {
+    const value = node.node('arg');
+    const whens = node.nodes('args');
+    // `CASE x WHEN y` compares x with each y.
+    if (value) {
+      for (const when of whens) {
+        this.pair(value, when.node('expr'), level, 'equality');
+      }
+    }
+    this.branches([...whens.map((when) => when.node('result')), node.node('defresult')], level, 'number');
+  }
+
+  /** Records the parameters among value branches; `alone` is their use when no other branch has a type. */
+  private branches(nodes: readonly (AstNode | undefined)[], level: Level, alone: ParameterRole): void {
+    const present = nodes.filter((node) => node !== undefined);
+    const use = present.every((node) => isNull(node) || parameterIn(node)) ? alone : 'untyped';
+    for (const node of present) {
+      this.record(node, use, level);
+    }
+  }
+
+  /** Records two compared operands, either of which may be the parameter; rows are compared by position. */
+  private pair(
+    left: AstNode | undefined,
+    right: AstNode | undefined,
+    level: Level,
+    use: ParameterRole,
+    rightUse: ParameterRole = use
+  ): void {
     if (left?.is('RowExpr') && right?.is('RowExpr')) {
       const others = right.nodes('args');
       for (const [index, item] of left.nodes('args').entries()) {
-        this.pair(item, others[index], use);
+        this.pair(item, others[index], level, use, rightUse);
       }
       return;
     }
-    this.note(left, use, right);
-    this.note(right, use, left);
+    this.record(left, use, level, right);
+    this.record(right, rightUse, level, left);
   }
 
-  /** Notes the parameter `operand` is, if it is one. `other` counts as its column only when it is one. */
-  private note(operand: AstNode | undefined, use: ParameterRole, other?: AstNode | string): void {
+  /**
+   * Records the parameter `operand` is, if it is one that is not recorded yet. `column` is what it goes with: the other
+   * operand, which counts when it is a column of `level`, or the name an UPDATE SET assigns to. The first record wins:
+   * the outer node is walked first, and an ORDER BY alias walks its target a second time.
+   */
+  private record(operand: AstNode | undefined, use: ParameterRole, level: Level, column?: AstNode | string): void {
     const parameter = parameterIn(operand);
-    if (parameter) {
-      const column = typeof other === 'string' || other?.is('ColumnRef') ? other : undefined;
-      this.notes.set(parameter.number('location') ?? 0, { use, column });
+    if (!parameter || this.parameters.has(parameter.location)) {
+      return;
     }
+    let compared: ComparedColumn | undefined;
+    if (typeof column === 'string') {
+      compared = { name: column };
+    } else if (column?.is('ColumnRef')) {
+      compared = columnAt(column, level);
+    }
+    this.parameters.set(parameter.location, { ...parameter, use, column: compared });
   }
 }

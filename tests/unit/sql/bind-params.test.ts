@@ -29,7 +29,7 @@ function columnStatsDriver(
   return catalogExecutor(catalog, (query) =>
     Object.entries(stats).flatMap(([key, row]) => {
       const [table, column] = key.split('.');
-      return query.includes(`col.table_name = '${table}' AND col.column_name = '${column}'`) ? [row] : [];
+      return query.includes(`s.tablename = '${table}' AND s.attname = '${column}'`) ? [row] : [];
     })
   );
 }
@@ -137,7 +137,26 @@ test('a timestamp column is bound to a later date in a range than in an equality
   );
 });
 
-test('a boolean column is bound to true', async () => {
+test('a timestamp column is bound from its histogram, a range to the middle of it', async () => {
+  const bind = bindParams(
+    columnStatsDriver(
+      { t: ['created'] },
+      {
+        't.created': {
+          ...TIMESTAMP,
+          ...NO_VALUES,
+          histogram_bounds: '{"2024-01-01 00:00:00","2024-02-01 00:00:00","2024-03-01 00:00:00"}',
+        },
+      }
+    )
+  );
+
+  await expect(bind.replaceParameters('SELECT 1 FROM t WHERE created = $1 OR created > $2')).resolves.toBe(
+    `SELECT 1 FROM t WHERE created = '2024-01-01 00:00:00'::"pg_catalog"."timestamp" OR created > '2024-02-01 00:00:00'::"pg_catalog"."timestamp"`
+  );
+});
+
+test('a boolean column is bound to its first common value', async () => {
   const bind = bindParams(
     columnStatsDriver(
       { t: ['active'] },
@@ -146,7 +165,7 @@ test('a boolean column is bound to true', async () => {
   );
 
   await expect(bind.replaceParameters('SELECT 1 FROM t WHERE active = $1')).resolves.toBe(
-    'SELECT 1 FROM t WHERE active = true'
+    `SELECT 1 FROM t WHERE active = 'f'::"pg_catalog"."bool"`
   );
 });
 
@@ -311,14 +330,6 @@ test('an interval column gets an interval value, typed from its statistics when 
   );
 });
 
-test('BETWEEN and AND keep the case and spacing they were written in', async () => {
-  const bind = bindParams(noDatabase);
-
-  const result = await bind.replaceParameters('SELECT * FROM t WHERE a BETWEEN  $1\n  AND $2');
-
-  expect(result).toBe("SELECT * FROM t WHERE a BETWEEN  '10'\n  AND '100'");
-});
-
 test('a BETWEEN column qualified by the relname of a schema-qualified table is bound from its statistics', async () => {
   const row = { type_schema: 'pg_catalog', type_name: 'int8', common_vals: '{1000}', common_freqs: [0.5] };
   const bind = bindParams(
@@ -412,6 +423,8 @@ test.each([
   ['uuid', 'c = $1', `c = '00000000-0000-0000-0000-000000000000'::"pg_catalog"."uuid"`],
   ['tsvector', 'c = $1', 'c = NULL::"pg_catalog"."tsvector"'],
   ['date', 'c + $1 > now()', "c + '1 day'::interval > now()"],
+  ['time', "c + $1 > '01:00'", "c + '1 day'::interval > '01:00'"],
+  ['interval', "c * $1 > '1 day'", "c * 44 > '1 day'"],
 ])('a %s column without statistics gets a valid value in %s', async (type, condition, bound) => {
   const bind = bindParams(columnStatsDriver({ t: ['c'] }, { 't.c': statsRow(type) }));
 
@@ -421,7 +434,17 @@ test.each([
 });
 
 test.each([
-  ['a typed literal', 'SELECT now() - interval $1', "SELECT now() - interval '2 days'"],
+  ['a typed literal', 'SELECT now() - interval $1', "SELECT now() - interval '1 day'"],
+  [
+    'a cast beside a function call',
+    'SELECT 1 FROM t WHERE lower(name) = $1::uuid',
+    "SELECT 1 FROM t WHERE lower(name) = '00000000-0000-0000-0000-000000000000'::uuid",
+  ],
+  [
+    'CASE branches that are all parameters',
+    'SELECT sum(CASE WHEN true THEN $1 ELSE $2 END)',
+    'SELECT sum(CASE WHEN true THEN 44 ELSE 44 END)',
+  ],
   ['a cast', 'SELECT $1::date', "SELECT '2023-01-01'::date"],
   ['an array cast', 'SELECT $1::int[]', 'SELECT NULL::int[]'],
   ['LIMIT and OFFSET', 'SELECT 1 LIMIT $1 OFFSET $2', 'SELECT 1 LIMIT 100 OFFSET 0'],

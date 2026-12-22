@@ -3,33 +3,39 @@ import { log } from '../log.ts';
 import type { CatalogColumns } from './catalog-columns.ts';
 import type { ParameterUse } from './column-collector.ts';
 import { collectColumns } from './column-collector.ts';
-import type { ColumnStats } from './param-values.ts';
-import { parameterValue, toColumnStats } from './param-values.ts';
+import type { ColumnProfile } from './param-values.ts';
+import { parameterValue, toColumnProfile } from './param-values.ts';
 import type { ParseTree } from './pg-ast.ts';
 import { AstNode, parseSql, SqlParseError } from './pg-ast.ts';
 import type { SqlExecutor } from './safe-sql.ts';
 import { SafeSqlDriver } from './safe-sql.ts';
 
 const HAS_PARAM_PATTERN = /\$\d+/u;
-const PARAM_AT_PATTERN = /\$\d+/uy;
+const PARAM_AT_START_PATTERN = /^\$\d+/u;
 
-/** The parameters are the schema and table name the catalog resolved, and the column: schema and table are matched, never the bare name. */
-const STATS_QUERY = `
-            SELECT col.udt_schema AS type_schema,
-                   col.udt_name AS type_name,
+/**
+ * The column is found by table oid and name, which also covers a materialized view. A domain is read as its base type.
+ * pg_stats is keyed by names, so those are matched too.
+ */
+const PROFILE_QUERY = `
+            SELECT n.nspname AS type_schema,
+                   t.typname AS type_name,
                    s.most_common_vals AS common_vals,
                    s.most_common_freqs AS common_freqs,
                    s.histogram_bounds
-            FROM information_schema.columns col
+            FROM pg_catalog.pg_attribute a
+            JOIN pg_catalog.pg_type d ON d.oid = a.atttypid
+            JOIN pg_catalog.pg_type t ON t.oid = CASE WHEN d.typtype = 'd' THEN d.typbasetype ELSE d.oid END
+            JOIN pg_catalog.pg_namespace n ON n.oid = t.typnamespace
             LEFT JOIN pg_catalog.pg_stats s
-              ON col.table_schema = s.schemaname AND col.table_name = s.tablename AND col.column_name = s.attname
-            WHERE col.table_schema = {} AND col.table_name = {} AND col.column_name = {}
+              ON s.schemaname = {} AND s.tablename = {} AND s.attname = {}
+            WHERE a.attrelid = {}::oid AND a.attname = {} AND NOT a.attisdropped
             `;
 
 /** Replaces parameter placeholders with values based on column statistics. */
 export class SqlBindParams {
   private readonly sqlDriver: SqlExecutor;
-  private readonly columnStatsCache = new Map<string, ColumnStats | null>();
+  private readonly columnProfileCache = new Map<string, ColumnProfile | null>();
 
   private readonly catalogColumns: CatalogColumns;
 
@@ -62,21 +68,17 @@ export class SqlBindParams {
 
     // `ParamRef.location` counts UTF-8 bytes, so the text is cut as bytes.
     const bytes = Buffer.from(query);
-    let bound = '';
-    let copied = 0;
-    for (const parameter of await this.parameters(tree)) {
-      const start = bytes.subarray(0, parameter.location).toString().length;
-      PARAM_AT_PATTERN.lastIndex = start;
-      const written = PARAM_AT_PATTERN.exec(query)?.[0];
-      if (written === undefined) {
-        continue;
-      }
+    const parameters = await this.parameters(tree);
+    let bound = bytes.subarray(0, parameters[0]?.location).toString();
+    for (const [index, parameter] of parameters.entries()) {
+      const piece = bytes.subarray(parameter.location, parameters[index + 1]?.location).toString();
       const { column } = parameter;
-      const stats = column?.table === undefined ? null : await this.getColumnStatistics(column.table, column.name);
-      bound += query.slice(copied, start) + parameterValue(parameter, stats);
-      copied = start + written.length;
+      const profile = column?.table === undefined ? null : await this.getColumnProfile(column.table, column.name);
+      const value = parameterValue(parameter, profile);
+      // A function, since `$` in a replacement string is special and a value may contain it.
+      bound += piece.replace(PARAM_AT_START_PATTERN, () => value);
     }
-    return bound + query.slice(copied);
+    return bound;
   }
 
   /** The parameters of every statement, in the order they are written. */
@@ -92,30 +94,32 @@ export class SqlBindParams {
     return parameters;
   }
 
-  /** Statistics for a column from pg_stats (cached, including misses). */
-  private async getColumnStatistics(tableName: string, columnName: string): Promise<ColumnStats | null> {
+  /** The type and pg_stats statistics of a column (cached, including misses). */
+  private async getColumnProfile(tableName: string, columnName: string): Promise<ColumnProfile | null> {
     const cacheKey = `${tableName}.${columnName}`;
-    const cached = this.columnStatsCache.get(cacheKey);
+    const cached = this.columnProfileCache.get(cacheKey);
     if (cached !== undefined) {
       return cached;
     }
-    const stats = await this.loadColumnStatistics(tableName, columnName);
-    this.columnStatsCache.set(cacheKey, stats);
-    return stats;
+    const profile = await this.loadColumnProfile(tableName, columnName);
+    this.columnProfileCache.set(cacheKey, profile);
+    return profile;
   }
 
-  private async loadColumnStatistics(tableName: string, columnName: string): Promise<ColumnStats | null> {
+  private async loadColumnProfile(tableName: string, columnName: string): Promise<ColumnProfile | null> {
     try {
       const table = await this.catalogColumns.table(tableName);
       if (!table) {
         return null;
       }
-      const [row] = await SafeSqlDriver.executeParamQuery(this.sqlDriver, STATS_QUERY, [
+      const [row] = await SafeSqlDriver.executeParamQuery(this.sqlDriver, PROFILE_QUERY, [
         table.schema,
         table.relname,
         columnName,
+        table.oid,
+        columnName,
       ]);
-      return row ? toColumnStats(row) : null;
+      return row ? toColumnProfile(row) : null;
     } catch (error) {
       log('WARNING', `Error getting column statistics for ${tableName}.${columnName}: ${errorMessage(error)}`);
       return null;

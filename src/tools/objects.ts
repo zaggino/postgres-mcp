@@ -3,6 +3,7 @@ import { z } from 'zod';
 
 import { toJson } from '../json.ts';
 import * as cell from '../sql/cells.ts';
+import { getPostgresVersion } from '../sql/extension-utils.ts';
 import type { SqlExecutor } from '../sql/safe-sql.ts';
 import { SafeSqlDriver, queryRows } from '../sql/safe-sql.ts';
 import type { Row } from '../sql/sql-driver.ts';
@@ -16,23 +17,16 @@ import { formatTextResponse } from './result.ts';
  * carries the privileges the role holds on it.
  */
 
-/** A text[] of the privileges `check(<oid>, '<privilege>')` grants, in the given order; empty when none. */
-function privilegesSql(check: string, oid: string, privileges: readonly string[]): string {
-  const cases = privileges.map((p) => `CASE WHEN ${check}(${oid}, '${p}') THEN '${p}' END`);
+/** A text[] of the privileges `check(<target>, '<privilege>')` grants, in the given order; empty when none. */
+function privilegesSql(check: string, target: string, privileges: readonly string[]): string {
+  const cases = privileges.map((p) => `CASE WHEN ${check}(${target}, '${p}') THEN '${p}' END`);
   return `array_remove(ARRAY[${cases.join(', ')}]::text[], NULL)`;
 }
 
 const SCHEMA_PRIVILEGES = privilegesSql('has_schema_privilege', 'n.oid', ['USAGE', 'CREATE']);
-// MAINTAIN (PostgreSQL 17) is left out: has_table_privilege rejects it on older servers.
-const TABLE_PRIVILEGES = privilegesSql('has_table_privilege', 'c.oid', [
-  'SELECT',
-  'INSERT',
-  'UPDATE',
-  'DELETE',
-  'TRUNCATE',
-  'REFERENCES',
-  'TRIGGER',
-]);
+const TABLE_PRIVILEGES = ['SELECT', 'INSERT', 'UPDATE', 'DELETE', 'TRUNCATE', 'REFERENCES', 'TRIGGER'];
+/** The privileges that can be granted on a single column. */
+const COLUMN_PRIVILEGES = ['SELECT', 'INSERT', 'UPDATE', 'REFERENCES'];
 const SEQUENCE_PRIVILEGES = privilegesSql('has_sequence_privilege', 'c.oid', ['USAGE', 'SELECT', 'UPDATE']);
 
 async function listSchemas(sqlDriver: SqlExecutor): Promise<CallToolResult> {
@@ -77,6 +71,8 @@ interface TableSummary {
   name: string;
   type: string;
   privileges: string[];
+  /** Held on at least one column, but not on the whole table. */
+  column_privileges: string[];
 }
 
 interface SequenceSummary {
@@ -127,24 +123,37 @@ interface ObjectKind {
  * neither, so they are not listed and have no details.
  */
 function tableKind(objectType: 'table' | 'view', tableType: string, relkinds: readonly string[]): ObjectKind {
-  const select = `
-                SELECT c.oid, n.nspname AS table_schema, c.relname AS table_name, ${TABLE_PRIVILEGES} AS privileges
+  const selectFor = (version: number): string => {
+    // has_table_privilege rejects MAINTAIN before PostgreSQL 17.
+    const tablePrivileges = version >= 17 ? [...TABLE_PRIVILEGES, 'MAINTAIN'] : TABLE_PRIVILEGES;
+    return `
+                SELECT c.oid, n.nspname AS table_schema, c.relname AS table_name,
+                       ${privilegesSql('has_table_privilege', 'c.oid', tablePrivileges)} AS privileges,
+                       ${privilegesSql('has_any_column_privilege', 'c.oid', COLUMN_PRIVILEGES)} AS any_column_privileges
                 FROM pg_catalog.pg_class AS c
                 JOIN pg_catalog.pg_namespace AS n ON n.oid = c.relnamespace
                 WHERE c.relkind IN (${relkinds.map((kind) => `'${kind}'`).join(', ')}) AND n.nspname = {}`;
-  const toSummary = (row: Row): TableSummary => ({
-    schema: cell.text(row, 'table_schema'),
-    name: cell.text(row, 'table_name'),
-    type: tableType,
-    privileges: cell.textArray(row, 'privileges'),
-  });
+  };
+  const toSummary = (row: Row): TableSummary => {
+    const privileges = cell.textArray(row, 'privileges');
+    return {
+      schema: cell.text(row, 'table_schema'),
+      name: cell.text(row, 'table_name'),
+      type: tableType,
+      privileges,
+      // has_any_column_privilege is also true for a privilege held on the whole table.
+      column_privileges: cell.textArray(row, 'any_column_privileges').filter((p) => !privileges.includes(p)),
+    };
+  };
 
   return {
     async list(sqlDriver, schemaName) {
+      const select = selectFor(await getPostgresVersion(sqlDriver));
       const rows = await SafeSqlDriver.executeParamQuery(sqlDriver, `${select} ORDER BY c.relname`, [schemaName]);
       return rows.map(toSummary);
     },
     async details(sqlDriver, schemaName, objectName) {
+      const select = selectFor(await getPostgresVersion(sqlDriver));
       const rows = await SafeSqlDriver.executeParamQuery(sqlDriver, `${select} AND c.relname = {}`, [
         schemaName,
         objectName,
@@ -266,7 +275,8 @@ async function tableContents(sqlDriver: SqlExecutor, oid: number) {
                        format_type(a.atttypid, a.atttypmod) AS data_type,
                        CASE WHEN a.attnotnull OR (t.typtype = 'd' AND t.typnotnull) THEN 'NO' ELSE 'YES' END
                            AS is_nullable,
-                       CASE WHEN a.attgenerated = '' THEN pg_get_expr(d.adbin, d.adrelid) END AS column_default
+                       CASE WHEN a.attgenerated = '' THEN pg_get_expr(d.adbin, d.adrelid) END AS column_default,
+                       ${privilegesSql('has_column_privilege', 'a.attrelid, a.attnum', COLUMN_PRIVILEGES)} AS privileges
                 FROM pg_catalog.pg_attribute AS a
                 JOIN pg_catalog.pg_type AS t ON t.oid = a.atttypid
                 LEFT JOIN pg_catalog.pg_attrdef AS d ON d.adrelid = a.attrelid AND d.adnum = a.attnum
@@ -280,6 +290,7 @@ async function tableContents(sqlDriver: SqlExecutor, oid: number) {
     data_type: cell.text(r, 'data_type'),
     is_nullable: cell.text(r, 'is_nullable'),
     default: cell.nullableText(r, 'column_default'),
+    privileges: cell.textArray(r, 'privileges'),
   }));
 
   // NOT NULL is reported per column above, not as a constraint.

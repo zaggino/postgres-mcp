@@ -127,9 +127,9 @@ test('generate candidates creates single-column candidates', async () => {
   expect(tableColumns(candidates)).toContainEqual(['users', ['name']]);
 });
 
-/** The pg_stats rows of one column of users, as the distinct value lookup returns them. */
-function distinct(columnName: string, nDistinct: number, reltuples = 1000): Row {
-  return { table_key: 'users', column_name: columnName, n_distinct: nDistinct, reltuples };
+/** A pg_stats row of a column of users, as the distinct value lookup returns it. */
+function distinct(columnName: string, nDistinct: number): Row {
+  return { table_key: 'users', column_name: columnName, n_distinct: nDistinct };
 }
 
 /** A driver with every column of users a short integer column, and `stats` as its distinct value figures. */
@@ -212,54 +212,64 @@ test('generate candidates order a column as a range when heavier queries read it
   await expect(candidatesWith({}, queries)).resolves.toContainEqual(['users', ['status', 'age']]);
 });
 
-test('generate candidates put the column with more query weight first', async () => {
-  const queries = [
-    await queryWeight('SELECT * FROM users WHERE age = 1', 1),
-    await queryWeight("SELECT * FROM users WHERE status = 'x'", 10),
-  ];
+test('generate candidates treat a column as an equality when equal weight reads it as one and as a range', async () => {
+  // As a range, age would follow status.
+  await expect(
+    usersCandidates("SELECT * FROM users WHERE status = 'active' AND age > 30", 'SELECT * FROM users WHERE age = 5')
+  ).resolves.toContainEqual(['users', ['age', 'status']]);
+});
 
-  await expect(candidatesWith({}, queries)).resolves.toContainEqual(['users', ['status', 'age']]);
+test('generate candidates put the column with more query weight first, over all its queries and roles', async () => {
+  const age = await queryWeight('SELECT * FROM users WHERE age = 1', 10);
+  const status = "SELECT * FROM users WHERE status = 'x'";
+
+  await expect(
+    candidatesWith({}, [age, await queryWeight(status, 6), await queryWeight(`${status} AND id = 1`, 6)])
+  ).resolves.toContainEqual(['users', ['status', 'age']]);
+  // 10 as an equality and 4 as a range.
+  await expect(
+    candidatesWith({}, [age, await queryWeight('SELECT * FROM users WHERE age > 1', 4), await queryWeight(status, 12)])
+  ).resolves.toContainEqual(['users', ['age', 'status']]);
 });
 
 test('generate candidates put the tied column with more distinct values first', async () => {
-  // status has half of 1000 rows distinct; email has a row with and a row without child tables.
+  // A negative figure is a fraction of the rows; age has none. The last row of a column is the table's own.
   const driver = usersDriver([
-    distinct('age', 10),
-    distinct('email', 100),
+    distinct('email', 5000),
     distinct('email', 3),
+    distinct('id', -1),
+    distinct('name', 100),
     distinct('status', -0.5),
   ]);
 
   await expect(
-    candidatesWith({}, ["SELECT * FROM users WHERE age = 1 AND email = 'x' AND status = 'y'"], driver)
-  ).resolves.toContainEqual(['users', ['status', 'email', 'age']]);
+    candidatesWith(
+      { maxIndexWidth: 5 },
+      ["SELECT * FROM users WHERE age = 1 AND email = 'x' AND id = 2 AND name = 'z' AND status = 'y'"],
+      driver
+    )
+  ).resolves.toContainEqual(['users', ['id', 'status', 'name', 'email', 'age']]);
 });
 
-test('generate candidates put tied columns of unknown distinct values last, by name', async () => {
-  // email is a fraction of a never analyzed table, and age has no statistics.
-  const driver = usersDriver([distinct('email', -1, -1), distinct('status', 5)]);
-
-  await expect(
-    candidatesWith({}, ["SELECT * FROM users WHERE age = 1 AND email = 'x' AND status = 'y'"], driver)
-  ).resolves.toContainEqual(['users', ['status', 'age', 'email']]);
-});
-
-test('generate candidates read no distinct values when only ORDER BY columns tie', async () => {
+test('generate candidates read no distinct values when no filter columns tie', async () => {
   const driver = usersDriver([distinct('age', 1), distinct('status', 100)]);
+  const queries = [
+    'SELECT * FROM users WHERE id = 1 ORDER BY status, age',
+    await queryWeight("SELECT * FROM users WHERE email = 'x'", 2),
+  ];
 
-  await expect(
-    candidatesWith({}, ['SELECT * FROM users WHERE id = 1 ORDER BY status, age'], driver)
-  ).resolves.toContainEqual(['users', ['id', 'age', 'status']]);
+  await expect(candidatesWith({}, queries, driver)).resolves.toContainEqual(['users', ['id', 'age', 'status']]);
   expect(sentQueries(driver.executeResultSet).filter((query) => query.includes('n_distinct'))).toEqual([]);
 });
 
-test('generate candidates keep a column a light query filters on when a heavier one only selects it', async () => {
+test('generate candidates give a column no weight for the queries that only select it', async () => {
   const queries = [
     await queryWeight("SELECT * FROM users WHERE status = 'x'", 1),
     await queryWeight('SELECT status FROM users', 10),
+    await queryWeight('SELECT * FROM users WHERE age = 5', 5),
   ];
 
-  await expect(candidatesWith({}, queries)).resolves.toContainEqual(['users', ['status']]);
+  await expect(candidatesWith({}, queries)).resolves.toContainEqual(['users', ['age', 'status']]);
 });
 
 test('generate candidates order the tables of qualified columns before those of unqualified ones', async () => {

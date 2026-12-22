@@ -104,14 +104,10 @@ export class CatalogColumns {
     return this.cache.get(written)?.key ?? written;
   }
 
-  /** Whether the catalog shows the table, loaded by `resolve`, without the column. */
-  lacks(written: string, column: string): boolean {
-    return this.cache.get(written)?.columns.has(column) === false;
-  }
-
   /**
    * For each reference, the canonical names of the tables that own its column: its written table, or what `owners`
-   * finds for an unqualified one. Two spellings of one table give the same name.
+   * finds for an unqualified one. A written table the catalog shows without the column owns nothing, since a system
+   * column or a column alias cannot be indexed. Two spellings of one table give the same name.
    */
   async resolve(references: readonly ColumnReference[]): Promise<Map<ColumnReference, readonly string[]>> {
     await this.loadTables(
@@ -121,10 +117,16 @@ export class CatalogColumns {
     );
     return new Map(
       references.map((reference) => {
-        const tables = 'table' in reference ? [reference.table] : this.owners(reference.column, reference.scopes);
+        const tables =
+          'table' in reference ? this.writtenOwners(reference) : this.owners(reference.column, reference.scopes);
         return [reference, tables.map((table) => this.canonicalName(table))];
       })
     );
+  }
+
+  /** The written table of a qualified column, unless the catalog shows it without that column. */
+  private writtenOwners({ table, column }: { readonly table: string; readonly column: string }): readonly string[] {
+    return this.cache.get(table)?.columns.has(column) === false ? [] : [table];
   }
 
   /**

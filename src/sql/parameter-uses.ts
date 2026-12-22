@@ -1,6 +1,6 @@
 import type { ColumnReference } from './catalog-columns.ts';
 import type { Cast } from './expressions.ts';
-import { builtInName, castOf, columnIn, isInterval, isNull, resultsOf, typeOf } from './expressions.ts';
+import { builtInName, castOf, columnIn, isInterval, isNull, resultsOf, scalarTypeOf, typeOf } from './expressions.ts';
 import type { AstNode } from './pg-ast.ts';
 import { differsByInterval } from './pg-types.ts';
 import type { ComparedColumn, Level } from './query-scope.ts';
@@ -89,6 +89,14 @@ interface Operand {
   readonly cast: ParameterUse['cast'];
 }
 
+/** One side of a comparison or an operator, which may be a parameter. */
+interface Side {
+  readonly node: AstNode | undefined;
+  readonly use: ParameterUseKind;
+  /** The type the array around it gives it. */
+  readonly elementCast?: Cast | undefined;
+}
+
 /** A parameter the walk recorded. */
 interface FoundParameter extends Operand {
   readonly use: ParameterUseKind;
@@ -105,6 +113,9 @@ const COMPARISON_USES: ReadonlyMap<string, ParameterUseKind> = new Map([
   ['@>', 'equality'],
   ['<@', 'equality'],
   ['&&', 'equality'],
+  // Containment or equality of inet values. `<<` and `>>` are bit shifts too.
+  ['<<=', 'equality'],
+  ['>>=', 'equality'],
   ['+', 'shift'],
   ['-', 'shift'],
   ['*', 'number'],
@@ -158,8 +169,8 @@ function arrayIn(node: AstNode | undefined): ArrayOperand | undefined {
 
 /** Whether an operand is a point in time with a time of day, which a number cannot be added to. */
 function isInstant(node: AstNode | undefined): boolean {
-  const type = typeOf(node);
-  return type !== undefined && !type.isArray && (type.type === 'timestamp' || type.type === 'timestamptz');
+  const type = scalarTypeOf(node);
+  return type === 'timestamp' || type === 'timestamptz';
 }
 
 /** The uses of the left and the right operand of an operator. */
@@ -249,7 +260,7 @@ export class ParameterUses {
     if (node.is('A_Expr')) {
       this.comparison(node, level);
     } else if (node.is('BooleanTest')) {
-      this.record(node.node('arg'), 'condition', level);
+      this.record({ node: node.node('arg'), use: 'condition' }, level);
     } else if (node.is('SubLink')) {
       this.subLink(node, level);
     } else if (node.is('CaseExpr')) {
@@ -263,24 +274,25 @@ export class ParameterUses {
     } else if (node.is('SelectStmt')) {
       this.selectClauses(node, level);
     } else if (node.is('JoinExpr')) {
-      this.record(node.node('quals'), 'condition', level);
+      this.record({ node: node.node('quals'), use: 'condition' }, level);
     } else if (node.is('BoolExpr')) {
       this.recordAll(node.nodes('args'), 'condition', level);
     } else if (node.is('SortBy')) {
-      this.record(node.node('node'), 'key', level);
+      this.record({ node: node.node('node'), use: 'key' }, level);
     } else if (node.is('FuncCall')) {
-      this.record(node.node('agg_filter'), 'condition', level);
+      this.record({ node: node.node('agg_filter'), use: 'condition' }, level);
       this.fieldArguments(node, level);
       if (isPatternWrapper(node)) {
-        this.record(node.nodes('args')[1], 'escape', level);
+        this.record({ node: node.nodes('args')[1], use: 'escape' }, level);
       }
     } else if (node.is('UpdateStmt') || node.is('OnConflictClause')) {
       for (const target of node.nodes('targetList')) {
         const name = target.string('name');
-        this.add(target.node('val'), 'equality', name === undefined ? undefined : { name, references: [] });
+        const compared = name === undefined ? undefined : { name, references: [] };
+        this.add({ node: target.node('val'), use: 'equality' }, compared, undefined);
       }
     } else if (node.is('TypeCast') || node.is('ParamRef')) {
-      this.record(node, 'other', level);
+      this.record({ node, use: 'other' }, level);
     }
   }
 
@@ -289,16 +301,16 @@ export class ParameterUses {
     const name = builtInName(call);
     const args = call.nodes('args');
     if (name === 'date_trunc' || name === 'date_part' || name === 'extract') {
-      this.record(args[0], 'unit', level);
+      this.record({ node: args[0], use: 'unit' }, level);
     } else if (name === 'timezone' && args.length === 2) {
       // `x AT LOCAL` is `timezone(x)`, whose only argument is no zone.
-      this.record(args[0], 'zone', level);
+      this.record({ node: args[0], use: 'zone' }, level);
     }
   }
 
   private selectClauses(select: AstNode, level: Level): void {
-    this.record(select.node('limitCount'), 'limit', level);
-    this.record(select.node('limitOffset'), 'offset', level);
+    this.record({ node: select.node('limitCount'), use: 'limit' }, level);
+    this.record({ node: select.node('limitOffset'), use: 'offset' }, level);
     this.recordAll([...select.nodes('groupClause'), ...select.nodes('distinctClause')], 'key', level);
   }
 
@@ -309,8 +321,8 @@ export class ParameterUses {
     const isRange = ((window.number('frameOptions') ?? 0) & FRAMEOPTION_RANGE) !== 0;
     const column = isRange && order.length === 1 ? order[0]?.node('node') : undefined;
     let use: ParameterUseKind = column ? 'distance' : 'number';
-    const cast = column?.is('TypeCast') ? castOf(column) : undefined;
-    if (cast && !cast.isArray && differsByInterval(cast.type)) {
+    const castType = column?.is('TypeCast') ? scalarTypeOf(column) : undefined;
+    if (castType !== undefined && differsByInterval(castType)) {
       use = 'duration';
     }
     this.recordAll([window.node('startOffset'), window.node('endOffset')], use, level, column);
@@ -325,7 +337,7 @@ export class ParameterUses {
       this.operator(node.strings('name'), left, right, level);
     } else if (kind === 'AEXPR_IN') {
       for (const item of items) {
-        this.pair(left, item, level, 'equality');
+        this.pair({ node: left, use: 'equality' }, { node: item, use: 'equality' }, level);
       }
     } else if (kind.includes('BETWEEN')) {
       this.between(left, items, level);
@@ -334,16 +346,16 @@ export class ParameterUses {
       if (array) {
         const use = useOfOperator(node.strings('name'));
         for (const element of array.elements) {
-          this.pair(left, element, level, use, use, array.elementCast);
+          this.pair({ node: left, use }, { node: element, use, elementCast: array.elementCast }, level);
         }
       } else {
-        this.record(right, 'array', level, left);
-        this.record(left, 'element', level, right);
+        this.record({ node: right, use: 'array' }, level, left);
+        this.record({ node: left, use: 'element' }, level, right);
       }
     } else {
       const use = PAIRED_KIND_USES.get(kind);
       if (use) {
-        this.pair(left, right, level, use);
+        this.pair({ node: left, use }, { node: right, use }, level);
       }
     }
   }
@@ -358,22 +370,24 @@ export class ParameterUses {
     const array = leftArray ?? arrayIn(right);
     if (array && ARRAY_OPERATORS.has(names.at(-1) ?? '')) {
       for (const element of array.elements) {
-        this.record(element, 'element', level, leftArray ? right : left, array.elementCast);
+        const side: Side = { node: element, use: 'element', elementCast: array.elementCast };
+        this.record(side, level, leftArray ? right : left);
       }
-      this.record(leftArray ? right : left, 'array', level);
+      this.record({ node: leftArray ? right : left, use: 'array' }, level);
       return;
     }
     const [leftUse, rightUse] = operandUses(names, left, right);
-    this.pair(left, right, level, leftUse, rightUse);
+    this.pair({ node: left, use: leftUse }, { node: right, use: rightUse }, level);
   }
 
   /** Records the bounds of a BETWEEN, and the value they bound when that is the parameter. */
   private between(value: AstNode | undefined, bounds: readonly AstNode[], level: Level): void {
     const [lower, upper] = bounds;
     const typed = bounds.find((bound) => columnIn(bound)) ?? bounds.find((bound) => typeOf(bound));
-    this.record(value, 'range', level, typed);
-    this.pair(value, lower, level, 'range', 'lower');
-    this.pair(value, upper, level, 'range', 'upper');
+    const bounded: Side = { node: value, use: 'range' };
+    this.record(bounded, level, typed);
+    this.pair(bounded, { node: lower, use: 'lower' }, level);
+    this.pair(bounded, { node: upper, use: 'upper' }, level);
   }
 
   /** `x IN (SELECT ...)` and `x <op> ANY | ALL (SELECT ...)`: the operand is compared with the subquery's targets. */
@@ -407,13 +421,13 @@ export class ParameterUses {
     }
     const targets = select.nodes('targetList').map((target) => target.node('val'));
     for (const [index, item] of items.entries()) {
-      this.record(item, use, inner, targets[index]);
-      this.record(targets[index], use, level, item);
+      this.record({ node: item, use }, inner, targets[index]);
+      this.record({ node: targets[index], use }, level, item);
     }
     for (const row of select.nodes('valuesLists')) {
       const values = row.is('List') ? row.nodes('items') : [];
       for (const [index, value] of values.entries()) {
-        this.record(value, use, level, items[index]);
+        this.record({ node: value, use }, level, items[index]);
       }
     }
   }
@@ -424,9 +438,9 @@ export class ParameterUses {
     // `CASE x WHEN y` compares x with each y; without x, each WHEN is a condition.
     for (const when of whens) {
       if (value) {
-        this.pair(value, when.node('expr'), level, 'equality');
+        this.pair({ node: value, use: 'equality' }, { node: when.node('expr'), use: 'equality' }, level);
       } else {
-        this.record(when.node('expr'), 'condition', level);
+        this.record({ node: when.node('expr'), use: 'condition' }, level);
       }
     }
     this.branches(resultsOf(node) ?? [], level, 'number');
@@ -437,45 +451,29 @@ export class ParameterUses {
     this.recordAll(nodes, allUntyped(nodes) ? alone : 'untyped', level);
   }
 
-  /**
-   * Records two compared operands, either of which may be the parameter; rows are compared by position. `elementCast` is
-   * that of the array the right operand is an element of.
-   */
-  private pair(
-    left: AstNode | undefined,
-    right: AstNode | undefined,
-    level: Level,
-    use: ParameterUseKind,
-    rightUse: ParameterUseKind = use,
-    elementCast?: Cast
-  ): void {
-    if (left?.is('RowExpr') && right?.is('RowExpr')) {
-      const others = right.nodes('args');
-      for (const [index, item] of left.nodes('args').entries()) {
-        this.pair(item, others[index], level, use, rightUse);
+  /** Records two compared operands, either of which may be the parameter; rows are compared by position. */
+  private pair(left: Side, right: Side, level: Level): void {
+    if (left.node?.is('RowExpr') && right.node?.is('RowExpr')) {
+      const others = right.node.nodes('args');
+      for (const [index, item] of left.node.nodes('args').entries()) {
+        this.pair({ node: item, use: left.use }, { node: others[index], use: right.use }, level);
       }
       return;
     }
-    this.side(left, use, level, right);
-    this.side(right, rightUse, level, left, elementCast);
+    this.side(left, right.node, level);
+    this.side(right, left.node, level);
   }
 
   /**
    * Records one compared operand. Beside a column, the parameters of a CASE, COALESCE, GREATEST or LEAST whose only
    * typed results lead to a column are compared with the other column one by one.
    */
-  private side(
-    operand: AstNode | undefined,
-    use: ParameterUseKind,
-    level: Level,
-    other: AstNode | undefined,
-    elementCast?: Cast
-  ): void {
-    const results = operand && resultsOf(operand);
+  private side(operand: Side, other: AstNode | undefined, level: Level): void {
+    const results = operand.node && resultsOf(operand.node);
     if (results && columnIn(other) && allUntyped(results.filter((result) => !columnIn(result)))) {
-      this.recordAll(results, use, level, other);
+      this.recordAll(results, operand.use, level, other);
     } else {
-      this.record(operand, use, level, other, elementCast);
+      this.record(operand, level, other);
     }
   }
 
@@ -486,39 +484,30 @@ export class ParameterUses {
     column?: AstNode
   ): void {
     for (const operand of operands) {
-      this.record(operand, use, level, column);
+      this.record({ node: operand, use }, level, column);
     }
   }
 
   /**
    * Records the parameter `operand` is, if it is one. `other` is the operand it goes with, which counts when it stands for
-   * a column of `level` (`columnIn`) or is a cast.
+   * a column of `level` (`columnIn`) or its syntax gives a type (`typeOf`).
    */
-  private record(
-    operand: AstNode | undefined,
-    use: ParameterUseKind,
-    level: Level,
-    other?: AstNode,
-    elementCast?: Cast
-  ): void {
+  private record(operand: Side, level: Level, other?: AstNode): void {
     // Following the column is not worth it for an operand that is no parameter.
-    const column = parameterIn(operand) && columnIn(other);
-    this.add(operand, use, column && comparedColumnAt(column, level), operandCast(other), elementCast);
+    const column = parameterIn(operand.node) && columnIn(other);
+    this.add(operand, column && comparedColumnAt(column, level), operandCast(other));
   }
 
   /**
-   * Records the parameter `operand` is, if it is one that is not recorded yet. `cast` is that of the other operand, and
-   * `elementCast` that of the array around the parameter. The first record wins: the outer node is walked first, and an
-   * ORDER BY alias walks its target a second time.
+   * Records the parameter `operand` is, if it is one that is not recorded yet. `cast` is that of the other operand. The
+   * first record wins: the outer node is walked first, and an ORDER BY alias walks its target a second time.
    */
   private add(
-    operand: AstNode | undefined,
-    use: ParameterUseKind,
-    compared?: ComparedColumn,
-    cast?: ParameterUse['cast'],
-    elementCast?: Cast
+    { node, use, elementCast }: Side,
+    compared: ComparedColumn | undefined,
+    cast: ParameterUse['cast']
   ): void {
-    const parameter = parameterIn(operand);
+    const parameter = parameterIn(node);
     if (!parameter || this.found.has(parameter.location)) {
       return;
     }

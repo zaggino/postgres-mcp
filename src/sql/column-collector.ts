@@ -58,12 +58,6 @@ export async function collectParameters(stmt: AstNode, catalog: CatalogColumns):
   const walk = walked(stmt);
   const parameters = [...walk.parameters.found.values()].toSorted((a, b) => a.location - b.location);
   const owners = await catalog.resolve(parameters.flatMap((parameter) => parameter.column?.references ?? []));
-  // A star over several tables leads to a reference per table, and only some of them have the column.
-  for (const reference of owners.keys()) {
-    if ('table' in reference && catalog.lacks(reference.table, reference.column)) {
-      owners.delete(reference);
-    }
-  }
   return parameters.map((parameter) => parameterUse(parameter, owners));
 }
 

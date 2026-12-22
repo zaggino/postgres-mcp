@@ -29,7 +29,8 @@ const PROFILE_QUERY = `
             SELECT n.nspname AS type_schema,
                    t.typname AS type_name,
                    t.typcategory = 'S' AS is_string,
-                   t.typtype = 'e' AS is_enum,
+                   (SELECT l.enumlabel FROM pg_catalog.pg_enum l
+                    WHERE l.enumtypid = t.oid ORDER BY l.enumsortorder LIMIT 1) AS first_label,
                    e.typname AS element_type,
                    s.most_common_vals AS common_vals,
                    s.most_common_freqs AS common_freqs,
@@ -50,6 +51,8 @@ export interface ColumnProfile {
   readonly typeName: string;
   /** The element type's name in `pg_type` for an array type, else null. */
   readonly elementType: string | null;
+  /** The first label of an enum type, which is part of the schema and no row's value; else null. */
+  readonly firstLabel: string | null;
   /** The cast to the column's type; undefined for a type outside `pg_catalog`, which restricted mode refuses to name. */
   readonly cast: string | undefined;
   /** Raw text of each element; null is a NULL element. */
@@ -85,15 +88,17 @@ function toColumnProfile(row: Row): ColumnProfile {
   const typeName = cell.text(row, 'type_name');
   // A string type from an extension or a domain, such as citext, has no name `columnKind` knows.
   const kind = cell.boolean(row, 'is_string') ? 'text' : columnKind(typeName);
+  const firstLabel = cell.nullableText(row, 'first_label');
   // A histogram bound is one row's value and ends up in the advisor's output. Text, JSON and binary bounds are dropped
   // because they are often an email, a token or a document. Number, date and uuid bounds are row values too and are
   // kept because the plan depends on them. Common values of every type, JSON and binary included, are written into the
   // query, although Postgres lists a value as common once it repeats, which can be in only a few rows.
-  const keepsHistogram = (kind !== 'text' && kind !== 'other') || typeName === 'uuid' || cell.boolean(row, 'is_enum');
+  const keepsHistogram = (kind !== 'text' && kind !== 'other') || typeName === 'uuid' || firstLabel !== null;
   return {
     kind,
     typeName,
     elementType: cell.nullableText(row, 'element_type'),
+    firstLabel,
     cast: typeSchema === 'pg_catalog' ? `::${identifier(typeSchema, typeName).toSql()}` : undefined,
     commonVals: parseStatList(cell.nullableText(row, 'common_vals')),
     commonFreqs: cell.nullableNumberArray(row, 'common_freqs'),

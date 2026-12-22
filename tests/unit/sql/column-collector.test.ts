@@ -36,6 +36,12 @@ test('only the columns WHERE reads are equalities or filters', async () => {
   });
 });
 
+test('a qualified column its table does not have gets no role', async () => {
+  await expect(rolesOf('SELECT 1 FROM users u WHERE u.ctid = $1 AND u.id = $2', { users: ['id'] })).resolves.toEqual({
+    users: { id: 'equality' },
+  });
+});
+
 test('the columns ON and WHERE compare with = are equalities', async () => {
   await expect(
     rolesOf(`

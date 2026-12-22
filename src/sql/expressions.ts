@@ -87,26 +87,49 @@ function callType(call: AstNode): SqlType | undefined {
     return args.length === 2 ? scalar('interval') : undefined;
   }
   if (name === 'date_trunc') {
-    const truncated = typeOf(args[1]);
     // A date is truncated as a timestamptz.
-    return truncated?.type === 'date' && !truncated.isArray ? scalar('timestamptz') : truncated;
+    return promotedType(args[1], 'timestamptz');
   }
   return scalar(RESULT_TYPES.get(name));
 }
 
-/** `+` and `-` with an interval on one side give the type of the other side, a date becoming a timestamp. */
-function shiftedType(node: AstNode): SqlType | undefined {
+/** The type of an expression, with a date promoted to `dateBecomes`. */
+function promotedType(node: AstNode | undefined, dateBecomes: 'timestamp' | 'timestamptz'): SqlType | undefined {
+  // Read once: a second look at the operand would double the work at every step of a chain of shifts.
+  const type = typeOf(node);
+  return type?.type === 'date' && !type.isArray ? scalar(dateBecomes) : type;
+}
+
+/** The operand an interval is added to or subtracted from. */
+function shiftedOperand(node: AstNode): AstNode | undefined {
   const operator = node.strings('name').at(-1);
   if (node.string('kind') !== 'AEXPR_OP' || (operator !== '+' && operator !== '-')) {
     return undefined;
   }
-  const left = typeOf(node.node('lexpr'));
-  const right = typeOf(node.node('rexpr'));
-  if (!isIntervalType(left) && !isIntervalType(right)) {
-    return undefined;
+  const left = node.node('lexpr');
+  const right = node.node('rexpr');
+  if (isInterval(right)) {
+    return left;
   }
-  const other = isIntervalType(right) ? left : right;
-  return other?.type === 'date' && !other.isArray ? scalar('timestamp') : other;
+  return isInterval(left) ? right : undefined;
+}
+
+/** Whether a node multiplies or divides an interval, which gives an interval. */
+function scalesInterval(node: AstNode): boolean {
+  const operator = node.strings('name').at(-1);
+  if (node.string('kind') !== 'AEXPR_OP' || (operator !== '*' && operator !== '/')) {
+    return false;
+  }
+  // An interval can be either factor, but only the dividend.
+  return isInterval(node.node('lexpr')) || (operator === '*' && isInterval(node.node('rexpr')));
+}
+
+/**
+ * The type of an operator over an interval: `+` and `-` give the type of the other side, a date becoming a timestamp,
+ * and `*` and `/` give an interval.
+ */
+function intervalArithmeticType(node: AstNode): SqlType | undefined {
+  return scalesInterval(node) ? scalar('interval') : promotedType(shiftedOperand(node), 'timestamp');
 }
 
 /** The type of an expression, when its syntax says it. */
@@ -122,17 +145,19 @@ export function typeOf(node: AstNode | undefined): SqlType | undefined {
     return callType(node);
   }
   if (node?.is('A_Expr')) {
-    return shiftedType(node);
+    return intervalArithmeticType(node);
   }
   return node?.is('CollateClause') ? typeOf(node.node('arg')) : undefined;
 }
 
-function isIntervalType(type: SqlType | undefined): boolean {
-  return type?.type === 'interval' && !type.isArray;
+/** The name of an expression's type, undefined for an array or when its syntax does not say it. */
+export function scalarTypeOf(node: AstNode | undefined): string | undefined {
+  const type = typeOf(node);
+  return type?.isArray === false ? type.type : undefined;
 }
 
 export function isInterval(node: AstNode | undefined): boolean {
-  return isIntervalType(typeOf(node));
+  return scalarTypeOf(node) === 'interval';
 }
 
 /** Whether a node is the constant NULL, which has no type of its own. */
@@ -160,16 +185,7 @@ export function columnIn(operand: AstNode | undefined): AstNode | undefined {
     return position === undefined ? undefined : columnIn(operand.nodes('args')[position]);
   }
   if (operand.is('A_Expr')) {
-    const operator = operand.strings('name').at(-1);
-    if (operand.string('kind') !== 'AEXPR_OP' || (operator !== '+' && operator !== '-')) {
-      return undefined;
-    }
-    const left = operand.node('lexpr');
-    const right = operand.node('rexpr');
-    if (isInterval(right)) {
-      return columnIn(left);
-    }
-    return isInterval(left) ? columnIn(right) : undefined;
+    return columnIn(shiftedOperand(operand));
   }
   for (const result of resultsOf(operand) ?? []) {
     const column = columnIn(result);

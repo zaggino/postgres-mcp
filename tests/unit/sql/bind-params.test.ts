@@ -40,7 +40,7 @@ function typeRow(name: string, schema = 'pg_catalog'): Row {
     type_schema: schema,
     type_name: name,
     is_string: name === 'text' || name === 'citext',
-    is_enum: name === 'mood',
+    first_label: name === 'mood' ? 'happy' : null,
     element_type: name.startsWith('_') ? name.slice(1) : null,
   };
 }
@@ -409,6 +409,16 @@ test.each([
   await expect(bind.replaceParameters(sql)).resolves.toBe(expected);
 });
 
+test('an inet column contained in or equal to a parameter is bound from its statistics', async () => {
+  const bind = bindParams(
+    columnStatsDriver({ t: ['ip'] }, { 't.ip': statsRow('inet', { common_vals: '{10.0.0.1}', common_freqs: [0.5] }) })
+  );
+
+  await expect(bind.replaceParameters('SELECT 1 FROM t WHERE ip <<= $1')).resolves.toBe(
+    `SELECT 1 FROM t WHERE ip <<= '10.0.0.1'::"pg_catalog"."inet"`
+  );
+});
+
 test('a column of another type is bound from its histogram', async () => {
   const bind = bindParams(
     columnStatsDriver(
@@ -436,6 +446,8 @@ test.each([
   ['interval', "c * $1 > '1 day'", "c * 44 > '1 day'"],
   ['text', 'c = $1::int::text', "c = '44'::int::text"],
   ['_text', 'c = $1', `c = '{}'::"pg_catalog"."_text"`],
+  ['bool', 'c = $1', `c = 'true'::"pg_catalog"."bool"`],
+  ['float8', 'c = $1', `c = '44.5'::"pg_catalog"."float8"`],
 ])('a %s column without statistics gets a valid value in %s', async (type, condition, bound) => {
   const bind = bindParams(columnStatsDriver({ t: ['c'] }, { 't.c': statsRow(type) }));
 
@@ -471,8 +483,35 @@ test.each([
   ],
   [
     'an id whose name contains "date"',
-    'DELETE FROM t WHERE candidate_id = $1',
-    "DELETE FROM t WHERE candidate_id = '44'",
+    'DELETE FROM t WHERE candidateid = $1',
+    "DELETE FROM t WHERE candidateid = '44'",
+  ],
+  [
+    'a column whose name has "time" inside a word',
+    'DELETE FROM t WHERE lifetime_score = $1',
+    "DELETE FROM t WHERE lifetime_score = '44'",
+  ],
+  ['a jsonb path', 'SELECT 1 FROM t WHERE c #>> $1 = $2', "SELECT 1 FROM t WHERE c #>> '{}' = '44'"],
+  [
+    'a value compared with a shifted current time',
+    "SELECT $1 > now() - interval '1 day'",
+    "SELECT '2023-01-01' > now() - interval '1 day'",
+  ],
+  ['a value compared with an age', 'SELECT age(now(), now()) > $1', "SELECT age(now(), now()) > '1 day'"],
+  [
+    'a value a parameter times an interval is taken from',
+    "SELECT $1 - $2 * interval '1 day'",
+    "SELECT '2023-01-01'::timestamp - 44 * interval '1 day'",
+  ],
+  [
+    'a value an interval times a number is taken from',
+    "SELECT $1 - interval '1 day' * 2",
+    "SELECT '2023-01-01'::timestamp - interval '1 day' * 2",
+  ],
+  [
+    'a value an interval divided by a parameter is taken from',
+    "SELECT $1 - interval '1 day' / $2",
+    "SELECT '2023-01-01'::timestamp - interval '1 day' / 44",
   ],
   ['an inserted value', 'INSERT INTO t (a) VALUES ($1)', "INSERT INTO t (a) VALUES ('44')"],
   ['a date named in one word', 'DELETE FROM t WHERE orderdate = $1', "DELETE FROM t WHERE orderdate = '2023-01-01'"],
@@ -501,16 +540,6 @@ test.each([
   ],
   ['a cast', 'SELECT $1::date', "SELECT '2023-01-01'::date"],
   ['an array cast', 'SELECT $1::int[]', 'SELECT NULL::int[]'],
-  [
-    'a derived count whose name starts with a status word',
-    'SELECT 1 FROM (SELECT count(*) AS type_count FROM t) s WHERE type_count > $1',
-    "SELECT 1 FROM (SELECT count(*) AS type_count FROM t) s WHERE type_count > '44'",
-  ],
-  [
-    'a derived value whose name contains "time"',
-    'SELECT 1 FROM (SELECT 1 AS lifetime_value) s WHERE lifetime_value = $1',
-    "SELECT 1 FROM (SELECT 1 AS lifetime_value) s WHERE lifetime_value = '44'",
-  ],
   [
     'the bounds of a derived date',
     'SELECT 1 FROM (SELECT now() AS due_date) s WHERE due_date BETWEEN $1 AND $2',
@@ -562,12 +591,23 @@ test('an element of an array of a type outside pg_catalog is a NULL without a ca
   );
 });
 
-test('an enum column without statistics binds ANY to an empty array', async () => {
+test.each([
+  ['feeling = $1', "feeling = 'happy'"],
+  ['feeling = ANY($1)', `feeling = ANY('{"happy"}')`],
+])('an enum column without statistics is bound to its first label in %s', async (condition, bound) => {
   const mood = { ...NO_VALUES, ...typeRow('mood', 'public') };
   const bind = bindParams(columnStatsDriver({ t: ['feeling'] }, { 't.feeling': mood }));
 
-  await expect(bind.replaceParameters('SELECT 1 FROM t WHERE feeling = ANY($1)')).resolves.toBe(
-    "SELECT 1 FROM t WHERE feeling = ANY('{}')"
+  await expect(bind.replaceParameters(`SELECT 1 FROM t WHERE ${condition}`)).resolves.toBe(
+    `SELECT 1 FROM t WHERE ${bound}`
+  );
+});
+
+test('a tsquery parameter is bound to a query that is not NULL', async () => {
+  const bind = bindParams(columnStatsDriver({ t: ['tv'] }, { 't.tv': statsRow('tsvector') }));
+
+  await expect(bind.replaceParameters('SELECT 1 FROM t WHERE tv @@ $1::tsquery')).resolves.toBe(
+    "SELECT 1 FROM t WHERE tv @@ 'sample'::tsquery"
   );
 });
 

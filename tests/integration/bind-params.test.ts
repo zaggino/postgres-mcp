@@ -1,0 +1,149 @@
+import { afterAll, beforeAll, expect, test } from 'vitest';
+
+import { errorMessage } from '../../src/errors.ts';
+import { SqlBindParams } from '../../src/sql/bind-params.ts';
+import { CatalogColumns } from '../../src/sql/catalog-columns.ts';
+import type { SqlExecutor } from '../../src/sql/safe-sql.ts';
+import { queryRows } from '../../src/sql/safe-sql.ts';
+import { SqlDriver } from '../../src/sql/sql-driver.ts';
+import { describeWithPostgres } from '../support/postgres.ts';
+import { restrictedDriver } from '../support/restricted.ts';
+
+/** A name usable in an identifier, and the SQL of the type. */
+const TYPES: readonly (readonly [string, string])[] = [
+  ...[
+    'uuid json jsonb tsquery inet cidr money bytea oid macaddr macaddr8 bit varbit',
+    'int4range int8range numrange daterange tsrange tstzrange',
+    'int4multirange int8multirange nummultirange datemultirange tsmultirange tstzmultirange',
+    'int2 int4 int8 float4 float8 numeric text varchar bpchar date time timetz timestamp timestamptz interval bool',
+    'regconfig regclass jsonpath tsvector xml point box line lseg path polygon circle',
+  ]
+    .flatMap((line) => line.split(' '))
+    .map((type) => [type, type] as const),
+  ['enum', 'bind_mood'],
+  ['enum_named_line', 'public.line'],
+  ['domain', 'bind_quantity'],
+  ['int4_array', 'int4[]'],
+  ['char_1', 'char(1)'],
+  ['varchar_2', 'varchar(2)'],
+  ['numeric_3_2', 'numeric(3,2)'],
+  ['bit_8', 'bit(8)'],
+  ['varbit_4', 'varbit(4)'],
+  ['enum_array', 'bind_mood[]'],
+];
+
+/** The types with neither `=` nor `<`. */
+const UNCOMPARABLE: ReadonlySet<string> = new Set(['json', 'jsonpath', 'xml', 'point', 'polygon']);
+/** The types with `=` but no `<`. */
+const UNORDERED: ReadonlySet<string> = new Set(['line']);
+
+/** Calls of allowlisted functions whose argument types only Postgres knows. */
+const SHAPES: readonly string[] = [
+  'length(note) > $1',
+  'lower(note) = $1',
+  'length(note) BETWEEN $1 AND $2',
+  'round(n, $1) > 0',
+  "to_char(created, $1) <> ''",
+  'make_date($1, $2, $3) > day',
+  "to_tsvector($1, note) @@ to_tsquery('a')",
+  'jsonb_path_exists(doc, $1)',
+  "decode($1, 'hex') = decode(note, 'hex')",
+  'n > to_number($1, $2)',
+  "n > to_number($1, '999')",
+  'n > pg_size_bytes($1)',
+  "regexp_replace(note, $1, $2, $3) <> ''",
+  "network('10.1.2.3/8') << $1",
+  "string_to_array(note, ',') <@ $1",
+  '$1 = ANY (ARRAY(SELECT max(day) FROM bind_shapes))',
+  "age(created) + $1 > '1 day'::interval",
+  `n > (SELECT max(total) FROM (SELECT sum(n) OVER (ORDER BY age(created) RANGE BETWEEN $1 PRECEDING AND CURRENT ROW)
+    AS total FROM bind_shapes) AS totals)`,
+  'note LIKE $1 AND $2 = (SELECT max(day) FROM bind_shapes)',
+];
+
+/** One query to bind and explain, labelled for the failure message. */
+interface Position {
+  readonly label: string;
+  readonly query: string;
+}
+
+/** The positions both access modes allow. */
+function readPositions(): Position[] {
+  const subqueries = TYPES.filter(([name]) => !UNCOMPARABLE.has(name)).flatMap(([name]) =>
+    (UNORDERED.has(name) ? ['='] : ['=', '<']).map((operator) => ({
+      label: `${name} ${operator} subquery`,
+      query: `SELECT 1 FROM bind_types WHERE $1 ${operator} (SELECT c_${name} FROM bind_types LIMIT 1)`,
+    }))
+  );
+  const shapes = SHAPES.map((condition) => ({
+    label: `shape ${condition}`,
+    query: `SELECT 1 FROM bind_shapes WHERE ${condition}`,
+  }));
+  return [...subqueries, ...shapes];
+}
+
+/** Functions off the allowlist and writes, which restricted mode refuses. */
+function unrestrictedPositions(): Position[] {
+  return TYPES.flatMap(([name]) => [
+    { label: `${name} function argument`, query: `SELECT f_${name}($1)` },
+    { label: `${name} insert`, query: `INSERT INTO bind_types (c_${name}) VALUES ($1)` },
+    { label: `${name} update`, query: `UPDATE bind_types SET c_${name} = $1` },
+    ...(UNCOMPARABLE.has(name)
+      ? []
+      : [{ label: `${name} delete`, query: `DELETE FROM bind_types WHERE c_${name} = $1` }]),
+  ]);
+}
+
+async function explainFailures(mode: string, driver: SqlExecutor, positions: readonly Position[]): Promise<string[]> {
+  const bind = new SqlBindParams(driver, new CatalogColumns(driver));
+  const failures: string[] = [];
+  for (const { label, query } of positions) {
+    try {
+      await queryRows(driver, `EXPLAIN ${await bind.replaceParameters(query)}`);
+    } catch (error) {
+      failures.push(`${mode} ${label}: ${errorMessage(error)}`);
+    }
+  }
+  return failures;
+}
+
+const DROP = `DROP TABLE IF EXISTS bind_types, bind_shapes;
+  ${TYPES.map(([name]) => `DROP FUNCTION IF EXISTS f_${name};`).join('\n')}
+  DROP DOMAIN IF EXISTS bind_quantity;
+  DROP DOMAIN IF EXISTS bind_amount;
+  DROP TYPE IF EXISTS bind_mood, public.line`;
+
+describeWithPostgres('binding parameters', ({ connectionString }) => {
+  let sqlDriver: SqlDriver;
+
+  beforeAll(async () => {
+    sqlDriver = new SqlDriver({ engineUrl: connectionString() });
+    await queryRows(
+      sqlDriver,
+      `${DROP};
+       CREATE TYPE bind_mood AS ENUM ('happy', 'sad');
+       CREATE TYPE public.line AS ENUM ('dashed', 'solid');
+       CREATE DOMAIN bind_amount AS integer CHECK (VALUE >= 0);
+       CREATE DOMAIN bind_quantity AS bind_amount;
+       CREATE TABLE bind_types (${TYPES.map(([name, type]) => `c_${name} ${type}`).join(', ')});
+       CREATE TABLE bind_shapes (note text, n numeric, created timestamp, day date, doc jsonb);
+       INSERT INTO bind_shapes SELECT 'a', i, now(), now(), '{}' FROM generate_series(1, 100) AS i;
+       ANALYZE bind_shapes;
+       ${TYPES.map(([name, type]) => `CREATE FUNCTION f_${name}(x ${type}) RETURNS ${type} LANGUAGE sql AS 'SELECT $1';`).join('\n')}`
+    );
+  });
+
+  afterAll(async () => {
+    await queryRows(sqlDriver, DROP);
+    await sqlDriver.conn?.close();
+  });
+
+  test('EXPLAIN accepts the bound query for every type and position, unrestricted and restricted', async () => {
+    const failures = [
+      ...(await explainFailures('unrestricted', sqlDriver, [...readPositions(), ...unrestrictedPositions()])),
+      ...(await explainFailures('restricted', restrictedDriver(sqlDriver), readPositions())),
+    ];
+
+    expect(failures).toEqual([]);
+  });
+});

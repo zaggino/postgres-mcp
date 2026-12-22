@@ -8,18 +8,22 @@ import { columnKind } from './pg-types.ts';
 import type { SqlExecutor } from './safe-sql.ts';
 import { SafeSqlDriver } from './safe-sql.ts';
 import type { Row } from './sql-driver.ts';
+import { isRefusal } from './sql-driver.ts';
 import { parseArrayLiteral } from './type-parsers.ts';
 
 /**
- * The column is found by table oid and name, which also covers a materialized view. A domain, also one over another
- * domain, is read as its innermost base type. pg_stats is keyed by names, so those are matched too.
+ * The profile of a column, found by table oid and name, which also covers a materialized view, or of the type whose oid
+ * is given first, with NULL for the rest and so without statistics. A domain, also one over another domain, is read as
+ * its innermost base type. pg_stats is keyed by names, so those are matched too.
  */
 const PROFILE_QUERY = `
             WITH RECURSIVE chain(oid, typtype, typbasetype) AS (
               SELECT d.oid, d.typtype, d.typbasetype
-              FROM pg_catalog.pg_attribute a
-              JOIN pg_catalog.pg_type d ON d.oid = a.atttypid
-              WHERE a.attrelid = {}::oid AND a.attname = {} AND NOT a.attisdropped
+              FROM pg_catalog.pg_type d
+              WHERE d.oid = COALESCE({}::oid, (
+                SELECT a.atttypid FROM pg_catalog.pg_attribute a
+                WHERE a.attrelid = {}::oid AND a.attname = {} AND NOT a.attisdropped
+              ))
               UNION ALL
               SELECT d.oid, d.typtype, d.typbasetype
               FROM chain c
@@ -143,11 +147,12 @@ function toColumnProfile(row: Row): ColumnProfile {
   };
 }
 
-/** Reads the profile of each column once, misses included. */
+/** Reads the profile of each column and type once, misses included. */
 export class ColumnProfiles {
   private readonly sqlDriver: SqlExecutor;
   private readonly catalogColumns: CatalogColumns;
   private readonly cache = new Map<string, ColumnProfile | null>();
+  private readonly typeCache = new Map<number, ColumnProfile | null>();
 
   constructor(sqlDriver: SqlExecutor, catalogColumns: CatalogColumns) {
     this.sqlDriver = sqlDriver;
@@ -166,6 +171,37 @@ export class ColumnProfiles {
     return profile;
   }
 
+  /** The profile of a type without statistics; null when the catalog has no such type or the lookup is refused. */
+  async ofType(oid: number): Promise<ColumnProfile | null> {
+    const cached = this.typeCache.get(oid);
+    if (cached !== undefined) {
+      return cached;
+    }
+    const profile = await this.loadType(oid);
+    this.typeCache.set(oid, profile);
+    return profile;
+  }
+
+  private async loadType(oid: number): Promise<ColumnProfile | null> {
+    try {
+      const [row] = await SafeSqlDriver.executeParamQuery(this.sqlDriver, PROFILE_QUERY, [
+        oid,
+        null,
+        null,
+        null,
+        null,
+        null,
+      ]);
+      return row ? toColumnProfile(row) : null;
+    } catch (error) {
+      if (!isRefusal(error)) {
+        throw error;
+      }
+      log('WARNING', `Error getting the type with oid ${oid}: ${errorMessage(error)}`);
+      return null;
+    }
+  }
+
   private async load(tableName: string, columnName: string): Promise<ColumnProfile | null> {
     try {
       const table = await this.catalogColumns.table(tableName);
@@ -173,6 +209,7 @@ export class ColumnProfiles {
         return null;
       }
       const [row] = await SafeSqlDriver.executeParamQuery(this.sqlDriver, PROFILE_QUERY, [
+        null,
         table.oid,
         columnName,
         table.schema,

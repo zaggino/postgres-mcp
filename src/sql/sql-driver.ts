@@ -7,6 +7,7 @@ import { errorMessage } from '../errors.ts';
 import { log, logLine } from '../log.ts';
 import type { QueuedPool } from './connection-queue.ts';
 import { PoolClosedError, queuedPool } from './connection-queue.ts';
+import { inferParameterTypes } from './parameter-types.ts';
 import type { SessionOptions } from './session.ts';
 import { resetSession, sessionSettings } from './session.ts';
 import { customTypes } from './type-parsers.ts';
@@ -116,6 +117,17 @@ export function isStatementError(error: unknown): error is pg.DatabaseError {
   );
 }
 
+/**
+ * SQLSTATEs of a statement error that says nothing about the query: lack of resources (53), a cancel or a timeout the
+ * server did not set itself (57014), a system error (58) and a lock timeout (55P03).
+ */
+const TRANSIENT_SQLSTATE = /^(?:53|57|58|55P03$)/u;
+
+/** Whether Postgres rejected the statement because of what it says, so sending it again would fail the same way. */
+export function isStatementRejection(error: unknown): error is pg.DatabaseError {
+  return isStatementError(error) && !TRANSIENT_SQLSTATE.test(error.code ?? '');
+}
+
 /** Raised when the caller's AbortSignal cancelled the statement. Deliberately not a pg.DatabaseError. */
 export class QueryCancelledError extends Error {
   constructor(options?: { cause?: unknown }) {
@@ -130,6 +142,11 @@ export class CallRefusedError extends Error {
     super(message, options);
     this.name = 'CallRefusedError';
   }
+}
+
+/** Whether Postgres or restricted mode refused the statement because of what it says, and no interruption ended it. */
+export function isRefusal(error: unknown): boolean {
+  return error instanceof CallRefusedError || isStatementRejection(error);
 }
 
 /** Raised when Postgres aborted the statement for exceeding statement_timeout. */
@@ -482,6 +499,9 @@ export interface QueryOptions {
 /** Per-call options of `transaction`. */
 export type TransactionOptions = Pick<QueryOptions, 'restrictedSession' | 'readOnly'>;
 
+/** Per-call options of `parameterTypes`. */
+export type ParameterTypesOptions = Pick<QueryOptions, 'restrictedSession' | 'precheck'>;
+
 /** Runs queries; what a transaction body gets. */
 export interface QueryExecutor {
   /** The connection pool behind the executor, when it has one; keys per-connection caches. */
@@ -496,6 +516,8 @@ export interface QueryExecutor {
 export interface SqlExecutor extends QueryExecutor {
   /** Runs `fn` in one transaction; its queries share the connection, statement timeout and cancellation. A throw rolls back. */
   transaction: <R>(fn: (tx: QueryExecutor) => Promise<R>, options?: TransactionOptions) => Promise<R>;
+  /** The type OIDs Postgres infers for `$1..$n` of the one statement `query`, in order. */
+  parameterTypes: (query: string, options?: ParameterTypesOptions) => Promise<number[]>;
 }
 
 /**
@@ -989,6 +1011,10 @@ export class SqlDriver implements SqlExecutor {
   ): Promise<R> {
     // Picked one by one: a caller's wider QueryOptions could carry `autocommit`, which would drop the transaction.
     return await this.#run(fn, { restrictedSession, readOnly });
+  }
+
+  async parameterTypes(query: string, options: ParameterTypesOptions = {}): Promise<number[]> {
+    return await inferParameterTypes(this, query, options);
   }
 
   async #run<R>(

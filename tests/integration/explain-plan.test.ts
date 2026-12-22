@@ -1,10 +1,11 @@
 import { afterEach, beforeEach, expect, test } from 'vitest';
 
 import { ErrorResult, ExplainPlanArtifact, HypotheticalPlanComparison } from '../../src/artifacts.ts';
-import { ExplainPlanTool, MultipleStatementsError } from '../../src/explain/explain-plan.ts';
+import { ExplainPlanTool } from '../../src/explain/explain-plan.ts';
 import * as cell from '../../src/sql/cells.ts';
 import { AccessMode, getSqlDriver } from '../../src/sql/driver-factory.ts';
 import { IndexDefinition } from '../../src/sql/index-definition.ts';
+import { MultipleStatementsError } from '../../src/sql/one-statement.ts';
 import { queryRows } from '../../src/sql/safe-sql.ts';
 import { SqlDriver } from '../../src/sql/sql-driver.ts';
 import { executeSql } from '../../src/tools/sql.ts';

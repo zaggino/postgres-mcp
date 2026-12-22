@@ -125,11 +125,7 @@ Add the retirement and listing cases to `tests/unit/database-registry.test.ts` a
 
 ## 2026-12-21 · Minor · Feature · Statements newer than the parser always run in a transaction
 
-`standaloneStatement` (`src/sql/standalone.ts`) treats SQL that `libpg-query` 18 cannot parse as an ordinary statement, so one that PostgreSQL 19 added and refuses inside a transaction, such as `REPACK`, fails in unrestricted `execute_sql`. Add its node type once the parser knows it. For the same reason `explain_query` refuses a query with PostgreSQL 19-only syntax (`requireOneStatement` in `src/explain/explain-plan.ts`), which a parser upgrade alone fixes.
-
-## 2026-12-22 · Minor · Bug · Parameters of an UPDATE, DELETE or INSERT are guessed from the column name
-
-The walk in `src/sql/column-collector.ts` has no scope for the target table of a data-modifying statement, so outside a SELECT in it `parameterValue` (`src/sql/param-values.ts`) guesses from the column's name, and `INSERT ... VALUES ($1)` always gets `'44'`. A date or uuid column whose name does not say so gets a value Postgres rejects. It affects `explain_query` on PostgreSQL 15, and on every version for a statement with a `LIKE`. Remedy: give the walk a level that holds the target table (and the `FROM` or `USING` items), and pair the values of an INSERT with its column list.
+`standaloneStatement` (`src/sql/standalone.ts`) treats SQL that `libpg-query` 18 cannot parse as an ordinary statement, so one that PostgreSQL 19 added and refuses inside a transaction, such as `REPACK`, fails in unrestricted `execute_sql`. Add its node type once the parser knows it. For the same reason `explain_query` refuses a query with PostgreSQL 19-only syntax (`requireOneStatement` in `src/sql/one-statement.ts`), which a parser upgrade alone fixes.
 
 ## 2026-12-22 · Minor · Refactor · A column's type is modelled in two ways
 
@@ -141,8 +137,16 @@ The parse-tree side describes a type as `SqlType` (`src/sql/expressions.ts`: a n
 
 ## 2026-12-22 · Minor · Tests · The parameter binder's integration tests sit in the advisor's file
 
-Three tests in `tests/integration/dta-calc.test.ts` are about `SqlBindParams` (`src/sql/bind-params.ts`), and the file has more than 1,500 lines. Move them to `tests/integration/bind-params.test.ts`.
+Three tests in `tests/integration/dta-calc.test.ts` are about `SqlBindParams` (`src/sql/bind-params.ts`), and the file has more than 1,500 lines. Move them into `tests/integration/bind-params.test.ts`.
 
-## 2026-12-22 · Minor · Bug · A parameter whose type only its context gives is bound to a value Postgres rejects
+## 2026-12-22 · Minor · Bug · One parameter Postgres cannot type sends every untyped parameter to a guess
 
-`parameterValue` (`src/sql/param-values.ts`) cannot tell the type of a function argument or of a value compared with a scalar subquery, so it guesses, and Postgres rejects the bound query when the guess has the wrong type. The index advisor then leaves the query out (`skipped_queries`), and `explain_query` fails where it binds values (PostgreSQL 15, or a `LIKE`).
+`SqlBindParams` (`src/sql/bind-params.ts`) asks Postgres for all the untyped parameters of a statement with one `PREPARE`. One of them that has no type fails the `PREPARE`, so every untyped parameter of that statement gets a guess, which Postgres can reject. That is the case for `$1 IS NULL` (each occurrence of a `$n` is asked for on its own, so in `$1 IS NULL OR f(a) = $1` the second one does not help), for an argument of type `"any"` such as `count($1)` or `concat(a, $1)` (SQLSTATE 42P18), and for `$1 + $2` or `date + $1`, where Postgres cannot choose the operator (42725). When the `PREPARE` fails, ask for each untyped parameter alone, with NULL for the others. That does not help an expression that stands in both the select list and GROUP BY, or in DISTINCT and ORDER BY, such as `to_char(created, $1)`: its copies then hold different parameters, and Postgres rejects the statement (42803). They need one number for equal expressions.
+
+## 2026-12-22 · Minor · Feature · Parameters of an UPDATE, DELETE or INSERT get no value from column statistics
+
+The walk in `src/sql/column-collector.ts` has no scope for the target table of a data-modifying statement, so outside a SELECT in it a parameter gets a constant of the type Postgres infers, not a value from the statistics of its column. The plan can then differ from the plan for the values the application sends.
+
+## 2026-12-22 · Minor · Refactor · A type on its own is read as a column with no statistics
+
+`PROFILE_QUERY` in `src/sql/column-profile.ts` takes either a type oid or a column, by which of its placeholders are NULL, and `ColumnProfiles.ofType` returns a `ColumnProfile` whose statistics are always null. Split it: add `atttypid` to the columns `src/sql/catalog-columns.ts` reads, look a type up by oid alone as a `TypeProfile`, and make `ColumnProfile` that plus the `pg_stats` row. The compiler then shows that no statistics reach the value of an inferred type. It costs one more cached query per distinct type.

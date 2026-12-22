@@ -5,6 +5,7 @@ import { setImmediate } from 'node:timers/promises';
 import pg from 'pg';
 import { expect, test, vi } from 'vitest';
 
+import { MultipleStatementsError } from '../../../src/sql/one-statement.ts';
 import { queryRows } from '../../../src/sql/safe-sql.ts';
 import { DISCARD_ALL, HYPOPG_RESET_FUNCTIONS } from '../../../src/sql/session.ts';
 import type { PoolLike } from '../../../src/sql/sql-driver.ts';
@@ -650,4 +651,28 @@ test('a call cancelled between two queries of a transaction never sends the seco
 
   await expect(pending).rejects.toBeInstanceOf(QueryCancelledError);
   expect(issued(fake)).not.toContain('SELECT second');
+});
+
+test('parameterTypes prepares the statement in a read-only transaction, even on a writable driver', async () => {
+  const { fake, driver } = driverFor(({ text }) =>
+    text.startsWith('SELECT parameter_types') ? [rowsResult([{ parameter_types: [1082, 2950] }])] : [noRowsResult]
+  );
+
+  await expect(driver.parameterTypes('INSERT INTO t (day, u) VALUES ($1, $2)')).resolves.toEqual([1082, 2950]);
+
+  expect(issued(fake)).toEqual([
+    'SET standard_conforming_strings = on',
+    'BEGIN TRANSACTION READ ONLY',
+    'PREPARE postgres_mcp_types AS INSERT INTO t (day, u) VALUES ($1, $2)',
+    expect.stringContaining('pg_catalog.pg_prepared_statements'),
+    'ROLLBACK',
+  ]);
+});
+
+test('parameterTypes refuses a second statement without sending anything', async () => {
+  const { fake, driver } = driverFor();
+
+  await expect(driver.parameterTypes('SELECT $1; DELETE FROM t')).rejects.toBeInstanceOf(MultipleStatementsError);
+
+  expect(fake.log).toEqual([]);
 });

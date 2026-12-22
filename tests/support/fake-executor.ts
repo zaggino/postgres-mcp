@@ -3,6 +3,7 @@ import { vi } from 'vitest';
 
 import type { QueryExecutor, SqlExecutor } from '../../src/sql/safe-sql.ts';
 import type { QueryOptions, ResultSet, Row, Table } from '../../src/sql/sql-driver.ts';
+import { databaseError } from './fake-pool.ts';
 
 /** Rows, a full result set (to express columns with zero rows), or `undefined` for a statement with no result set. */
 export type FakeResult = Row[] | ResultSet | undefined;
@@ -27,9 +28,10 @@ export function sentQueries(executeResultSet: {
 
 /**
  * An executor whose `executeResultSet` and `executeTable` are spies answering through `handler`. Its `transaction` runs
- * the body on the same executor and is not a spy.
+ * the body on the same executor and is not a spy. `parameterTypes` is a spy that answers through the option of that name,
+ * and without it fails as Postgres does for a parameter it cannot type.
  */
-export function fakeExecutor(handler: RowHandler) {
+export function fakeExecutor(handler: RowHandler, options: Partial<Pick<SqlExecutor, 'parameterTypes'>> = {}) {
   const executeResultSet = vi.fn(
     async (query: string, params?: readonly unknown[] | null, _options?: QueryOptions): Promise<ResultSet> =>
       toResultSet(await handler(query, params))
@@ -43,6 +45,10 @@ export function fakeExecutor(handler: RowHandler) {
   });
   // A Mock would lose the generic signature of `transaction`.
   const transaction = async <R>(fn: (tx: QueryExecutor) => Promise<R>): Promise<R> => await fn(executor);
-  const executor = { executeResultSet, executeTable, transaction } satisfies SqlExecutor;
+  const parameterTypes = vi.fn(
+    options.parameterTypes ??
+      (() => Promise.reject(databaseError('could not determine data type of parameter $1', '42P18')))
+  );
+  const executor = { executeResultSet, executeTable, transaction, parameterTypes } satisfies SqlExecutor;
   return executor;
 }

@@ -2,11 +2,13 @@ import { expect, test } from 'vitest';
 
 import { SqlBindParams } from '../../../src/sql/bind-params.ts';
 import { CatalogColumns } from '../../../src/sql/catalog-columns.ts';
-import { parseSql } from '../../../src/sql/pg-ast.ts';
+import { parseSql, SqlParseError } from '../../../src/sql/pg-ast.ts';
 import type { SqlExecutor } from '../../../src/sql/safe-sql.ts';
 import type { Row } from '../../../src/sql/sql-driver.ts';
+import { CallRefusedError, QueryCancelledError, QueryTimeoutError } from '../../../src/sql/sql-driver.ts';
 import { catalogExecutor } from '../../support/catalog.ts';
 import { fakeExecutor } from '../../support/fake-executor.ts';
+import { databaseError } from '../../support/fake-pool.ts';
 
 const noDatabase: SqlExecutor = fakeExecutor(() => []);
 
@@ -819,4 +821,102 @@ test('a column behind a chain of 3000 CTEs is left unplaced instead of overflowi
   const sql = `WITH c0 AS (SELECT x FROM t), ${chain} SELECT 1 FROM c3000 WHERE x = $1`;
 
   await expect(bindParams(noDatabase).replaceParameters(sql)).resolves.toBe(sql.replace('$1', "'44'"));
+});
+
+test('Postgres is asked about the untyped parameters only, each occurrence under its own number', async () => {
+  const executor = catalogExecutor({ t: ['name'] });
+
+  await bindParams(executor).replaceParameters(
+    "SELECT 'žluťoučký 🐎' FROM t WHERE name LIKE $2 AND lower(name) = $1 AND $3::int > length(name) AND upper(name) = $1"
+  );
+
+  expect(executor.parameterTypes).toHaveBeenCalledExactlyOnceWith(
+    "SELECT 'žluťoučký 🐎' FROM t WHERE name LIKE '%sample%' AND lower(name) = $1 AND '44'::int > length(name) AND upper(name) = $2"
+  );
+});
+
+/** Binds a query whose parameters Postgres infers to have the types of `rows`, in order. */
+async function bindInferred(query: string, rows: readonly Row[]): Promise<string> {
+  const executor = catalogExecutor(
+    {},
+    (sql) => rows.filter((_row, index) => sql.includes(`COALESCE(${index + 1}::oid`)),
+    { parameterTypes: () => Promise.resolve(rows.map((_row, index) => index + 1)) }
+  );
+  return await bindParams(executor).replaceParameters(query);
+}
+
+test('the type Postgres infers decides the value, and a number passed to a function is 1', async () => {
+  await expect(bindInferred('SELECT round(1.5, $1), isfinite($2)', [statsRow('int4'), statsRow('date')])).resolves.toBe(
+    `SELECT round(1.5, '1'::"pg_catalog"."int4"), isfinite('2023-01-01'::"pg_catalog"."date")`
+  );
+});
+
+test('the bounds of a BETWEEN with an inferred type differ', async () => {
+  await expect(
+    bindInferred('SELECT 1 FROM t WHERE length(a) BETWEEN $1 AND $2', [statsRow('int4'), statsRow('int4')])
+  ).resolves.toBe(`SELECT 1 FROM t WHERE length(a) BETWEEN '10'::"pg_catalog"."int4" AND '20'::"pg_catalog"."int4"`);
+});
+
+test('an inferred type outside pg_catalog that shares a built-in name is bound to NULL', async () => {
+  await expect(bindInferred('SELECT f($1)', [{ ...NO_VALUES, ...typeRow('point', 'public') }])).resolves.toBe(
+    'SELECT f(NULL)'
+  );
+});
+
+test.each([
+  ['a cast or a column types every parameter', 'SELECT 1 FROM t WHERE n = $1 AND $2::int > 0 LIMIT $3'],
+  ['the query has several statements', 'SELECT lower($1); SELECT 2'],
+])('Postgres is not asked for types when %s', async (_when, sql) => {
+  const executor = catalogExecutor({ t: ['n'] }, () => [statsRow('int4')]);
+
+  await bindParams(executor).replaceParameters(sql);
+
+  expect(executor.parameterTypes).not.toHaveBeenCalled();
+});
+
+test.each([
+  ['Postgres rejects the statement', databaseError('function lower(unknown) is not unique', '42725')],
+  ['the call is refused', new CallRefusedError('refused')],
+  ['the statement does not parse', new SqlParseError('syntax error')],
+])('when %s during type inference, the value is guessed', async (_when, failure) => {
+  const executor = catalogExecutor({}, () => [], { parameterTypes: () => Promise.reject(failure) });
+
+  await expect(bindParams(executor).replaceParameters('SELECT lower($1)')).resolves.toBe("SELECT lower('44')");
+});
+
+test('when Postgres refuses the lookup of an inferred type, the value is guessed', async () => {
+  const executor = catalogExecutor(
+    {},
+    () => {
+      throw databaseError('permission denied for table pg_type', '42501');
+    },
+    { parameterTypes: () => Promise.resolve([25]) }
+  );
+
+  await expect(bindParams(executor).replaceParameters('SELECT lower($1)')).resolves.toBe("SELECT lower('44')");
+});
+
+const INTERRUPTIONS: readonly (readonly [string, Error])[] = [
+  ['a cancellation', new QueryCancelledError()],
+  ['a timeout', new QueryTimeoutError(30)],
+  ['a lock timeout', databaseError('canceling statement due to lock timeout', '55P03')],
+  ['a lost connection', new Error('Connection terminated unexpectedly')],
+];
+
+test.each(INTERRUPTIONS)('%s during type inference fails the binding', async (_what, failure) => {
+  const executor = catalogExecutor({}, () => [], { parameterTypes: () => Promise.reject(failure) });
+
+  await expect(bindParams(executor).replaceParameters('SELECT lower($1)')).rejects.toBe(failure);
+});
+
+test.each(INTERRUPTIONS)('%s during the lookup of an inferred type fails the binding', async (_what, failure) => {
+  const executor = catalogExecutor(
+    {},
+    () => {
+      throw failure;
+    },
+    { parameterTypes: () => Promise.resolve([25]) }
+  );
+
+  await expect(bindParams(executor).replaceParameters('SELECT lower($1)')).rejects.toBe(failure);
 });

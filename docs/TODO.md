@@ -125,7 +125,7 @@ Add the retirement and listing cases to `tests/unit/database-registry.test.ts` a
 
 ## 2026-12-21 · Minor · Feature · Statements newer than the parser always run in a transaction
 
-`standaloneStatement` (`src/sql/standalone.ts`) treats SQL that `libpg-query` 18 cannot parse as an ordinary statement, so one that PostgreSQL 19 added and refuses inside a transaction, such as `REPACK`, fails in unrestricted `execute_sql`. Add its node type once the parser knows it.
+`standaloneStatement` (`src/sql/standalone.ts`) treats SQL that `libpg-query` 18 cannot parse as an ordinary statement, so one that PostgreSQL 19 added and refuses inside a transaction, such as `REPACK`, fails in unrestricted `execute_sql`. Add its node type once the parser knows it. For the same reason `explain_query` refuses a query with PostgreSQL 19-only syntax (`requireOneStatement` in `src/explain/explain-plan.ts`), which a parser upgrade alone fixes.
 
 ## 2026-12-22 · Minor · Bug · Parameters of an UPDATE, DELETE or INSERT are guessed from the column name
 
@@ -146,7 +146,3 @@ Three tests in `tests/integration/dta-calc.test.ts` are about `SqlBindParams` (`
 ## 2026-12-22 · Minor · Bug · A parameter whose type only its context gives is bound to a value Postgres rejects
 
 `parameterValue` (`src/sql/param-values.ts`) cannot tell the type of a function argument or of a value compared with a scalar subquery, so it guesses, and Postgres rejects the bound query when the guess has the wrong type. The index advisor then leaves the query out (`skipped_queries`), and `explain_query` fails where it binds values (PostgreSQL 15, or a `LIKE`).
-
-## 2026-12-22 · Major · Security · A read-only tool can write in unrestricted mode through a second statement
-
-`explainStatement` (`src/explain/explain-plan.ts`) puts `EXPLAIN` in front of the text it is given, which covers only the first statement, and nothing checks that there is only one. In unrestricted mode, `explain_query` and the two advisor tools therefore run the rest: `SELECT a FROM t; COMMIT; DELETE FROM t` ends the READ ONLY transaction and the `DELETE` is kept, although the tools are annotated `readOnlyHint`, which a client may use to skip its approval prompt. Restricted mode refuses the `COMMIT`. Remedy: parse the text and refuse more than one statement, and decide what to do with SQL the parser cannot read.

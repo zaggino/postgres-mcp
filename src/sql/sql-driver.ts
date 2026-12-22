@@ -462,7 +462,10 @@ export interface QueryOptions {
    * validator assumes; restricted mode sets it. A timeout of such a call is reported as a RestrictedQueryTimeoutError.
    */
   restrictedSession?: boolean;
-  /** Opens the call's transaction READ ONLY even when the driver is not read-only. */
+  /**
+   * Opens the call's transaction READ ONLY, with `standard_conforming_strings = on` in the session, even when the
+   * driver is not read-only.
+   */
   readOnly?: boolean;
   /**
    * A query run on the call's connection inside its transaction before the call's query. `check` gets its rows and
@@ -505,7 +508,6 @@ export function poolCacheKey(executor: QueryExecutor): DbConnPool | QueryExecuto
 
 /** What executeWithClient needs; the precheck goes to the call's ClientExecutor instead. */
 interface ExecutionOptions extends SessionOptions {
-  readOnly: boolean;
   /** Opens no transaction; never set together with `readOnly`. */
   autocommit: boolean;
   signal: AbortSignal | undefined;

@@ -16,6 +16,7 @@ const PG_CATALOG_FIRST =
 export interface SessionOptions {
   statementTimeoutSeconds: number;
   restrictedSession: boolean;
+  readOnly: boolean;
 }
 
 /**
@@ -25,15 +26,19 @@ export interface SessionOptions {
  * `COMMIT; SELECT pg_sleep(100)` escaped the limit, and a SET inside the transaction reverts with its ROLLBACK. In
  * their own message because Postgres lexes a whole message before running any of it.
  *
+ * A read-only call reads string literals as the parser does (`standard_conforming_strings`), so that SQL the parser
+ * counts as one statement is one to Postgres too: a second one could end the READ ONLY transaction.
+ *
  * The search_path statement has no backslashes because the whole message is lexed before any SET in it runs; it is
  * idempotent, so a pooled connection's path never grows.
  *
  * The session reset discards them after each call, and every call applies them again.
  */
-export function sessionSettings({ statementTimeoutSeconds, restrictedSession }: SessionOptions): string[] {
+export function sessionSettings({ statementTimeoutSeconds, restrictedSession, readOnly }: SessionOptions): string[] {
   return [
     ...(statementTimeoutSeconds > 0 ? [`SET statement_timeout = ${statementTimeoutSeconds * 1000}`] : []),
-    ...(restrictedSession ? ['SET standard_conforming_strings = on', PG_CATALOG_FIRST] : []),
+    ...(restrictedSession || readOnly ? ['SET standard_conforming_strings = on'] : []),
+    ...(restrictedSession ? [PG_CATALOG_FIRST] : []),
   ];
 }
 

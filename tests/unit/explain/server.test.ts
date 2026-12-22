@@ -200,7 +200,21 @@ test('explain_query formats a failing EXPLAIN as an error message', async () => 
       throw new Error('Error executing query');
     });
 
-  const text = await explainQuery({ sql: 'INVALID SQL' });
+  const text = await explainQuery({ sql: 'SELECT * FROM users' });
 
   expect(text).toMatch(EXECUTION_ERROR);
+});
+
+test.each([
+  ['several statements', 'SELECT 1; COMMIT; DELETE FROM users', 'Only one statement can be explained'],
+  ['SQL the parser cannot read', 'SELEC 1; COMMIT; DELETE FROM users', 'syntax error'],
+])('explain_query refuses %s with isError and sends none of it', async (_case, sql, message) => {
+  const executeResultSet = useExplainDriver(plan());
+  const client = await connectClient(createServer(createTestRegistry(['app'], { getSqlDriver }).registry));
+
+  const result = await client.callTool({ name: 'explain_query', arguments: { database: 'app', sql } });
+
+  expect(result.isError).toBe(true);
+  expect(JSON.stringify(result.content)).toContain(message);
+  expect(sentQueries(executeResultSet).filter((query) => query.includes('users'))).toEqual([]);
 });

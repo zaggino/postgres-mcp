@@ -73,6 +73,17 @@ test('unrestricted mode sets no session settings by default', async () => {
   expect(issued(fake)).toEqual(['BEGIN', 'SELECT 1', 'COMMIT']);
 });
 
+test('a read-only call in unrestricted mode reads string literals as the parser does', async () => {
+  const { fake, conn } = setup();
+
+  await queryRows(
+    getSqlDriver(AccessMode.UNRESTRICTED, conn, { statementTimeoutSeconds: 0, trustedRoles: [], readOnly: true }),
+    'SELECT 1'
+  );
+
+  expect(issued(fake).slice(0, 2)).toEqual(['SET standard_conforming_strings = on', 'BEGIN TRANSACTION READ ONLY']);
+});
+
 test('an explicit statementTimeoutSeconds is applied in milliseconds', async () => {
   const { fake, conn } = setup();
 

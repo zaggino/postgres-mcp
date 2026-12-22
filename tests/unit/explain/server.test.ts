@@ -126,19 +126,31 @@ test.each([
 
 test.each([
   ['an unknown method', { table: 'users', columns: ['email'], using: 'ivfflat' }, 'Unsupported index method'],
-  ['a predicate in a column', { table: 'users', columns: ['email) WHERE (true'] }, 'column email) WHERE (true'],
+  [
+    'a predicate in a column',
+    { table: 'users', columns: ['email) WHERE (true'] },
+    'Invalid hypothetical index on users',
+  ],
+  [
+    'an INCLUDE list in a column',
+    { table: 'users', columns: ['email) INCLUDE (name'] },
+    'Invalid hypothetical index on users',
+  ],
   ['two columns in one entry', { table: 'users', columns: ['email, name'] }, 'exactly one column'],
   [
     'a column that does not parse alone',
     { table: 'users', columns: ['email, name /*', '*/'] },
     'column email, name /*',
   ],
+  ['a comment spanning two entries', { table: 'users', columns: ['email /*', '*/ name'] }, 'column email /*'],
+  ['a line comment after the table', { table: 'users --', columns: ['email'] }, 'users --: table: '],
+  ['an open comment after the table', { table: 'users /*', columns: ['email'] }, 'users /*: table: '],
   ['a second statement in the table', { table: 'users (c); DROP TABLE users; --', columns: ['x'] }, 'table: not a'],
   ['ONLY before the table', { table: 'ONLY users', columns: ['email'] }, 'the table must be a table name'],
   [
     'a comment in the table hiding the method and columns',
     { table: 'users USING hash (id) --', columns: ['email'] },
-    'table: must be only a table name',
+    'Invalid hypothetical index on users USING hash (id) --',
   ],
 ])('explain_query rejects a hypothetical index with %s, without querying', async (_case, index, message) => {
   const executeResultSet = useExplainDriver(plan());

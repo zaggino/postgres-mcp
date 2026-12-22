@@ -1,8 +1,9 @@
 import { isDeepStrictEqual } from 'node:util';
 
 import { UsageError, errorMessage } from '../errors.ts';
-import { IndexDefinition, parseIndexStmt } from '../sql/index-definition.ts';
-import type { IndexStmtParts } from '../sql/index-definition.ts';
+import { IndexDefinition } from '../sql/index-definition.ts';
+import { parseIndexStmt } from '../sql/index-stmt.ts';
+import type { IndexStmtParts } from '../sql/index-stmt.ts';
 import { loadParser } from '../sql/pg-ast.ts';
 
 /** A hypothetical index as the `explain_query` input schema accepts it, before checkHypotheticalIndexes. */
@@ -17,11 +18,11 @@ export const INDEX_METHODS: readonly string[] = ['btree', 'hash', 'brin', 'bloom
 
 /**
  * Checks one hypothetical index from the `explain_query` arguments and returns its definition, with the method in lower
- * case. The table and each column are parsed on their own in a reference statement, and must change nothing in it but
- * the table or the one element; the definition sent to hypopg must then parse as that statement with this table,
- * method and elements. So no value can change the index through the text around it (a `--` in `table` hiding the
- * method and columns, a comment spanning two entries). Restricted mode checks the elements' expressions itself, when
- * the definition reaches the statement validator.
+ * case. The table is read from a statement of its own and each column must parse alone as one element. The definition
+ * sent to hypopg must then parse as exactly the index on that table with this method and these elements, so no value
+ * can change the index through the text around it (a `--` in `table` hiding the method and columns, a comment spanning
+ * two entries). Restricted mode checks the elements' expressions itself, when the definition reaches the statement
+ * validator.
  */
 function checkHypotheticalIndex({ table, columns, using: method = 'btree' }: HypotheticalIndex): IndexDefinition {
   const using = method.toLowerCase();
@@ -40,26 +41,24 @@ function checkHypotheticalIndex({ table, columns, using: method = 'btree' }: Hyp
     }
   };
 
-  const reference = parse('reference', 'CREATE INDEX i ON t (c)');
-  const tableParts = parse('table', `CREATE INDEX i ON ${table} (c)`);
-  if (!isDeepStrictEqual({ ...tableParts, relation: reference.relation }, reference)) {
-    throw invalid('table', 'must be only a table name, optionally schema-qualified');
-  }
+  const { relation } = parse('table', `CREATE INDEX i ON ${table} (c)`);
   const elements = columns.map((column) => {
-    const columnParts = parse(`column ${column}`, `CREATE INDEX i ON t (${column})`);
-    const [element, ...rest] = columnParts.elements;
-    if (
-      !element ||
-      rest.length > 0 ||
-      !isDeepStrictEqual({ ...columnParts, elements: reference.elements }, reference)
-    ) {
+    const [element, ...rest] = parse(`column ${column}`, `CREATE INDEX i ON t (${column})`).elements;
+    if (!element || rest.length > 0) {
       throw invalid(`column ${column}`, 'each entry must be exactly one column or expression');
     }
     return element;
   });
 
   const definition = IndexDefinition.fromElements(table, columns, using);
-  const expected = { ...reference, relation: tableParts.relation, accessMethod: using, elements };
+  const expected: IndexStmtParts = {
+    relation,
+    accessMethod: using,
+    elements,
+    including: [],
+    whereClause: undefined,
+    unique: false,
+  };
   if (!isDeepStrictEqual(parse('definition', definition.definition), expected)) {
     throw invalid(
       'definition',

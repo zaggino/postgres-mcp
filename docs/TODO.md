@@ -60,14 +60,6 @@ About 12 lines in `src/` and 5 in `tests/` that mention upstream or Python, and 
 
 `ClientLike` has `query` (object rows) and `queryArrays` (array rows, `execute_sql` only), with `QueryResultLike`/`ArrayResultLike` and a fake pool that tells the shapes apart (`tests/support/fake-pool.ts`). Make pg array row mode the only wire representation: `executeTable` becomes the one primitive and `executeResultSet` builds object rows from it (last duplicate wins, as pg does), which removes `queryArrays`, `QueryResultLike` and the shape sniffing in the fake pool. Not tagged breaking.
 
-## 2026-11-28 · Minor · Refactor · The hypothetical index check compares each part and then the whole
-
-`checkHypotheticalIndex` in `src/explain/hypothetical-index.ts` parses a reference `CREATE INDEX i ON t (c)` on every call, compares the table and each column parse against it, and then compares the generated definition with the composition. The last comparison alone already proves hypopg gets exactly the requested index; the per-part comparisons only make the error name the table or the column. Keep only the one-element check per column and compare the definition with `{ relation, accessMethod, elements, including: [], whereClause: undefined, unique: false }`, accepting that some rejections then name the definition instead of the part.
-
-## 2026-11-28 · Minor · Refactor · `src/sql/index-definition.ts` holds the CREATE INDEX parser and the value class
-
-`parseIndexStmt`, its field allowlists and `withoutLocations` (parse-tree shape validation used by `src/sql/query-validator.ts` and `src/explain/hypothetical-index.ts`) sit above the unrelated `IndexDefinition` value class, so the restricted validator imports the value-class module to reach the parser. Move the parser to `src/sql/index-stmt.ts` and leave `IndexDefinition` and `namePart` where they are.
-
 ## 2026-11-29 · Minor · Refactor · The restricted-mode rule checks read raw parse-tree JSON
 
 `QueryValidator` in `src/sql/query-validator.ts` walks the tree through `classifyField` (`src/sql/pg-ast.ts`), but the rule checks it calls (`nameParts`, `stringConstant`, `constantStringArgument`, `checkExplain`) still decode their nodes from raw JSON with `asWrappedNode` and `isJsonObject`. The walk and the rules therefore read the tree two ways. Port them to `AstNode` accessors, but not naively: `nameParts` throws on a name part that is not a `String` node, while `nodes()` and `strings()` drop such parts silently, so a direct port would loosen a restricted-mode check.

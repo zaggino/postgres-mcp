@@ -112,6 +112,11 @@ test.each([
     'SELECT f(a + $1, $2) FROM t GROUP BY f(a + $1, $2) ORDER BY f(a + $1, $2)',
   ],
   [
+    'copies that name their table with and without its schema share a number',
+    'SELECT to_char(t.a, $1) FROM public.t GROUP BY to_char(public.t.a, $2) ORDER BY to_char(a, $3)',
+    'SELECT to_char(t.a, $1) FROM public.t GROUP BY to_char(public.t.a, $1) ORDER BY to_char(a, $1)',
+  ],
+  [
     'copies that hold a list share a number',
     'SELECT f(ARRAY[a, $1]) FROM t GROUP BY f(ARRAY[a, $2])',
     'SELECT f(ARRAY[a, $1]) FROM t GROUP BY f(ARRAY[a, $1])',

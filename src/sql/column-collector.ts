@@ -68,9 +68,22 @@ export function tablesRead(stmt: AstNode): ReadonlySet<string> {
   return walked(stmt).tables;
 }
 
-/** The walk over a whole statement. It records the uses of the parameters when given `parameters`. */
-function walked(stmt: AstNode, parameters?: ParameterUses): ColumnWalk {
-  const walk = new ColumnWalk(parameters);
+/** Is offered the nodes of a statement, each with the query level it is at. */
+interface NodeVisitor {
+  readonly claim: (node: AstNode, level: Level) => void;
+}
+
+/**
+ * Offers `visitor` each node of a statement that reads something, with its query level. An ORDER BY or DISTINCT ON item
+ * that names an output column is passed over for the expression it names.
+ */
+export function visitNodes(stmt: AstNode, visitor: NodeVisitor): void {
+  walked(stmt, visitor);
+}
+
+/** The walk over a whole statement. It offers each node to `visitor`. */
+function walked(stmt: AstNode, visitor?: NodeVisitor): ColumnWalk {
+  const walk = new ColumnWalk(visitor);
   walk.statement(stmt);
   return walk;
 }
@@ -101,17 +114,17 @@ function comparesForEquality(node: AstNode): boolean {
  * (`comparesForEquality`) is an equality. A target-list alias or position is resolved only in its own level's
  * ORDER BY and DISTINCT ON, as Postgres does; everywhere else a single name is an input column.
  *
- * Each node reached is offered to the `ParameterUses` given, which records every ParamRef once.
+ * Each node reached is offered to the `NodeVisitor` given.
  */
 class ColumnWalk {
   readonly found: Found[] = [];
   readonly tables = new Set<string>();
-  private readonly parameters: ParameterUses | undefined;
+  private readonly visitor: NodeVisitor | undefined;
   /** The `fields` of the SelectStmts walked. */
   private readonly selects = new Set<JsonObject>();
 
-  constructor(parameters: ParameterUses | undefined) {
-    this.parameters = parameters;
+  constructor(visitor: NodeVisitor | undefined) {
+    this.visitor = visitor;
   }
 
   /** Walks a statement; one that is no SelectStmt contributes the SelectStmts inside it. */
@@ -133,7 +146,7 @@ class ColumnWalk {
 
   /** Walks a node, walking each SelectStmt reached as a query level inside `level`. */
   private walk(node: AstNode, level: Level, role: ColumnRole | undefined): void {
-    this.parameters?.claim(node, level);
+    this.visitor?.claim(node, level);
     if (node.is('SelectStmt')) {
       this.select(node, level);
     } else if (node.is('ColumnRef')) {
@@ -177,7 +190,7 @@ class ColumnWalk {
     // The ON condition of a join is a filter; the joined items are not.
     for (const step of from) {
       if ('join' in step) {
-        this.parameters?.claim(step.join, level);
+        this.visitor?.claim(step.join, level);
         this.walkAll([step.join.node('quals')], level, 'filter');
       } else {
         this.walk(step.item, step.level, 'used');
@@ -189,7 +202,7 @@ class ColumnWalk {
     this.walkAll([select.node('havingClause')], level, 'filter');
     const sortItems = select.nodes('sortClause');
     for (const sortItem of sortItems) {
-      this.parameters?.claim(sortItem, level);
+      this.visitor?.claim(sortItem, level);
     }
     const sorted = sortItems.flatMap((sortItem) => sortItem.node('node') ?? []);
     this.walkAll(namedExpressions(targets, sorted), level, 'sort');

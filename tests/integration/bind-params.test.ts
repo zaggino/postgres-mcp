@@ -125,6 +125,7 @@ const COLUMN_SPELLINGS: readonly (readonly [string, string])[] = [
   ['bind_shapes', ''],
   ['bind_shapes AS s', 's.'],
   ['bind_shapes', 'bind_shapes.'],
+  ['public.bind_shapes', 'public.bind_shapes.'],
 ];
 
 const FUNCTION_SPELLINGS: readonly string[] = ['', 'pg_catalog.'];

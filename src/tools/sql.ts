@@ -12,7 +12,7 @@ import { AccessMode } from '../sql/driver-factory.ts';
 import { requireHypopg } from '../sql/extension-utils.ts';
 import type { SqlExecutor } from '../sql/safe-sql.ts';
 import type { Table } from '../sql/sql-driver.ts';
-import { endsTransaction, returnsRows, standaloneStatement } from '../sql/standalone.ts';
+import { endsTransaction, standaloneStatement } from '../sql/standalone.ts';
 import type { ToolArgs } from './define.ts';
 import { DatabaseTool } from './define.ts';
 import { formatError, formatTextResponse } from './result.ts';
@@ -118,9 +118,8 @@ class ResultProcessingError extends Error {
   }
 }
 
-/** `sql` tells a result set with no columns and no rows from no result set; pg reports both alike. */
-async function formatTable({ columns, rows }: Table, sql: string): Promise<CallToolResult> {
-  if (columns.length === 0 && rows.length === 0 && !(await returnsRows(sql))) {
+function formatTable({ columns, rows, hasResultSet }: Table): CallToolResult {
+  if (!hasResultSet) {
     return formatTextResponse('No results');
   }
   const keys = uniqueColumnKeys(columns.map((column) => column.name));
@@ -132,9 +131,9 @@ async function formatTable({ columns, rows }: Table, sql: string): Promise<CallT
  * The result of SQL that has taken effect when the lookup of its array types failed. It is no error, because the caller
  * could then run the SQL again: the arrays stay text and a second content item says so.
  */
-async function formatUndecoded(table: Table, sql: string, error: unknown): Promise<CallToolResult> {
+function formatUndecoded(table: Table, error: unknown): CallToolResult {
   const warning = `Warning: array values are shown as Postgres text because looking up their types failed: ${errorMessage(error)}. The SQL has already run; do not run it again because of this.`;
-  return { content: [...(await formatTable(table, sql)).content, { type: 'text', text: warning }] };
+  return { content: [...formatTable(table).content, { type: 'text', text: warning }] };
 }
 
 const executeSqlInput = {
@@ -154,7 +153,7 @@ export async function executeSql(
       throw new ResultProcessingError(error);
     }
   });
-  return await formatTable(decoded, sql);
+  return formatTable(decoded);
 }
 
 /** Runs SQL that ends the call's transaction itself. */
@@ -169,10 +168,10 @@ async function executeCommittingSql(sqlDriver: SqlExecutor, sql: string): Promis
       committed.table = table;
       return await decodeArrayColumns(table, tx);
     });
-    return await formatTable(decoded, sql);
+    return formatTable(decoded);
   } catch (error) {
     if (committed.table) {
-      return await formatUndecoded(committed.table, sql, error);
+      return formatUndecoded(committed.table, error);
     }
     throw error;
   }
@@ -199,9 +198,9 @@ async function executeAnySql(sqlDriver: SqlExecutor, args: ToolArgs<typeof execu
     throw error;
   }
   try {
-    return await formatTable(await decodeArrayColumns(table, sqlDriver), args.sql);
+    return formatTable(await decodeArrayColumns(table, sqlDriver));
   } catch (error) {
-    return await formatUndecoded(table, args.sql, error);
+    return formatUndecoded(table, error);
   }
 }
 

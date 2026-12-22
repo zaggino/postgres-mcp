@@ -10,6 +10,7 @@ import { PoolClosedError, queuedPool } from './connection-queue.ts';
 import { inferParameterTypes } from './parameter-types.ts';
 import type { SessionOptions } from './session.ts';
 import { resetSession, sessionSettings } from './session.ts';
+import { endsWithSelect } from './standalone.ts';
 import { customTypes } from './type-parsers.ts';
 
 const URL_PREFIX = /^(?<scheme>[a-zA-Z][a-zA-Z0-9+.-]*):\/\/(?<netloc>[^/?#]*)/u;
@@ -37,6 +38,8 @@ export interface TableColumn {
 export interface Table {
   columns: readonly TableColumn[];
   rows: unknown[][];
+  /** Whether the statement returned a result set, which can have no columns (`SELECT FROM t`). */
+  hasResultSet: boolean;
 }
 
 export interface ArrayResultLike {
@@ -976,9 +979,13 @@ class ClientExecutor implements QueryExecutor {
 
   async executeTable(query: string, options: QueryOptions = {}): Promise<Table> {
     const last = await this.#send(options, () => this.#client.queryArrays(query));
+    const columns = last ? last.fields.map((field) => ({ name: field.name, typeOid: field.dataTypeID })) : [];
+    const rows = last ? last.rows : [];
     return {
-      columns: last ? last.fields.map((field) => ({ name: field.name, typeOid: field.dataTypeID })) : [],
-      rows: last ? last.rows : [],
+      columns,
+      rows,
+      // pg reports an empty result set without columns like no result set, and only the SQL tells the two apart.
+      hasResultSet: columns.length > 0 || rows.length > 0 || (await endsWithSelect(query)),
     };
   }
 }

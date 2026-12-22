@@ -95,7 +95,7 @@ test('the array type lookup passes restricted mode', async () => {
   const executor = fakeExecutor((query) =>
     isLookup(query) ? [{ oid: ARRAY_OID, element_oid: ELEMENT_OID, delimiter: ';' }] : undefined
   );
-  const table = { columns: [{ name: 'v', typeOid: ARRAY_OID }], rows: [['{x;y}']] };
+  const table = { columns: [{ name: 'v', typeOid: ARRAY_OID }], rows: [['{x;y}']], hasResultSet: true };
 
   const decoded = await decodeArrayColumns(table, new SafeSqlDriver(executor, []));
 
@@ -309,11 +309,12 @@ test('execute_sql returns the result of a VACUUM that finished before its cancel
 });
 
 test.each([
-  { name: 'one empty object per row', rows: [[], []], expected: '[{},{}]' },
-  { name: 'an empty list when it has no rows', rows: [], expected: '[]' },
-])('execute_sql answers a zero-column SELECT with $name', async ({ rows, expected }) => {
-  const { result } = await callSql('SELECT FROM t', {
-    handler: ({ text }) => [text === 'SELECT FROM t' ? arrayRowsResult([], rows) : noRowsResult],
+  { sql: 'SELECT FROM t', rows: [[], []], expected: '[{},{}]' },
+  { sql: 'SELECT FROM t WHERE false', rows: [], expected: '[]' },
+  { sql: 'EXECUTE p', rows: [[], []], expected: '[{},{}]' },
+])('execute_sql answers $sql, which returns no columns, with $expected', async ({ sql, rows, expected }) => {
+  const { result } = await callSql(sql, {
+    handler: ({ text }) => [text === sql ? arrayRowsResult([], rows) : noRowsResult],
   });
 
   expect(result).toEqual({ content: [{ type: 'text', text: expected }] });

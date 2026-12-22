@@ -6,8 +6,8 @@ import { queryRows } from '../../src/sql/safe-sql.ts';
 import { defaultPoolFactory } from '../../src/sql/sql-driver.ts';
 import { describeWithPostgres } from '../support/postgres.ts';
 
-/** `mcp_disc_a%2Fb?c#d` is the database a half-decoded URL for `mcp_disc_a/b?c#d` would reach. */
-const DATABASES = ['mcp_disc_a', 'mcp_disc_a%2Fb?c#d', 'mcp_disc_a/b?c#d', 'mcp_disc_b', 'mcp_disc_noconn'];
+/** `mcp_disc_a%2Fb%3Fc%23d` is the database a half-decoded URL for `mcp_disc_a/b?c#d` would reach. */
+const DATABASES = ['mcp_disc_a', 'mcp_disc_a%2Fb%3Fc%23d', 'mcp_disc_a/b?c#d', 'mcp_disc_b', 'mcp_disc_noconn'];
 
 /** Runs statements outside a transaction; CREATE and DROP DATABASE cannot run inside one. */
 async function runAdmin(connectionString: string, statements: string[]): Promise<void> {
@@ -63,7 +63,7 @@ describeWithPostgres('DatabaseRegistry discovery', ({ connectionString }) => {
     const { servers } = await registry.list();
     expect(servers?.[0]?.databases).toEqual([
       'x-mcp_disc_a',
-      'x-mcp_disc_a%2Fb?c#d',
+      'x-mcp_disc_a%2Fb%3Fc%23d',
       'x-mcp_disc_a/b?c#d',
       'x-mcp_disc_b',
     ]);

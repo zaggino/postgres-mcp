@@ -2,9 +2,9 @@ import net from 'node:net';
 import tls from 'node:tls';
 
 import pg from 'pg';
-import { parseIntoClientConfig } from 'pg-connection-string';
 
 import { errorMessage } from '../errors.ts';
+import { isJsonObject } from '../json.ts';
 import { log, logLine } from '../log.ts';
 import type { QueuedPool } from './connection-queue.ts';
 import { PoolClosedError, queuedPool } from './connection-queue.ts';
@@ -18,8 +18,6 @@ const EMBEDDED_URL = /(?<head>postgres(?:ql)?:\/\/[^:]+:)(?<password>[^@]+)(?<ta
 const PASSWORD_PARAM = /(?<key>password=)(?<value>[^\s&;"']+)/giu;
 const DSN_SINGLE_QUOTE = /(?<key>password\s*=\s*')(?<value>[^']+)(?<end>')/giu;
 const DSN_DOUBLE_QUOTE = /(?<key>password\s*=\s*")(?<value>[^"]+)(?<end>")/giu;
-/** The escapes `decodeURI` leaves encoded: `# $ & + , / : ; = ? @`. */
-const RESERVED_ESCAPE = /%(?:2[346bcf]|3[abdf]|40)/iu;
 
 /** One result row, keyed by column name, with values as pg's type parsers produce them. */
 export type Row = Record<string, unknown>;
@@ -255,19 +253,35 @@ const POOL_MAX = 5;
  */
 const CONNECT_TIMEOUT_MS = 10_000;
 
-/**
- * The database a postgres URL names, when its path holds an escape pg would leave encoded (pg decodes the path with
- * `decodeURI`). Undefined otherwise, and for a path that cannot be decoded.
- */
-function reservedDatabaseName({ protocol, pathname }: URL): string | undefined {
-  if ((protocol !== 'postgres:' && protocol !== 'postgresql:') || !RESERVED_ESCAPE.test(pathname)) {
+/** The database a postgres URL names, decoded in full; undefined when it names none or its path cannot be decoded. */
+function databaseName({ protocol, pathname }: URL): string | undefined {
+  if (protocol !== 'postgres:' && protocol !== 'postgresql:') {
     return undefined;
   }
   try {
-    return decodeURIComponent(pathname.slice(1));
+    return decodeURIComponent(pathname.slice(1)) || undefined;
   } catch {
     return undefined;
   }
+}
+
+/**
+ * A pg client class that connects to the database `name`. pg decodes the name in a connection string with `decodeURI`,
+ * which leaves `%2F`, `%3F`, `%23` and the other reserved escapes, and ignores a `database` option beside the string.
+ * So pg parses the string, and the name is set afterwards.
+ */
+function clientOfDatabase(name: string): new (config?: pg.ClientConfig) => pg.Client {
+  return class extends pg.Client {
+    constructor(config?: pg.ClientConfig) {
+      super(config);
+      // The startup message takes the name from `connectionParameters`, which is missing from @types/pg.
+      if (!('connectionParameters' in this && isJsonObject(this.connectionParameters))) {
+        throw new Error('pg has no connectionParameters to set the database name on');
+      }
+      Object.assign(this.connectionParameters, { database: name });
+      this.database = name;
+    }
+  };
 }
 
 /**
@@ -275,22 +289,18 @@ function reservedDatabaseName({ protocol, pathname }: URL): string | undefined {
  * lets config.application_name beat PGAPPNAME, so the default is set only when neither the URI nor PGAPPNAME has one.
  */
 export function poolConfig(connectionString: string, env: NodeJS.ProcessEnv = process.env): pg.PoolConfig {
-  let uriHasApplicationName = false;
-  let database: string | undefined;
-  try {
-    const url = new URL(connectionString);
-    uriHasApplicationName = url.searchParams.has('application_name');
-    database = reservedDatabaseName(url);
-  } catch {
-    // Not a URL; pg parses it its own way and any application_name in it still overrides ours.
-  }
-  const limits = { max: POOL_MAX, connectionTimeoutMillis: CONNECT_TIMEOUT_MS, types: customTypes };
-  const defaults = uriHasApplicationName || env.PGAPPNAME ? {} : { application_name: APPLICATION_NAME };
-  if (database === undefined) {
-    return { connectionString, ...limits, ...defaults };
-  }
-  // pg lets a connection string override the `database` field, so the string is parsed here and left out.
-  return { ...defaults, ...parseIntoClientConfig(connectionString), ...limits, database };
+  // Like pg, this accepts an empty host after credentials, which URL refuses. Any other string that is no URL is left
+  // to pg, and an application_name in it still overrides ours.
+  const url = URL.parse(connectionString) ?? URL.parse(connectionString.replace('@/', '@localhost/'));
+  const database = url && databaseName(url);
+  return {
+    connectionString,
+    max: POOL_MAX,
+    connectionTimeoutMillis: CONNECT_TIMEOUT_MS,
+    types: customTypes,
+    ...(url?.searchParams.has('application_name') || env.PGAPPNAME ? {} : { application_name: APPLICATION_NAME }),
+    ...(database && { Client: clientOfDatabase(database) }),
+  };
 }
 
 /** What a CancelRequest needs from a connection: where its backend is, its key, and how the connection was encrypted. */

@@ -576,6 +576,43 @@ test('poolConfig keeps an application_name given by PGAPPNAME', () => {
   expect(poolConfig('postgresql://user:pass@localhost/db', { PGAPPNAME: 'mine' }).application_name).toBeUndefined();
 });
 
+/** The client a pool with the config for `uri` would connect. */
+function clientFor(uri: string) {
+  const config = poolConfig(uri, {});
+  const Client: new (config: pg.PoolConfig) => object = config.Client ?? pg.Client;
+  return new Client(config);
+}
+
+test.each([
+  ...['a/b', 'a?b', 'a#b', 'a$b', 'a&b', 'a+b', 'a,b', 'a;b', 'a:b', 'a=b', 'a@b', 'a%2Fb', 'a%b', 'a b', 'é/x'].map(
+    (name) => [`postgresql://user:pass@localhost/${encodeURIComponent(name)}`, name]
+  ),
+  ['postgresql://user:pass@localhost/a%2fb', 'a/b'],
+  ['postgresql://user:pass@/a%2Fb?host=/var/run/postgresql', 'a/b'],
+  // pg accepts any scheme.
+  ['pg://user:pass@localhost/a%2Fb', 'a/b'],
+])('a pool for %s connects to the database %s', (uri, name) => {
+  expect(clientFor(uri)).toMatchObject({ database: name, connectionParameters: { database: name } });
+});
+
+test('a pool for a database name with a reserved character keeps the rest of the URI', () => {
+  const uri = (database: string) => `postgresql://someone:pass@db.example:6543/${database}?ssl=no-verify&log=1`;
+  const { ssl } = new pg.Client(uri('plain'));
+
+  const config = poolConfig(uri('a%2Fb'), {});
+
+  expect(clientFor(uri('a%2Fb'))).toMatchObject({ host: 'db.example', port: 6543, user: 'someone', ssl });
+  // A URI parameter is no pool option.
+  expect(config).not.toHaveProperty('log');
+});
+
+test.each([
+  ['postgresql://user:pass@localhost/a%2F%zz', 'a%2F%zz'],
+  ['socket:/var/run/pg%40x?db=app', 'app'],
+])('a pool for %s connects to the database pg reads from it', (uri, name) => {
+  expect(clientFor(uri)).toHaveProperty('database', name);
+});
+
 test('a 57014 on a later statement is judged by that statement alone, not by the time since the body began', async () => {
   let now = 0;
   const { driver } = driverFor(({ text }) => {

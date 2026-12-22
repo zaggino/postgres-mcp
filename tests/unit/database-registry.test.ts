@@ -419,18 +419,31 @@ test('a driver that cannot be created for discovery is reported on its server, m
   expect(servers?.[0]?.error).not.toContain('secret');
 });
 
-test('a discovered name with a reserved URL character is an error, not a connection to another database', async () => {
-  const { urls, poolFactory } = setup(datnames(['a/b', 'ok']));
+test('a discovered name with a reserved URL character is usable and opens its escaped URL', async () => {
+  const { urls, poolFactory } = setup(datnames(['a/b?c#d']));
+  const reg = registry({ poolFactory, servers: [source()] });
+
+  const { servers } = await reg.list();
+  await reg.use('a/b?c#d', query);
+
+  expect(servers?.[0]?.databases).toEqual(['a/b?c#d']);
+  expect(urls).toContain('postgresql://u:p@h:5432/a%2Fb%3Fc%23d');
+});
+
+test('discovered databases named "." and ".." are errors and get no pool', async () => {
+  const { urls, poolFactory } = setup(datnames(['.', '..']));
   const reg = registry({ poolFactory, servers: [source()] });
 
   const { servers } = await reg.list();
 
+  const error = expect.stringContaining('cannot be used') as unknown;
   expect(servers?.[0]?.databases).toEqual([
-    { database: 'a/b', state: 'error', error: expect.stringContaining('cannot be used') as unknown },
-    'ok',
+    { database: '.', state: 'error', error },
+    { database: '..', state: 'error', error },
   ]);
-  await expect(reg.use('a/b', query)).rejects.toThrow('Database "a/b" cannot be used');
-  expect(urls.filter((url) => !url.endsWith('/postgres'))).toEqual([]);
+  await expect(reg.use('.', query)).rejects.toThrow('Database "." cannot be used');
+  await expect(reg.use('..', query)).rejects.toThrow('Database ".." cannot be used');
+  expect(urls).toEqual(['postgresql://u:p@h:5432/postgres']);
 });
 
 test('an unknown name names the servers whose discovery failed', async () => {

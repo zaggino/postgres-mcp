@@ -1,6 +1,6 @@
 import { isJsonObject } from '../json.ts';
 import type { AstNode } from './pg-ast.ts';
-import { namedExpression } from './query-scope.ts';
+import { namedExpressions } from './query-scope.ts';
 
 /** `location`, and the bounds of a list, which say where a node is written rather than what it is. */
 const LOCATION_FIELD = /location$|list_(?:start|end)$/u;
@@ -39,26 +39,16 @@ class Fingerprints {
   }
 }
 
-/** Adds the locations of the parameters of a parse tree to `found`, in the order of its fields. */
-function parameterLocations(tree: unknown, found: number[]): number[] {
-  if (Array.isArray(tree)) {
-    for (const item of tree) {
-      parameterLocations(item, found);
-    }
-  } else if (isJsonObject(tree)) {
-    for (const [key, value] of Object.entries(tree)) {
-      if (key === 'ParamRef' && isJsonObject(value)) {
-        found.push(Number(value.location));
-      } else {
-        parameterLocations(value, found);
-      }
+/** Adds the locations of the parameters under `node` to `found`, in the order of its fields. */
+function parameterLocations(node: AstNode, found: number[] = []): number[] {
+  if (node.is('ParamRef')) {
+    found.push(node.number('location') ?? 0);
+  } else {
+    for (const child of node.children()) {
+      parameterLocations(child, found);
     }
   }
   return found;
-}
-
-function holdsParameter(node: AstNode): boolean {
-  return node.is('ParamRef') || node.children().some(holdsParameter);
 }
 
 function isParameter(node: AstNode | undefined): boolean {
@@ -78,19 +68,26 @@ function groupingItems(items: readonly AstNode[]): AstNode[] {
 
 /** A parameter on its own takes its type from no expression, and it would equal every other parameter. */
 function isKey(node: AstNode): boolean {
-  return !isParameter(node) && holdsParameter(node);
+  return !isParameter(node) && parameterLocations(node).length > 0;
 }
 
-/** The expressions of a SelectStmt that Postgres matches against its other expressions. */
+function sortedExpressions(sorts: readonly AstNode[]): AstNode[] {
+  return sorts.flatMap((sort) => sort.node('node') ?? []);
+}
+
+/** The expressions of a SelectStmt that Postgres matches against its other expressions, each once. */
 function keysOf(select: AstNode): AstNode[] {
-  const targets = select.nodes('targetList');
   const sorted = select.fields.distinctClause === undefined ? [] : select.nodes('sortClause');
   const items = [
     ...groupingItems(select.nodes('groupClause')),
     ...select.nodes('distinctClause'),
-    ...sorted.flatMap((sort) => sort.node('node') ?? []),
+    ...sortedExpressions(sorted),
   ];
-  return items.map((item) => namedExpression(targets, item)).filter(isKey);
+  // GROUP BY prefers an input column to an output column of that name. Reading the output column first there only links
+  // more expressions that are equal anyway.
+  const named = items.map(namedExpressions(select.nodes('targetList')));
+  // Many items can name one expression, and scanning it for each would take the product of their numbers.
+  return [...new Map(named.map((node) => [node.fields, node])).values()].filter(isKey);
 }
 
 /** The nodes of the clauses of a SelectStmt that can repeat a key, without those of the queries inside them. */
@@ -122,14 +119,14 @@ function expressionsOf(select: AstNode): AstNode[] {
  * From the location of a parameter to the location of its first copy, for the parameters of the expressions a query
  * level repeats in GROUP BY, DISTINCT ON, or the ORDER BY of a DISTINCT, and of the arguments an aggregate with
  * DISTINCT repeats in its ORDER BY. Postgres compares such expressions by parameter number, so the copies need one
- * number. The first copy maps to itself, and a parameter with no copy is absent.
+ * number. A parameter that is a first copy, or that has no copy, is absent.
  */
 export function repeatedParameters(stmt: AstNode): ReadonlyMap<number, number> {
   const fingerprints = new Fingerprints();
   const earlier = new Map<number, number>();
   const first = (location: number): number => {
     const before = earlier.get(location);
-    if (before === undefined || before === location) {
+    if (before === undefined) {
       return location;
     }
     const found = first(before);
@@ -137,10 +134,9 @@ export function repeatedParameters(stmt: AstNode): ReadonlyMap<number, number> {
     return found;
   };
   const link = (one: number, other: number): void => {
-    const [low, high] = [first(one), first(other)].toSorted((a, b) => a - b);
-    if (one !== other && low !== undefined && high !== undefined) {
-      earlier.set(low, low);
-      earlier.set(high, low);
+    const roots = [first(one), first(other)] as const;
+    if (roots[0] !== roots[1]) {
+      earlier.set(Math.max(...roots), Math.min(...roots));
     }
   };
   /** Links the parameters of each key with those of the other keys and the expressions equal to it. */
@@ -148,7 +144,7 @@ export function repeatedParameters(stmt: AstNode): ReadonlyMap<number, number> {
     const copies = Map.groupBy(expressions, (expression) => fingerprints.of(expression));
     for (const [fingerprint, equalKeys] of Map.groupBy(keys, (key) => fingerprints.of(key))) {
       const [one, ...others] = [...equalKeys, ...(copies.get(fingerprint) ?? [])].map((node) =>
-        parameterLocations(node.fields, [])
+        parameterLocations(node)
       );
       for (const other of others) {
         for (const [index, location] of other.entries()) {
@@ -165,8 +161,7 @@ export function repeatedParameters(stmt: AstNode): ReadonlyMap<number, number> {
       }
     } else if (node.is('FuncCall') && node.fields.agg_distinct === true) {
       // An integer or a name in the ORDER BY of an aggregate is no position or output name.
-      const sorted = node.nodes('agg_order').flatMap((sort) => sort.node('node') ?? []);
-      linkCopies(sorted.filter(isKey), node.nodes('args'));
+      linkCopies(sortedExpressions(node.nodes('agg_order')).filter(isKey), node.nodes('args'));
     }
     for (const child of node.children()) {
       visit(child);

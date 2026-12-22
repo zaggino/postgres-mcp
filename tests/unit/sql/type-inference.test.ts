@@ -97,6 +97,11 @@ test.each([
     'SELECT * FROM (SELECT to_char(a, $1) FROM t GROUP BY to_char(a, $1)) AS s',
   ],
   [
+    'an expression of a subquery keeps its own number beside an equal one that the outer query groups by',
+    'SELECT a + $1 FROM t GROUP BY 1 HAVING EXISTS (SELECT 1 FROM u WHERE a + $2 > 0)',
+    'SELECT a + $1 FROM t GROUP BY 1 HAVING EXISTS (SELECT 1 FROM u WHERE a + $2 > 0)',
+  ],
+  [
     'a copy in a named window shares the number',
     'SELECT to_char(a, $1), count(*) OVER w FROM t GROUP BY 1 WINDOW w AS (ORDER BY to_char(a, $2))',
     'SELECT to_char(a, $1), count(*) OVER w FROM t GROUP BY 1 WINDOW w AS (ORDER BY to_char(a, $1))',
@@ -179,6 +184,15 @@ test('a query with 2000 repeated expressions is bound instead of blocking the se
 
   await expect(bindParams(executor).replaceParameters(sql)).resolves.toBe(
     sql.replaceAll(/\$\d+/gu, `'1'::"pg_catalog"."int4"`)
+  );
+});
+
+test.each([
+  ['one wide expression', `SELECT ARRAY[${'a, '.repeat(6000)}lower($1)] FROM t GROUP BY 1${', 1'.repeat(6000)}`],
+  ['the last of many columns', `SELECT ${'a, '.repeat(9000)}lower($1) FROM t GROUP BY 9001${', 9001'.repeat(9000)}`],
+])('a GROUP BY that names %s thousands of times is bound instead of blocking the server', async (_what, sql) => {
+  await expect(bindParams(refusingExecutor(/(?!)/u)).replaceParameters(sql)).resolves.toBe(
+    sql.replace('$1', `'1'::"pg_catalog"."int4"`)
   );
 });
 

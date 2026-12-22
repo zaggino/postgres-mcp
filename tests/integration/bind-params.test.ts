@@ -1,12 +1,11 @@
 import { afterAll, beforeAll, expect, test } from 'vitest';
 
 import { errorMessage } from '../../src/errors.ts';
-import { SqlBindParams } from '../../src/sql/bind-params.ts';
-import { CatalogColumns } from '../../src/sql/catalog-columns.ts';
 import type { SqlExecutor } from '../../src/sql/safe-sql.ts';
 import { queryRows } from '../../src/sql/safe-sql.ts';
 import { SqlDriver } from '../../src/sql/sql-driver.ts';
 import { describeWithPostgres } from '../support/postgres.ts';
+import { bindParams } from '../support/profile-rows.ts';
 import { restrictedDriver } from '../support/restricted.ts';
 
 /** A name usable in an identifier, and the SQL of the type. */
@@ -181,7 +180,7 @@ function unrestrictedPositions(): Position[] {
 }
 
 async function explainFailures(mode: string, driver: SqlExecutor, positions: readonly Position[]): Promise<string[]> {
-  const bind = new SqlBindParams(driver, new CatalogColumns(driver));
+  const bind = bindParams(driver);
   const failures: string[] = [];
   for (const { label, query } of positions) {
     try {

@@ -10,7 +10,7 @@ import { isRefusal } from './sql-driver.ts';
 const MAX_ATTEMPTS = 20;
 
 /** Occurrences asked for under one number. */
-export type Unit = readonly Occurrence[];
+type Unit = readonly Occurrence[];
 
 type Outcome = { readonly oids: readonly number[] } | { readonly refusal: string };
 
@@ -94,7 +94,7 @@ export async function inferTypes(
   };
 
   let limitReached = false;
-  if (!(await ask(units, ({ value }) => value)) && units.length > 1) {
+  if (!(await ask(units, () => 'NULL')) && units.length > 1) {
     const standIn = await findStandIn();
     if (standIn) {
       // Breadth first, so the attempts go to the large groups before the small ones.

@@ -4,7 +4,7 @@ import type { ParameterUse } from './parameter-uses.ts';
 import { parameterUse, ParameterUses } from './parameter-uses.ts';
 import type { AstNode } from './pg-ast.ts';
 import type { Level } from './query-scope.ts';
-import { isCteReference, levelsOf, namedExpression, referenceAt, withScope } from './query-scope.ts';
+import { isCteReference, levelsOf, namedExpressions, referenceAt, withScope } from './query-scope.ts';
 
 /**
  * What a statement does with a column, strongest first. `equality`: a WHERE, JOIN or HAVING condition compares it for
@@ -179,14 +179,14 @@ class ColumnWalk {
       }
     }
     this.walkAll(select.nodes('groupClause'), level, 'used');
-    const distinct = select.nodes('distinctClause').map((item) => namedExpression(targets, item));
-    this.walkAll(distinct, level, 'used');
+    const named = namedExpressions(targets);
+    this.walkAll(select.nodes('distinctClause').map(named), level, 'used');
     this.walkAll(select.nodes('windowClause'), level, 'used');
     this.walkAll([select.node('havingClause')], level, 'filter');
     for (const sortItem of select.nodes('sortClause')) {
       this.parameters.claim(sortItem, level);
       const sorted = sortItem.node('node');
-      this.walkAll([sorted && namedExpression(targets, sorted)], level, 'sort');
+      this.walkAll([sorted && named(sorted)], level, 'sort');
     }
 
     const nested = [...select.nodes('valuesLists'), select.node('limitOffset'), select.node('limitCount')];

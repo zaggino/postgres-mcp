@@ -299,15 +299,12 @@ function isStar(value: AstNode | undefined): boolean {
 }
 
 /**
- * The expression of the select-list entry at a 1-based `index`. Undefined when there is none, or when a star comes
- * at or before it: a star stands for as many columns as its tables have, which only the catalog knows.
+ * The select-list entries whose position is known: those before the first star, which stands for as many columns as its
+ * tables have, and only the catalog knows how many.
  */
-export function targetAt(targets: readonly AstNode[], index: number | undefined): AstNode | undefined {
-  if (index === undefined) {
-    return undefined;
-  }
-  const upTo = targets.slice(0, index).map((target) => target.node('val'));
-  return upTo.length === index && !upTo.some(isStar) ? upTo.at(-1) : undefined;
+function placedTargets(targets: readonly AstNode[]): readonly AstNode[] {
+  const star = targets.findIndex((target) => isStar(target.node('val')));
+  return star === -1 ? targets : targets.slice(0, star);
 }
 
 /** The name a ColumnRef gives when it is a single name, as a target-list alias in ORDER BY would be. */
@@ -323,13 +320,20 @@ function position(node: AstNode): number | undefined {
 }
 
 /**
- * The expression an ORDER BY or DISTINCT ON item names: a single name is read as the output column of that name first,
- * and an integer as the output column at that position. Any other item is its own expression.
+ * Gives the expression an ORDER BY or DISTINCT ON item names: a single name is read as the output column of that name
+ * first, and an integer as the output column at that position. Any other item is its own expression. The select list is
+ * read once, however many items are asked about.
  */
-export function namedExpression(targets: readonly AstNode[], item: AstNode): AstNode {
-  const name = singleName(item);
-  const named = name === undefined ? undefined : targets.find((target) => target.string('name') === name);
-  return named?.node('val') ?? targetAt(targets, position(item)) ?? item;
+export function namedExpressions(targets: readonly AstNode[]): (item: AstNode) => AstNode {
+  const placed = placedTargets(targets);
+  const byName = new Map(targets.map((target) => [target.string('name'), target]));
+  return (item) => {
+    const name = singleName(item);
+    const index = position(item);
+    const named = name === undefined ? undefined : byName.get(name);
+    const target = named ?? (index === undefined ? undefined : placed[index - 1]);
+    return target?.node('val') ?? item;
+  };
 }
 
 /**
@@ -374,7 +378,7 @@ function followed({ select, level, columns }: Derived, name: string, trail: Trai
   const targets = arm.nodes('targetList');
   const renamed = columns.indexOf(name);
   if (renamed !== -1) {
-    return behind(targetAt(targets, renamed + 1));
+    return behind(placedTargets(targets)[renamed]?.node('val'));
   }
   const named = targets.slice(columns.length).find((target) => {
     const value = target.node('val');

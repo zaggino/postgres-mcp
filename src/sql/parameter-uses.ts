@@ -94,6 +94,8 @@ export interface ParameterUse {
   readonly cast?: SqlType;
   /** Set when the innermost cast around the parameter is the typed-literal form (`interval $1`). */
   readonly typedLiteral?: boolean;
+  /** Set on an operand of `+` or `-` whose other operand is a parameter without a cast. */
+  readonly besideParameter?: boolean;
 }
 
 /** The parameter an operand is. */
@@ -115,6 +117,7 @@ interface Side {
 interface FoundParameter extends Operand {
   readonly use: ParameterUseKind;
   readonly column: ComparedColumn | undefined;
+  readonly besideParameter?: boolean;
 }
 
 const COMPARISON_USES: ReadonlyMap<string, ParameterUseKind> = new Map([
@@ -563,7 +566,13 @@ export class ParameterUses {
     }
     // A column cast to a string still gives its values, written as text.
     const column = columnIn(other) ?? columnIn(uncastString(other));
-    this.add(parameter, operand, column && this.comparedColumn(column, level), typeOf(other));
+    const neighbour = operand.use === 'shift' ? parameterIn(other) : undefined;
+    this.add(
+      parameter,
+      { ...operand, besideParameter: neighbour !== undefined && neighbour.cast === undefined },
+      column && this.comparedColumn(column, level),
+      typeOf(other)
+    );
   }
 
   private comparedColumn(column: AstNode, level: Level): ComparedColumn | undefined {
@@ -585,7 +594,7 @@ export class ParameterUses {
    */
   private add(
     parameter: Operand | undefined,
-    { use, elementCast }: Pick<Side, 'use' | 'elementCast'>,
+    { use, elementCast, besideParameter }: Pick<Side, 'use' | 'elementCast'> & Pick<FoundParameter, 'besideParameter'>,
     compared: ComparedColumn | undefined,
     cast: ParameterUse['cast']
   ): void {
@@ -598,6 +607,7 @@ export class ParameterUses {
       ...(parameter.typedLiteral && { typedLiteral: true }),
       use,
       column: compared,
+      ...(besideParameter && { besideParameter }),
     });
   }
 }
@@ -621,7 +631,7 @@ function placedColumn(
 
 /** A found parameter as reported, its column carrying the table it is placed in. */
 export function parameterUse(
-  { location, use, column, cast, typedLiteral }: FoundParameter,
+  { location, use, column, cast, typedLiteral, besideParameter }: FoundParameter,
   owners: ReadonlyMap<ColumnReference, readonly string[]>
 ): ParameterUse {
   const placed = column && placedColumn(column, owners);
@@ -633,5 +643,6 @@ export function parameterUse(
     ...(placed && { column: placed }),
     ...(type && { cast: type }),
     ...(typedLiteral && { typedLiteral }),
+    ...(besideParameter && { besideParameter }),
   };
 }

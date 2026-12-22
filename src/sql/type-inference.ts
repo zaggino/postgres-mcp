@@ -19,6 +19,19 @@ function isAddend({ parameter }: Occurrence): boolean {
   return parameter.use === 'shift' || parameter.use === 'distance';
 }
 
+/**
+ * Writes an addend beside another parameter as its value, any other addend as `addend` and the rest as NULL. Such a pair
+ * takes no NULL, which Postgres finds ambiguous, while another addend of the query may take no number.
+ */
+function keepingPairs(addend: string): Replacement {
+  return (occurrence) => {
+    if (occurrence.parameter.besideParameter) {
+      return occurrence.value;
+    }
+    return isAddend(occurrence) ? addend : 'NULL';
+  };
+}
+
 function halves(units: readonly Unit[]): Unit[][] {
   const middle = Math.ceil(units.length / 2);
   return [units.slice(0, middle), units.slice(middle)];
@@ -81,8 +94,12 @@ export async function inferTypes(
 
   /** A way to write the unasked occurrences with which Postgres accepts the statement. */
   const findStandIn = async (): Promise<Replacement | undefined> => {
-    const standIns: Replacement[] = [() => 'NULL'];
-    if (units.flat().some(isAddend)) {
+    const unasked = units.flat();
+    // With a pair, NULL everywhere is never accepted, and `keepingPairs('NULL')` covers the NULL for every other one.
+    const standIns: Replacement[] = unasked.some(({ parameter }) => parameter.besideParameter)
+      ? [keepingPairs('NULL'), keepingPairs("'1 day'::interval")]
+      : [() => 'NULL'];
+    if (unasked.some(isAddend)) {
       standIns.push(
         (occurrence) => (isAddend(occurrence) ? occurrence.value : 'NULL'),
         // A NULL leaves `date + NULL` ambiguous and a guessed number cannot be added to an interval.

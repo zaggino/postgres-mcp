@@ -66,7 +66,12 @@ interface Position {
   readonly query: string;
   /** Whether Postgres infers a type for each parameter, so that no value is guessed. */
   readonly inferred?: boolean;
+  /** Set when no value is to be guessed, where some parameters take their values from a column instead. */
+  readonly unguessed?: boolean;
 }
+
+/** A guessed number as bound, bare or quoted and without a cast; `44` inside a column's value does not count. */
+const GUESSED_NUMBER = /(?<![\d{-])'?44'?(?![\d}:'-])/u;
 
 /** Conditions with a parameter that Postgres cannot type by itself; `?` marks a parameter. */
 const UNTYPEABLE: readonly string[] = [
@@ -92,8 +97,27 @@ const TYPEABLE: readonly string[] = [
   `${equalsColumn('date')} AND ${equalsColumn('uuid')}`,
 ];
 
-/** Its stand-in has to be a NULL or a number, and `INTERVAL_ADDEND` takes no number: nothing suits both. */
-const NUMBER_ADDEND = '? + ? > 0';
+/** Addends whose stand-ins differ: a number, a NULL or an interval suits some of them only. */
+const ADDENDS: readonly string[] = [
+  '? + ? > 0',
+  '? - ? > 0',
+  "max(day) + ? > '2020-01-01'",
+  INTERVAL_ADDEND,
+  `count(*) > (SELECT count(*) FROM (SELECT count(*) OVER (ORDER BY age(created) RANGE BETWEEN ? PRECEDING AND CURRENT ROW)
+    FROM bind_shapes) AS totals)`,
+];
+
+/** Pairs and triples of `ADDENDS`, without those that hold both pairs of parameters, which take the same stand-ins. */
+function addendGroups(): string[][] {
+  const groups = ADDENDS.reduce<string[][]>(
+    (subsets, addend) => subsets.flatMap((subset) => [subset, [...subset, addend]]),
+    [[]]
+  );
+  return groups.filter(
+    (group) =>
+      (group.length === 2 || group.length === 3) && !(group.includes('? + ? > 0') && group.includes('? - ? > 0'))
+  );
+}
 
 function numbered(condition: string): string {
   let count = 0;
@@ -103,13 +127,23 @@ function numbered(condition: string): string {
   });
 }
 
+function beside(part: string, companion: string): Position {
+  return {
+    label: `${part} beside ${companion}`,
+    query: `SELECT count(*) FROM bind_shapes HAVING ${numbered(`${part} AND ${companion}`)}`,
+  };
+}
+
 function mixedPositions(): Position[] {
-  return UNTYPEABLE.flatMap((part) =>
-    TYPEABLE.filter((companion) => companion !== INTERVAL_ADDEND || part !== NUMBER_ADDEND).map((companion) => ({
-      label: `${part} beside ${companion}`,
-      query: `SELECT count(*) FROM bind_shapes HAVING ${numbered(`${part} AND ${companion}`)}`,
+  const single = UNTYPEABLE.flatMap((part) => TYPEABLE.map((companion) => beside(part, companion)));
+  const addends = addendGroups().flatMap((group) =>
+    TYPEABLE.map((companion) => ({
+      ...beside(group.join(' AND '), companion),
+      // Postgres cannot type the parameter added to `max(day)`.
+      unguessed: group.every((addend) => !addend.startsWith('max(day)')),
     }))
   );
+  return [...single, ...addends];
 }
 
 /** Writes an expression with `schema` before its functions and `table` before its columns. */
@@ -243,12 +277,15 @@ function unrestrictedPositions(): Position[] {
 async function explainFailures(mode: string, driver: SqlExecutor, positions: readonly Position[]): Promise<string[]> {
   const bind = bindParams(driver);
   const failures: string[] = [];
-  for (const { label, query, inferred } of positions) {
+  for (const { label, query, inferred, unguessed } of positions) {
     try {
       const bound = await bind.replaceParameters(query);
       await queryRows(driver, `EXPLAIN ${bound}`);
       // Two copies with guessed values pass EXPLAIN, because the guesses are equal.
-      if (inferred && bound.split('::"pg_catalog".').length !== query.split('$').length) {
+      if (
+        (inferred && bound.split('::"pg_catalog".').length !== query.split('$').length) ||
+        (unguessed && GUESSED_NUMBER.test(bound))
+      ) {
         failures.push(`${mode} ${label}: guessed a value in ${bound}`);
       }
     } catch (error) {

@@ -154,6 +154,27 @@ test('a parameter without a type leaves the others their inferred types', async 
   ).resolves.toBe(`SELECT round(1.5, '1'::"pg_catalog"."int4"), count('44'), round(2.5, '1'::"pg_catalog"."int4")`);
 });
 
+// The pair takes numbers only, `age() + ?` takes no number, `max(day) + ?` no NULL and `max(n) + ?` no interval.
+test.each([
+  ['a numeric', 'max(n)', /max\(n\) \+ '1 day'/u],
+  ['a date', 'max(day)', /max\(day\) \+ NULL/u],
+])(
+  'a pair of parameters beside an interval addend and %s addend leaves those their types',
+  async (_what, max, refused) => {
+    const pair = /(?:\$\d+|NULL|'1 day'::interval) \+ (?:\$\d+|NULL|'1 day'::interval) > 0/u;
+    const interval = /created\)\) \+ 44/u;
+    const executor = refusingExecutor(new RegExp([pair, interval, refused].map(({ source }) => source).join('|'), 'u'));
+
+    await expect(
+      bindParams(executor).replaceParameters(
+        `SELECT count(*) FROM t HAVING $1 + $2 > 0 AND age(max(created)) + $3 > '1 day'::interval AND ${max} + $4 > 0`
+      )
+    ).resolves.toContain(
+      `age(max(created)) + '1'::"pg_catalog"."int4" > '1 day'::interval AND ${max} + '1'::"pg_catalog"."int4" > 0`
+    );
+  }
+);
+
 test('a statement refused with no parameters left is not asked about again', async () => {
   const executor = refusingExecutor(/./u);
 

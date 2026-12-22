@@ -282,7 +282,8 @@ export abstract class IndexTuningBase {
         continue;
       }
       const stmt = AstNode.from(stmts[0]?.stmt);
-      if (!(stmt && this.isAnalyzableStmt(stmt))) {
+      // Several statements are kept whatever the first one is: explaining them fails, which reports the query as skipped.
+      if (!stmt || (stmts.length === 1 && !this.isAnalyzableStmt(stmt))) {
         continue;
       }
 

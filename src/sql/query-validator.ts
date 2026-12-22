@@ -41,15 +41,20 @@ function itemNode(item: AstValue | undefined): AstNode | undefined {
   return item?.kind === 'node' ? item.node : undefined;
 }
 
+/** The text of a list item that is a String node, or undefined. */
+function stringItem(item: AstValue): string | undefined {
+  const part = itemNode(item);
+  return part?.is('String') ? part.string('sval') : undefined;
+}
+
 /**
  * The parts of a function or operator name (a list of String nodes), exactly as the parser produced them: it has
  * already folded unquoted identifiers, so a quoted part such as `"LOWER"` or `"pg_catalog.lower"` stays distinct.
- * Reads every item, because `AstNode.strings` would drop a part that is not a String and let the rest of the name pass.
+ * Takes the items, because `AstNode.strings` would drop a part that is not a String and let the rest of the name pass.
  */
-function nameParts(node: AstNode, field: string, what: string): string[] {
-  return node.items(field).map((item) => {
-    const part = itemNode(item);
-    const text = part?.is('String') ? part.string('sval') : undefined;
+function nameParts(name: readonly AstValue[], what: string): string[] {
+  return name.map((item) => {
+    const text = stringItem(item);
     if (text === undefined) {
       throw new Error(`${what} name part is not a string`);
     }
@@ -59,11 +64,7 @@ function nameParts(node: AstNode, field: string, what: string): string[] {
 
 /** The text of each String node in a list, skipping the others (`A_Star`, subscripts). */
 function stringParts(items: readonly AstValue[]): string[] {
-  return items.flatMap((item) => {
-    const part = itemNode(item);
-    const text = part?.is('String') ? part.string('sval') : undefined;
-    return text === undefined ? [] : [text];
-  });
+  return items.map(stringItem).filter((text) => text !== undefined);
 }
 
 /** The bare name of an unqualified or `pg_catalog`-qualified name, and whether it was unqualified; else undefined. */
@@ -80,11 +81,10 @@ function catalogName(parts: readonly string[]): { name: string; unqualified: boo
 
 /** A name only `pg_catalog` may qualify, resolved, with its text as written; throws `<what> a.b is not allowed` otherwise. */
 function requireCatalogName(
-  node: AstNode,
-  field: string,
+  name: readonly AstValue[],
   what: string
 ): { name: string; unqualified: boolean; text: string } {
-  const parts = nameParts(node, field, what);
+  const parts = nameParts(name, what);
   const text = parts.join('.');
   const resolved = catalogName(parts);
   if (!resolved) {
@@ -111,11 +111,8 @@ function constantStringArgument(arg: AstNode | undefined): string | undefined {
 }
 
 function checkExplain(explain: AstNode): void {
-  for (const item of explain.items('options')) {
-    const option = itemNode(item);
-    if (option?.is('DefElem') && option.string('defname') === 'analyze') {
-      throw new Error('EXPLAIN ANALYZE is not supported');
-    }
+  if (explain.nodes('options').some((option) => option.is('DefElem') && option.string('defname') === 'analyze')) {
+    throw new Error('EXPLAIN ANALYZE is not supported');
   }
 }
 
@@ -183,7 +180,7 @@ export class QueryValidator {
   }
 
   #checkFunctionCall(call: AstNode): void {
-    const resolved = requireCatalogName(call, 'funcname', 'Function');
+    const resolved = requireCatalogName(call.items('funcname'), 'Function');
     if (!ALLOWED_FUNCTIONS.has(resolved.name)) {
       throw new Error(`Function ${resolved.text} is not allowed`);
     }
@@ -197,11 +194,11 @@ export class QueryValidator {
    * Only `pg_catalog` may qualify an operator, since the allowlists know functions by name and say nothing about
    * operators; an unqualified name is recorded so the call can be refused when a schema on the search path shadows it.
    */
-  #checkOperatorName(node: AstNode, field: string): void {
-    if (node.items(field).length === 0) {
+  #checkOperatorName(name: readonly AstValue[]): void {
+    if (name.length === 0) {
       return;
     }
-    const resolved = requireCatalogName(node, field, 'Operator');
+    const resolved = requireCatalogName(name, 'Operator');
     if (resolved.unqualified) {
       this.#operators.add(resolved.name);
     }
@@ -246,12 +243,12 @@ export class QueryValidator {
    * can target. Domain CHECKs are checked whatever the SQL names.
    */
   #checkTypeName(typeName: AstNode): void {
-    this.#types.add(requireCatalogName(typeName, 'names', 'Type').name);
+    this.#types.add(requireCatalogName(typeName.items('names'), 'Type').name);
   }
 
   /** A TABLESAMPLE method resolves through the search path to a handler function, so it is checked as a function name. */
   #checkTableSampleMethod(sample: AstNode): void {
-    const resolved = requireCatalogName(sample, 'method', 'TABLESAMPLE method');
+    const resolved = requireCatalogName(sample.items('method'), 'TABLESAMPLE method');
     if (resolved.unqualified) {
       this.#functions.add(resolved.name);
     }
@@ -269,15 +266,15 @@ export class QueryValidator {
       }
       case 'A_Expr': {
         checkLikePattern(node);
-        this.#checkOperatorName(node, 'name');
+        this.#checkOperatorName(node.items('name'));
         break;
       }
       case 'SubLink': {
-        this.#checkOperatorName(node, 'operName');
+        this.#checkOperatorName(node.items('operName'));
         break;
       }
       case 'SortBy': {
-        this.#checkOperatorName(node, 'useOp');
+        this.#checkOperatorName(node.items('useOp'));
         break;
       }
       case 'FuncCall': {

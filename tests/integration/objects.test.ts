@@ -21,7 +21,7 @@ function toolJson(raw: unknown): unknown {
   return JSON.parse(item.text);
 }
 
-describeWithPostgres('object listings', ({ connectionString }) => {
+describeWithPostgres('object listings', ({ connectionString, major }) => {
   let admin: pg.Pool | undefined;
   let registry: DatabaseRegistry | undefined;
   let client: Client | undefined;
@@ -51,6 +51,11 @@ describeWithPostgres('object listings', ({ connectionString }) => {
       );
       CREATE TABLE inv.readable (id int);
       GRANT SELECT ON inv.readable TO ${ROLE};
+      CREATE TABLE inv.granted (id int);
+      GRANT ALL ON inv.granted TO ${ROLE};
+      CREATE TABLE inv.partial (id int, secret text, note text);
+      GRANT SELECT (id) ON inv.partial TO ${ROLE};
+      GRANT INSERT (note), UPDATE (note), REFERENCES (note) ON inv.partial TO ${ROLE};
       CREATE VIEW inv.v AS SELECT id FROM inv.hidden;
     `);
 
@@ -91,9 +96,24 @@ describeWithPostgres('object listings', ({ connectionString }) => {
   test('list_objects lists tables with the privileges the role holds on each', async () => {
     const tables = await call('list_objects', { schema_name: 'inv', object_type: 'table' });
 
+    const all = ['SELECT', 'INSERT', 'UPDATE', 'DELETE', 'TRUNCATE', 'REFERENCES', 'TRIGGER'];
     expect(tables).toEqual([
-      { schema: 'inv', name: 'hidden', type: 'BASE TABLE', privileges: [] },
-      { schema: 'inv', name: 'readable', type: 'BASE TABLE', privileges: ['SELECT'] },
+      {
+        schema: 'inv',
+        name: 'granted',
+        type: 'BASE TABLE',
+        privileges: major >= 17 ? [...all, 'MAINTAIN'] : all,
+        column_privileges: [],
+      },
+      { schema: 'inv', name: 'hidden', type: 'BASE TABLE', privileges: [], column_privileges: [] },
+      {
+        schema: 'inv',
+        name: 'partial',
+        type: 'BASE TABLE',
+        privileges: [],
+        column_privileges: ['SELECT', 'INSERT', 'UPDATE', 'REFERENCES'],
+      },
+      { schema: 'inv', name: 'readable', type: 'BASE TABLE', privileges: ['SELECT'], column_privileges: [] },
     ]);
   });
 
@@ -101,7 +121,7 @@ describeWithPostgres('object listings', ({ connectionString }) => {
     const views = await call('list_objects', { schema_name: 'inv', object_type: 'view' });
     const sequences = await call('list_objects', { schema_name: 'inv', object_type: 'sequence' });
 
-    expect(views).toEqual([{ schema: 'inv', name: 'v', type: 'VIEW', privileges: [] }]);
+    expect(views).toEqual([{ schema: 'inv', name: 'v', type: 'VIEW', privileges: [], column_privileges: [] }]);
     expect(sequences).toEqual([{ schema: 'inv', name: 'hidden_id_seq', data_type: 'integer', privileges: [] }]);
   });
 
@@ -144,8 +164,8 @@ describeWithPostgres('object listings', ({ connectionString }) => {
     });
 
     expect(readable).toEqual({
-      basic: { schema: 'inv', name: 'readable', type: 'table', privileges: ['SELECT'] },
-      columns: [{ column: 'id', data_type: 'integer', is_nullable: 'YES', default: null }],
+      basic: { schema: 'inv', name: 'readable', type: 'table', privileges: ['SELECT'], column_privileges: [] },
+      columns: [{ column: 'id', data_type: 'integer', is_nullable: 'YES', default: null, privileges: ['SELECT'] }],
       constraints: [],
       indexes: [],
     });
@@ -154,6 +174,23 @@ describeWithPostgres('object listings', ({ connectionString }) => {
       columns: [{ column: 'id', data_type: 'integer' }],
     });
     expect(tableAsView).toEqual({});
+  });
+
+  test('get_object_details shows what a role with column grants may do on each column', async () => {
+    const details = await call('get_object_details', {
+      schema_name: 'inv',
+      object_name: 'partial',
+      object_type: 'table',
+    });
+
+    expect(details).toMatchObject({
+      basic: { privileges: [], column_privileges: ['SELECT', 'INSERT', 'UPDATE', 'REFERENCES'] },
+      columns: [
+        { column: 'id', privileges: ['SELECT'] },
+        { column: 'secret', privileges: [] },
+        { column: 'note', privileges: ['INSERT', 'UPDATE', 'REFERENCES'] },
+      ],
+    });
   });
 
   test('get_object_details shows a sequence the role cannot access', async () => {

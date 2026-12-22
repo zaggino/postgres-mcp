@@ -7,7 +7,7 @@ import { log, logLine } from '../log.ts';
 import { SqlBindParams } from '../sql/bind-params.ts';
 import { CatalogColumns } from '../sql/catalog-columns.ts';
 import * as cell from '../sql/cells.ts';
-import { TableAliasVisitor } from '../sql/column-collector.ts';
+import { tablesRead } from '../sql/column-collector.ts';
 import { readPgStatStatements, requireHypopg } from '../sql/extension-utils.ts';
 import { IndexDefinition } from '../sql/index-definition.ts';
 import { AstNode, parseSql } from '../sql/pg-ast.ts';
@@ -128,7 +128,7 @@ export abstract class IndexTuningBase {
   sizeEstimateCache = new Map<string, number>();
   tableSizeCache = new Map<string, number>();
   explainPlansCache = new Map<string, Record<string, unknown>>();
-  readonly sqlBindParams: SqlBindParams;
+  private readonly sqlBindParams: SqlBindParams;
   /** The catalog's columns per table, shared by the column collectors of one analysis. */
   protected readonly catalogColumns: CatalogColumns;
 
@@ -324,11 +324,8 @@ export abstract class IndexTuningBase {
       return false;
     }
 
-    const visitor = new TableAliasVisitor();
-    visitor.visit(stmt);
-
     // Skip queries that only access system tables
-    return ![...visitor.tables].every((table) => table.startsWith('pg_') || table.startsWith('aurora_'));
+    return ![...tablesRead(stmt)].every((table) => table.startsWith('pg_') || table.startsWith('aurora_'));
   }
 
   /** Evaluate total cost with selective enabling and caching. */

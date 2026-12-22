@@ -1,8 +1,7 @@
 import type { CatalogTable } from '../sql/catalog-columns.ts';
-import { mergeColumns } from '../sql/catalog-columns.ts';
 import * as cell from '../sql/cells.ts';
-import type { ColumnUsage } from '../sql/column-collector.ts';
-import { collectColumns } from '../sql/column-collector.ts';
+import type { ColumnRole, TableColumns } from '../sql/column-collector.ts';
+import { collectColumns, compareRoles, strongerRole } from '../sql/column-collector.ts';
 import type { IndexDefinition } from '../sql/index-definition.ts';
 import { AstNode, loadParser, parseSqlSync } from '../sql/pg-ast.ts';
 import type { SqlExecutor } from '../sql/safe-sql.ts';
@@ -54,22 +53,32 @@ function* combinations<T>(items: readonly T[], size: number): Generator<T[]> {
   }
 }
 
-/** table -> {column -> number of queries using it} */
-function countColumnUsage(usages: readonly ColumnUsage[]): Map<string, Map<string, number>> {
-  const tableColumnsUsage = new Map<string, Map<string, number>>();
-  for (const { used } of usages) {
-    for (const [tbl, cols] of used) {
-      let usage = tableColumnsUsage.get(tbl);
-      if (!usage) {
-        usage = new Map();
-        tableColumnsUsage.set(tbl, usage);
+/** How a workload uses a column: the strongest role any query gives it, and the number of queries that read it. */
+interface WorkloadColumn {
+  role: ColumnRole;
+  queries: number;
+}
+
+/** table -> column -> how the workload uses it */
+function workloadColumns(statements: readonly TableColumns[]): Map<string, Map<string, WorkloadColumn>> {
+  const tables = new Map<string, Map<string, WorkloadColumn>>();
+  for (const columns of statements) {
+    for (const [table, roles] of columns) {
+      let merged = tables.get(table);
+      if (!merged) {
+        merged = new Map();
+        tables.set(table, merged);
       }
-      for (const c of cols) {
-        usage.set(c, (usage.get(c) ?? 0) + 1);
+      for (const [column, role] of roles) {
+        const seen = merged.get(column);
+        merged.set(column, {
+          role: strongerRole(seen?.role, role),
+          queries: (seen?.queries ?? 0) + 1,
+        });
       }
     }
   }
-  return tableColumnsUsage;
+  return tables;
 }
 
 /**
@@ -77,18 +86,10 @@ function countColumnUsage(usages: readonly ColumnUsage[]): Map<string, Map<strin
  * compares for equality come first, because an index can lead with them, then the other filter columns (ranges, say),
  * then the rest, which an index serves only after the filter columns (ORDER BY columns). Names order each group.
  */
-function orderIndexColumns(
-  columns: readonly string[],
-  equalities: ReadonlySet<string>,
-  filters: ReadonlySet<string>
-): string[] {
-  const rank = (column: string): number => {
-    if (equalities.has(column)) {
-      return 0;
-    }
-    return filters.has(column) ? 1 : 2;
-  };
-  return columns.toSorted((a, b) => rank(a) - rank(b) || (a < b ? -1 : Number(a > b)));
+function orderIndexColumns(columns: readonly (readonly [string, WorkloadColumn])[]): string[] {
+  return columns
+    .toSorted(([a, left], [b, right]) => compareRoles(left.role, right.role) || (a < b ? -1 : Number(a > b)))
+    .map(([column]) => column);
 }
 
 /** A column of a candidate table; avgWidth is null when pg_stats has no statistics for it. */
@@ -187,26 +188,16 @@ export class DatabaseTuningAdvisor extends IndexTuningBase {
     // The parser must be loaded before the synchronous index comparison.
     await loadParser();
 
-    const usages: ColumnUsage[] = [];
+    const statements: TableColumns[] = [];
     for (const { stmt } of workload) {
-      usages.push(await collectColumns(stmt, this.catalogColumns));
+      statements.push(await collectColumns(stmt, this.catalogColumns));
     }
-    const tableColumnsUsage = countColumnUsage(usages);
-    const conditionColumns = mergeColumns(usages.map((usage) => usage.conditions));
-    const filterColumns = mergeColumns(usages.map((usage) => usage.filters));
-    const equalityColumns = mergeColumns(usages.map((usage) => usage.equalities));
-
-    // Filter out columns that appear in fewer than minColumnUsage queries or in no condition, and order the rest. A
-    // column is a condition column, an equality or a filter when any query of the workload uses it as one.
+    // Filter out columns that appear in fewer than minColumnUsage queries or that no WHERE, JOIN, HAVING or ORDER BY
+    // reads, and order the rest. A column takes the strongest role any query of the workload gives it.
     const tableColumns = new Map<string, string[]>();
-    for (const [tbl, usageMap] of tableColumnsUsage) {
-      const conditions = conditionColumns.get(tbl);
+    for (const [tbl, columns] of workloadColumns(statements)) {
       const keptCols = orderIndexColumns(
-        [...usageMap]
-          .filter(([column, usage]) => usage >= this.minColumnUsage && conditions?.has(column))
-          .map(([column]) => column),
-        equalityColumns.get(tbl) ?? new Set(),
-        filterColumns.get(tbl) ?? new Set()
+        [...columns].filter(([, { role, queries }]) => queries >= this.minColumnUsage && role !== 'used')
       );
       if (keptCols.length > 0) {
         tableColumns.set(tbl, keptCols);

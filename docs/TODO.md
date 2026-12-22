@@ -80,10 +80,6 @@ In unrestricted mode, SQL that ends its own transaction (`COMMIT; SELECT ...`) h
 
 `QueryValidator` in `src/sql/query-validator.ts` walks the tree through `classifyField` (`src/sql/pg-ast.ts`), but the rule checks it calls (`nameParts`, `stringConstant`, `constantStringArgument`, `checkExplain`) still decode their nodes from raw JSON with `asWrappedNode` and `isJsonObject`. The walk and the rules therefore read the tree two ways. Port them to `AstNode` accessors, but not naively: `nameParts` throws on a name part that is not a `String` node, while `nodes()` and `strings()` drop such parts silently, so a direct port would loosen a restricted-mode check.
 
-## 2026-11-29 · Minor · Refactor · Bind parameters from the parse tree instead of regexes
-
-`SqlBindParams` (`src/sql/bind-params.ts`) parses the query but binds `$n` by regex over the text (identifier classes, escaping, clause scanning, case folding). A visitor over `ParamRef` nodes (with `location`, a UTF-8 byte offset to map to a string index) and their `A_Expr`/`BETWEEN`/`IN` parents would give table, column and operator per parameter, delete the regex layer, and fix `IN ($1, $2)`, whose parameters never match a column today (`precedingContext` cuts at `(` and `,`) and always get a generic value.
-
 ## 2026-11-30 · Minor · Security · DDL between the shadow check and the query is not seen
 
 The precheck (`shadowPrecheck` in `src/sql/shadow-check.ts`, run by `ClientExecutor` in `src/sql/sql-driver.ts`) reads the catalogs before the query in the same transaction, but catalog lookups for name resolution use the latest committed state, not the transaction snapshot, so a function or operator committed in between is resolved without being checked. The window is narrow and needs concurrent DDL rights.
@@ -100,10 +96,6 @@ The precheck (`shadowPrecheck` in `src/sql/shadow-check.ts`, run by `ClientExecu
 
 `generateCandidates` in `src/index/dta-calc.ts` generates each column set in one order (`orderIndexColumns`): columns compared for equality, then other filter columns, then ORDER BY-only columns, by name within each group. The groups are workload-wide: a column leads as an equality when any query compares it for one, even if the heaviest query uses it as a range. Two columns of the same group are ordered by name, not by selectivity. Ordering by per-query weight or `pg_stats` selectivity, or evaluating more than one order per set, would let the advisor find better leading columns.
 
-## 2026-11-30 · Minor · Refactor · The column collector models one column role as four parallel sinks
-
-`ColumnWalk` in `src/sql/column-collector.ts` records columns into four `Found` sinks (`used`, `conditions`, `filters`, `equalities`), although equalities are a subset of filters, which are a subset of conditions. The walk asks which clause it is in by sink identity (`sinks.includes(this.filters)`), `collectColumns` resolves the same names through the catalog four times, and `generateCandidates` in `src/index/dta-calc.ts` merges the sets back and rebuilds the order in `orderIndexColumns`. Record one role per column instead (equality, filter, sort, used; strongest wins), resolve once, and rank by lookup.
-
 ## 2026-11-30 · Minor · Security · Allowlisted function names reach superuser-owned extension overloads
 
 The function allowlist in `src/sql/allowlists.ts` is checked by name, and the shadow arm of `shadowPrecheck` (`src/sql/shadow-check.ts`) exempts extension members a superuser or trusted role (`--trusted-roles`) owns, so an installed extension's function that shares a name with an allowlisted one (`name`, `oid`, `path` and `timezone` are generic examples) is callable, by call syntax or attribute notation, whatever it does. A lesser role can no longer plant one this way, but an extension a superuser or trusted role installed can ship one. No stock contrib extension is known to ship such a function. Option: refuse a non-`pg_catalog` overload of an allowlisted name unless its extension is on a list.
@@ -111,10 +103,6 @@ The function allowlist in `src/sql/allowlists.ts` is checked by name, and the sh
 ## 2026-12-01 · Minor · Refactor · The restricted-mode type arm could become a name-independent cast arm
 
 Since domain CHECKs moved to a name-independent arm, `typeArm` in `src/sql/shadow-check.ts` only refuses a named type that reaches the target of a cast function no trusted owner owns, and needs a recursive `pg_type` query, `UsedNames.types` and `#recordCallable` in `src/sql/query-validator.ts`, and refuses a qualified column named like such a type. Dropping the context and JSON filter from the unseen-cast arm, so that every call is refused while any cast function no trusted owner owns exists, refuses a strict superset and would delete all of that, but refuses every call in a database with an untrusted explicit cast instead of only the calls that name its type. Decide whether that trade is worth it.
-
-## 2026-12-03 · Minor · Refactor · `TableAliasVisitor` and `Visitor` serve only whole-statement table lists
-
-The column collector builds each level's scope from its FROM items (`scopeOf` in `src/sql/column-collector.ts`), so `TableAliasVisitor` there and the pglast-style `Visitor` it extends (`src/sql/pg-ast.ts`) remain only for `isAnalyzableStmt` (`src/index/index-opt-base.ts`), which lists every table of a statement, and `SqlBindParams.parseScope` (`src/sql/bind-params.ts`) and its test helper, which read every alias. Replace both with a plain recursive walk over the tree and delete `Visitor`. The visitor also keeps one set of CTE names for the whole statement, so a CTE defined in one branch hides a real table of the same name in another, and `isAnalyzableStmt` can then skip a query that reads only that table; the new walk should scope CTE names to the statement that defines them.
 
 ## 2026-12-10 · Minor · Tests · Discovery server and pool retirement paths without a test
 
@@ -138,3 +126,23 @@ Add the retirement and listing cases to `tests/unit/database-registry.test.ts` a
 ## 2026-12-21 · Minor · Feature · Statements newer than the parser always run in a transaction
 
 `standaloneStatement` (`src/sql/standalone.ts`) treats SQL that `libpg-query` 18 cannot parse as an ordinary statement, so one that PostgreSQL 19 added and refuses inside a transaction, such as `REPACK`, fails in unrestricted `execute_sql`. Add its node type once the parser knows it.
+
+## 2026-12-22 · Major · Bug · One query whose EXPLAIN fails aborts the whole workload analysis
+
+`evaluateConfigurationCost` in `src/index/index-opt-base.ts` runs the EXPLAIN of every workload query without catching its failure, so one query Postgres rejects makes `analyze_workload_indexes` and `analyze_query_indexes` fail although the others could be analyzed. It happens for a query on a dropped table, and for a parameter `parameterValue` (`src/sql/param-values.ts`) cannot type, such as a function argument or a value compared with a scalar subquery. Skip such a query and name it with its error in a new optional field of the advisor's result (`src/index/advisor-result.ts`).
+
+## 2026-12-22 · Minor · Bug · Parameters of an UPDATE, DELETE or INSERT are guessed from the column name
+
+The walk in `src/sql/column-collector.ts` has no scope for the target table of a data-modifying statement, so outside a SELECT in it `parameterValue` (`src/sql/param-values.ts`) guesses from the column's name, and `INSERT ... VALUES ($1)` always gets `'44'`. A date or uuid column whose name does not say so gets a value Postgres rejects. It affects `explain_query` on PostgreSQL 15, and on every version for a statement with a `LIKE`. Remedy: give the walk a level that holds the target table (and the `FROM` or `USING` items), and pair the values of an INSERT with its column list.
+
+## 2026-12-22 · Minor · Refactor · A column's type is modelled in two ways
+
+The parse-tree side describes a type as `SqlType` (`src/sql/expressions.ts`: a name and `isArray`), and `ColumnProfile` (`src/sql/column-profile.ts`) as `typeName` (`_int4` for an array) with a nullable `elementType`. `catalogTypeName` in `src/sql/pg-types.ts` only converts between them for `accepts` in `src/sql/param-values.ts`, which also derives "is an array" from `elementType` in several places. Give the profile one `type: SqlType` and delete the conversion.
+
+## 2026-12-22 · Minor · Refactor · Every use of the column walk also classifies the parameters
+
+`collectColumns` and `tablesRead` in `src/sql/column-collector.ts` run the same `ColumnWalk` as `collectParameters`, so they also classify every parameter through `ParameterUses` and drop the result. A fault in that code can then break candidate generation and the workload filter, which do not need it. Pass `ParameterUses` to the walk only from `collectParameters`.
+
+## 2026-12-22 · Minor · Tests · The parameter binder's integration tests sit in the advisor's file
+
+Three tests in `tests/integration/dta-calc.test.ts` are about `SqlBindParams` (`src/sql/bind-params.ts`), and the file has more than 1,500 lines. Move them to `tests/integration/bind-params.test.ts`.

@@ -1,6 +1,7 @@
 import { beforeAll, expect, test, vi } from 'vitest';
 
 import { ExplainPlanArtifact } from '../../../src/artifacts.ts';
+import type { DatabaseTuningAdvisorOptions } from '../../../src/index/dta-calc.ts';
 import { DatabaseTuningAdvisor } from '../../../src/index/dta-calc.ts';
 import type { IndexConfiguration, IndexCandidate, QueryWeight } from '../../../src/index/index-opt-base.ts';
 import { IndexTuningBase, indexCandidate } from '../../../src/index/index-opt-base.ts';
@@ -51,10 +52,11 @@ function sequential(responses: Row[][]): QueryHandler {
   };
 }
 
-function createAdvisor(driver: SqlExecutor = createDriver()) {
+function createAdvisor(driver: SqlExecutor = createDriver(), options: DatabaseTuningAdvisorOptions = {}) {
   return new DatabaseTuningAdvisor(driver, {
     budgetMb: 10,
     maxRuntimeSeconds: 60,
+    ...options,
   });
 }
 
@@ -71,35 +73,9 @@ async function queryWeight(query: string): Promise<QueryWeight> {
   return { query, stmt: await parseStatement(query), weight: 1 };
 }
 
-function toRecord(columns: ReadonlyMap<string, ReadonlySet<string>>): Record<string, string[]> {
-  return Object.fromEntries([...columns].map(([table, cols]) => [table, [...cols].sort()]));
-}
-
 function tableColumns(indexes: readonly IndexCandidate[]) {
   return indexes.map((idx) => [idx.index.table, [...idx.index.columns]]);
 }
-
-test('extract columns of a query without table columns is empty', async () => {
-  const dta = createAdvisor();
-  const columns = await dta.sqlBindParams.extractColumns('SELECT 1');
-  expect(toRecord(columns)).toEqual({});
-});
-
-test('extract columns of invalid SQL is empty', async () => {
-  const dta = createAdvisor();
-  const columns = await dta.sqlBindParams.extractColumns('INVALID SQL');
-  expect(toRecord(columns)).toEqual({});
-});
-
-test('extract columns of a subquery collects the outer and inner tables', async () => {
-  const dta = createAdvisor();
-  const query = "SELECT * FROM users WHERE id IN (SELECT user_id FROM orders WHERE status = 'pending')";
-  const columns = await dta.sqlBindParams.extractColumns(query);
-  expect(toRecord(columns)).toEqual({
-    users: ['id'],
-    orders: ['status', 'user_id'],
-  });
-});
 
 test('an index recommendation exposes its table, columns and definition', () => {
   const idx = indexCandidate('users', ['name', 'email']);
@@ -127,26 +103,6 @@ test('index recommendations with the same table and columns have equal definitio
   expect(idx1.index).not.toEqual(idx3.index);
 });
 
-test('extract columns from a simple query', async () => {
-  const dta = createAdvisor();
-  const columns = await dta.sqlBindParams.extractColumns("SELECT * FROM users WHERE name = 'Alice' ORDER BY age");
-  expect(toRecord(columns)).toEqual({ users: ['age', 'name'] });
-});
-
-test('extract columns from a query with JOINs', async () => {
-  const dta = createAdvisor();
-  const columns = await dta.sqlBindParams.extractColumns(`
-    SELECT u.name, o.order_date
-    FROM users u
-    JOIN orders o ON u.id = o.user_id
-    WHERE o.status = 'pending'
-    `);
-  expect(toRecord(columns)).toEqual({
-    users: ['id', 'name'],
-    orders: ['order_date', 'status', 'user_id'],
-  });
-});
-
 test('generate candidates creates single-column candidates', async () => {
   const driver = createDriver(
     sequential([
@@ -169,8 +125,15 @@ test('generate candidates creates single-column candidates', async () => {
   expect(tableColumns(candidates)).toContainEqual(['users', ['name']]);
 });
 
-/** The candidates for `queries`, with every column of users a short integer column. */
 async function usersCandidates(...queries: string[]): Promise<(string | string[])[][]> {
+  return await candidatesWith({}, queries);
+}
+
+/** The candidates for `queries`, with every column of users a short integer column. */
+async function candidatesWith(
+  options: DatabaseTuningAdvisorOptions,
+  queries: readonly string[]
+): Promise<(string | string[])[][]> {
   const column = (name: string): Row => ({
     table_name: 'users',
     column_name: name,
@@ -179,10 +142,19 @@ async function usersCandidates(...queries: string[]): Promise<(string | string[]
     avg_width: 4,
     potential_long_text: false,
   });
-  const dta = createAdvisor(createDriver(sequential([rows(...CATALOG.users.map(column))])));
+  const dta = createAdvisor(createDriver(sequential([rows(...CATALOG.users.map(column))])), options);
   const weights = await Promise.all(queries.map(queryWeight));
   return tableColumns(await dta.generateCandidates(weights));
 }
+
+test('generate candidates leave out a column that fewer queries than minColumnUsage read', async () => {
+  await expect(
+    candidatesWith({ minColumnUsage: 2 }, [
+      'SELECT 1 FROM users WHERE name = 1 AND age = 2',
+      'SELECT 1 FROM users WHERE name = 3',
+    ])
+  ).resolves.toEqual([['users', ['name']]]);
+});
 
 test('generate candidates puts filter columns before ORDER BY-only columns', async () => {
   // The select list names age first, so the query walk meets it before status.
@@ -190,6 +162,14 @@ test('generate candidates puts filter columns before ORDER BY-only columns', asy
     ['users', ['status']],
     ['users', ['age']],
     ['users', ['status', 'age']],
+  ]);
+});
+
+test('generate candidates puts range filter columns before ORDER BY-only columns', async () => {
+  // By name alone, age would lead.
+  await expect(usersCandidates("SELECT * FROM users WHERE status > 'a' ORDER BY age")).resolves.toContainEqual([
+    'users',
+    ['status', 'age'],
   ]);
 });
 
@@ -213,6 +193,20 @@ test('generate candidates treat a column as an equality when any query compares 
   await expect(
     usersCandidates("SELECT * FROM users WHERE status = 'active' AND age > 30", 'SELECT * FROM users WHERE age = 5')
   ).resolves.toContainEqual(['users', ['age', 'status']]);
+});
+
+test('generate candidates keep a column one query filters on when another only selects it', async () => {
+  await expect(
+    usersCandidates("SELECT * FROM users WHERE status = 'x'", 'SELECT status FROM users')
+  ).resolves.toContainEqual(['users', ['status']]);
+});
+
+test('generate candidates order the tables of qualified columns before those of unqualified ones', async () => {
+  // total is written first, without a qualifier, and belongs to orders.
+  await expect(usersCandidates('SELECT 1 FROM orders o, users u WHERE total > 1 AND u.age = 2')).resolves.toEqual([
+    ['users', ['age']],
+    ['orders', ['total']],
+  ]);
 });
 
 test('generate candidates leave out a column that no condition on its own table uses', async () => {
@@ -334,16 +328,12 @@ test('a recommended index on a long text column keeps its long text reason throu
   ]);
 });
 
-test('analyze workload rejects on a failing database and tolerates invalid SQL', async () => {
+test('analyze workload rejects on a failing database', async () => {
   const driver = createDriver();
   driver.executeResultSet.mockRejectedValue(new Error('HypoPG not available'));
   const dta = createAdvisor(driver);
 
   await expect(dta.analyzeWorkload({ minCalls: 50, minAvgTimeMs: 5 })).rejects.toThrow('HypoPG not available');
-
-  driver.executeResultSet.mockResolvedValue({ columns: [], rows: [] });
-  const columns = await dta.sqlBindParams.extractColumns('INVALID SQL');
-  expect(toRecord(columns)).toEqual({});
 });
 
 test('index exists compares table, type and columns of existing definitions', () => {
@@ -621,14 +611,6 @@ test('basic workload analysis recommends indexes for the queried columns', async
   expect(session.recommendations.some((r) => r.index.table === 'orders' && r.index.columns.includes('user_id'))).toBe(
     true
   );
-});
-
-test('extract columns returns the columns of the tables a query filters on', async () => {
-  const bind = createAdvisor().sqlBindParams;
-
-  const result = await bind.extractColumns('SELECT * FROM users WHERE name = $1 AND status = $2');
-
-  expect(toRecord(result)).toEqual({ users: ['name', 'status'] });
 });
 
 test('greedy enumeration stops at the minimum time improvement', async () => {
@@ -1017,4 +999,17 @@ test('validate workload keeps the case of literals and quoted identifiers', asyn
 
   expect(parsed?.query).toContain(`"MixedCase" = 'ABC'`);
   expect(parsed?.query).toContain('FROM Users WHERE Name = ');
+});
+
+test('validate workload keeps a query whose CTE reads the table of the same name', async () => {
+  const query = "WITH orders AS (SELECT * FROM orders WHERE status = 'x') SELECT * FROM orders";
+
+  await expect(createAdvisor().validateAndParseWorkload([{ query }])).resolves.toMatchObject([{ query }]);
+});
+
+test.each([
+  ['only system tables', 'SELECT relname FROM pg_class'],
+  ['only a CTE that reads no table', 'WITH c AS (SELECT 1 AS k) SELECT k FROM c'],
+])('validate workload skips a query that reads %s', async (_reads, query) => {
+  await expect(createAdvisor().validateAndParseWorkload([{ query }])).resolves.toEqual([]);
 });

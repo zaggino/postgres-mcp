@@ -4,7 +4,7 @@ import { fakeExecutor } from './fake-executor.ts';
 
 /** Whether a query is the `CatalogColumns` lookup of table columns. */
 export function isCatalogQuery(query: string): boolean {
-  return query.includes('pg_catalog.pg_attribute');
+  return query.includes('pg_catalog.parse_ident');
 }
 
 /** What the fake catalog says besides the columns: `canonical` maps a written name to its canonical one. */

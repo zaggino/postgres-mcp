@@ -108,3 +108,7 @@ _BREAKING CHANGE REQUIRED_
 ## 2026-12-22 · Minor · Bug · An empty result without columns from EXECUTE, FETCH or RETURNING says "No results"
 
 `execute_sql` answers "No results" when an `EXECUTE`, a `FETCH` or a `RETURNING t.*` gives no columns and no rows, although the statement returned a result set; a SELECT gives `[]`. `ClientExecutor.executeTable` (`src/sql/sql-driver.ts`) decides `hasResultSet` from the columns, the rows and, when both are empty, `endsWithSelect` (`src/sql/standalone.ts`), which knows only a SELECT. `pg` does tell the cases apart, in a private field: `_prebuiltEmptyResultObject` of its `Result` stays null unless Postgres sent a RowDescription. Reading it in `pgPool.queryArrays` would cover every statement and make `endsWithSelect` unnecessary, at the price of depending on a field `@types/pg` does not declare.
+
+## 2026-12-23 · Minor · Observability · A refused statement in a health check is logged at ERROR
+
+`section` in `src/database-health/database-health.ts` logs every failure of a single check at ERROR, a statement that Postgres or restricted mode refuses included, for example for a role without a privilege. The SQL driver and the tool log such a refusal at WARNING, so a filter on ERROR still shows the refusals of `analyze_db_health`. Choose the level with `isRefusal` (`src/sql/sql-driver.ts`) there too.

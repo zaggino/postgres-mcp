@@ -5,7 +5,6 @@ import { expect, it as test, vi } from 'vitest';
 import { DatabaseRegistry } from '../../src/database-registry.ts';
 import { createServer } from '../../src/server.ts';
 import { AccessMode } from '../../src/sql/driver-factory.ts';
-import { QueryCancelledError } from '../../src/sql/sql-driver.ts';
 import type { QueryHandler } from '../support/fake-pool.ts';
 import { createFakePool, databaseError, noRowsResult, rowsResult } from '../support/fake-pool.ts';
 import { connectClient } from '../support/mcp-client.ts';
@@ -50,11 +49,19 @@ test('an unknown database is reported with isError', async () => {
   expect(JSON.stringify(result.content)).toContain('Error: Unknown database');
 });
 
-test('a restricted-mode rejection is reported with isError', async () => {
-  const result = await executeSql(AccessMode.RESTRICTED, 'app', 'DROP TABLE x');
+test('a restricted-mode rejection is reported with isError and logged at WARNING', async () => {
+  const stderr = vi.spyOn(process.stderr, 'write').mockReturnValue(true);
+  try {
+    const result = await executeSql(AccessMode.RESTRICTED, 'app', 'DROP TABLE x');
 
-  expect(result.isError).toBe(true);
-  expect(JSON.stringify(result.content)).toContain('Error: Error validating query');
+    expect(result.isError).toBe(true);
+    expect(JSON.stringify(result.content)).toContain('Error: Error validating query');
+    // One line from the driver, one from the tool.
+    const refusal: unknown = expect.stringMatching(/^WARNING: Error executing query: Error validating query/u);
+    expect(stderr.mock.calls.map(([line]) => line)).toEqual([refusal, refusal]);
+  } finally {
+    stderr.mockRestore();
+  }
 });
 
 test('a Postgres error while checking out a connection is reported with isError', async () => {
@@ -116,13 +123,10 @@ test('a tool failure that is not a Postgres rejection is logged with the tool la
   expect(logged).toContain('ERROR: Error listing schemas: socket hang up\n');
 });
 
-test.each([
-  { failure: 'a statement Postgres rejects', error: databaseError('permission denied', '42501') },
-  { failure: 'a cancelled call', error: new QueryCancelledError() },
-])('$failure is logged with the tool label at WARNING', async ({ error }) => {
-  const { logged } = await callFailingTool('list_schemas', {}, () => error);
+test('a statement Postgres rejects is logged with the tool label at WARNING', async () => {
+  const { logged } = await callFailingTool('list_schemas', {}, () => databaseError('permission denied', '42501'));
 
-  expect(logged).toContain(`WARNING: Error listing schemas: ${error.message}\n`);
+  expect(logged).toContain('WARNING: Error listing schemas: permission denied\n');
 });
 
 test.each([

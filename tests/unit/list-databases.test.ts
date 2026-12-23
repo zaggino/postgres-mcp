@@ -122,7 +122,8 @@ test('execute_sql tells a statement with no result set from a SELECT that return
   expect(JSON.parse(noRows)).toEqual([]);
 });
 
-test('cancelling list_databases cancels the discovery query on the server', async () => {
+test('cancelling list_databases cancels the discovery query on the server and logs at WARNING', async () => {
+  const stderr = vi.spyOn(process.stderr, 'write').mockReturnValue(true);
   const { registry, fakes } = createTestRegistry([], {
     handler: ({ text }) => {
       const fake = fakes.get('postgres');
@@ -146,5 +147,7 @@ test('cancelling list_databases cancels the discovery query on the server', asyn
 
   await vi.waitFor(() => {
     expect(fakes.get('postgres')?.cancel).toHaveBeenCalledOnce();
+    expect(stderr).toHaveBeenCalledWith('WARNING: Error listing databases: Query cancelled\n');
   });
+  stderr.mockRestore();
 });

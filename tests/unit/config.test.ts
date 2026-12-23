@@ -223,6 +223,19 @@ describe('config file', () => {
       label: 'h',
     });
   });
+
+  it('reports a server uri from a variable that is not a URL without repeating its value', () => {
+    const result = withConfig({ servers: [{ uri: '${U}' }] }, { U: 'host=h password=secret' });
+    expect(result.servers[0]?.uri).toEqual({
+      error: 'Server uri must be a postgres:// or postgresql:// URL',
+      label: '',
+    });
+  });
+
+  it('applies the default port and database to a server uri from a variable', () => {
+    const result = withConfig({ servers: [{ uri: '${U}' }] }, { U: 'postgresql://u:p@h' });
+    expect(result.servers[0]?.uri).toEqual({ uri: 'postgresql://u:p@h:5432/postgres', label: 'h:5432' });
+  });
 });
 
 describe('statement timeout', () => {

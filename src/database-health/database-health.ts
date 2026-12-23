@@ -1,6 +1,7 @@
 import { errorMessage, UsageError } from '../errors.ts';
 import { log } from '../log.ts';
 import type { SqlExecutor } from '../sql/safe-sql.ts';
+import { isRefusal } from '../sql/sql-driver.ts';
 import { BufferHealthCalc } from './buffer-health-calc.ts';
 import { isCheckLocalFailure } from './check-failure.ts';
 import { ConnectionHealthCalc } from './connection-health-calc.ts';
@@ -45,7 +46,7 @@ async function section({ label, run }: HealthCheck): Promise<string> {
       throw error;
     }
     const message = errorMessage(error);
-    log('ERROR', `Health check "${label}" failed: ${message}`);
+    log(isRefusal(error) ? 'WARNING' : 'ERROR', `Health check "${label}" failed: ${message}`);
     return `${label}: Error: ${message}\n`;
   }
 }

@@ -1,5 +1,15 @@
 # Changelog
 
+## [1.2.1](https://github.com/zaggino/postgres-mcp/compare/v1.2.0...v1.2.1) (2026-12-23)
+
+
+### Bug Fixes
+
+* **health:** log a refused check at WARNING ([#104](https://github.com/zaggino/postgres-mcp/issues/104)) ([82d1a34](https://github.com/zaggino/postgres-mcp/commit/82d1a3408eff9b9aa1d4f80fcbe559318be518e5))
+* **log:** give every stderr line a level ([#103](https://github.com/zaggino/postgres-mcp/issues/103)) ([0d1f3bc](https://github.com/zaggino/postgres-mcp/commit/0d1f3bcfa6efa8a24f9bb5a74bd57fb6122a29e4))
+* **sql:** place columns qualified with a join alias or an unwritten schema ([#101](https://github.com/zaggino/postgres-mcp/issues/101)) ([7640b08](https://github.com/zaggino/postgres-mcp/commit/7640b086ceab0dd0ecaa70ee49476c23b96b23b2))
+* **sql:** return [] for every empty result set without columns ([#105](https://github.com/zaggino/postgres-mcp/issues/105)) ([4458793](https://github.com/zaggino/postgres-mcp/commit/4458793639b2b65bd5944ccd108b10209cbe3ecf))
+
 ## [1.2.0](https://github.com/zaggino/postgres-mcp/compare/v1.1.1...v1.2.0) (2026-12-22)
 
 

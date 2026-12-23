@@ -3,7 +3,7 @@ import { readFileSync } from 'node:fs';
 import type { PlanNode } from '../artifacts.ts';
 import { errorMessage, UsageError } from '../errors.ts';
 import { ExplainPlanTool } from '../explain/explain-plan.ts';
-import { log, logLine } from '../log.ts';
+import { log } from '../log.ts';
 import { SqlBindParams } from '../sql/bind-params.ts';
 import { CatalogColumns } from '../sql/catalog-columns.ts';
 import * as cell from '../sql/cells.ts';
@@ -200,7 +200,7 @@ export abstract class IndexTuningBase {
     }
 
     if (session.workload.length === 0) {
-      logLine('No workload to analyze');
+      log('INFO', 'No workload to analyze');
       return session;
     }
 

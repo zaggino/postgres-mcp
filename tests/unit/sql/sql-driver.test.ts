@@ -230,6 +230,32 @@ test('a precheck that returns no result refuses the call, never sends the query 
   await expect.poll(() => fake.releases).toEqual([undefined, false]);
 });
 
+test.each([
+  { failure: 'a statement Postgres rejects', error: databaseError('no such table', '42P01'), level: 'WARNING' },
+  { failure: 'a cancelled call', error: databaseError('canceling statement', '57014'), cancel: true, level: 'WARNING' },
+  { failure: 'a lost connection', error: new Error('socket hang up'), level: 'ERROR' },
+])('$failure is logged at $level', async ({ error, cancel, level }) => {
+  const controller = new AbortController();
+  const { conn } = driverFor(({ text }) => {
+    if (text === 'SELECT 2') {
+      if (cancel) {
+        controller.abort();
+      }
+      throw error;
+    }
+    return [noRowsResult];
+  });
+  const driver = new SqlDriver({ conn, signal: controller.signal });
+  const stderr = vi.spyOn(process.stderr, 'write').mockReturnValue(true);
+  try {
+    await expect(queryRows(driver, 'SELECT 2')).rejects.toBeInstanceOf(Error);
+
+    expect(stderr.mock.calls.map(([line]) => line)).toContain(`${level}: Error executing query: ${error.message}\n`);
+  } finally {
+    stderr.mockRestore();
+  }
+});
+
 test('a lost connection destroys the client and makes the next call reconnect', async () => {
   let lost = true;
   const { fake, conn, driver } = driverFor(({ text }) => {

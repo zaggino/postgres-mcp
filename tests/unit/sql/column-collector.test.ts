@@ -417,6 +417,48 @@ test('a one-part qualifier does not match the relname of an aliased table', asyn
 
 test.each<[string, string, Roles]>([
   [
+    'a join alias hides an outer table alias of the same name',
+    'SELECT 1 FROM orders AS j WHERE EXISTS (SELECT 1 FROM (a JOIN b ON true) AS j WHERE j.x = 1)',
+    { a: { x: 'equality' } },
+  ],
+  [
+    'a table beside the join does not get a column of the join alias',
+    'SELECT 1 FROM (a JOIN b ON true) AS j, orders WHERE j.x = 1',
+    { a: { x: 'equality' } },
+  ],
+  [
+    'a column that no table of the join has is not credited to an outer table',
+    'SELECT 1 FROM orders AS j WHERE EXISTS (SELECT 1 FROM (a JOIN b ON true) AS j WHERE j.total = 1)',
+    {},
+  ],
+  [
+    'a name that the column aliases of a join introduce is credited to no table',
+    'SELECT 1 FROM (a JOIN b ON true) AS j(p, q, y) WHERE j.y = 1',
+    {},
+  ],
+  [
+    'a schema-qualified column is credited to a table written without its schema',
+    'SELECT 1 FROM a WHERE public.a.x = 1',
+    { a: { x: 'equality' } },
+  ],
+  [
+    'a table written with the schema gets the column before an inner one written without it',
+    'SELECT 1 FROM public.orders WHERE EXISTS (SELECT 1 FROM orders WHERE public.orders.total = 1)',
+    { 'public.orders': { total: 'equality' } },
+  ],
+  [
+    'the alias of a USING clause hides an outer table alias of the same name',
+    'SELECT 1 FROM orders AS u WHERE EXISTS (SELECT 1 FROM a JOIN b USING (id) AS u WHERE u.id = 1)',
+    { a: { id: 'equality' }, b: { id: 'equality' } },
+  ],
+])('a qualified column: %s', async (_behaviour, sql, expected) => {
+  const catalog = { a: ['id', 'x'], b: ['id', 'y'], orders: ['id', 'x', 'total'], 'public.orders': ['total'] };
+
+  await expect(rolesOf(sql, catalog)).resolves.toEqual(expected);
+});
+
+test.each<[string, string, Roles]>([
+  [
     'a FROM subquery is scanned and its alias is no table',
     'SELECT s.id FROM (SELECT id, total FROM orders WHERE total > 10) s WHERE s.id > 5',
     { orders: { id: 'used', total: 'filter' } },
@@ -861,6 +903,16 @@ test.each<[string, string, unknown[]]>([
       { param: '$2', use: 'unit' },
       { param: '$3', use: 'equality', column: age },
     ],
+  ],
+  [
+    'a column qualified with a join alias is placed on the table of the join that has it',
+    'SELECT 1 FROM (users JOIN orders ON true) AS j WHERE j.total = $1',
+    [{ param: '$1', use: 'equality', column: total }],
+  ],
+  [
+    'a column qualified with a join alias is followed into a derived table of the join',
+    'SELECT 1 FROM (users JOIN (SELECT total AS t FROM orders) AS d ON true) AS j WHERE j.t = $1',
+    [{ param: '$1', use: 'equality', column: total }],
   ],
   [
     'COLLATE on either side keeps the comparison',

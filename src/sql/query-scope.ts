@@ -38,9 +38,15 @@ interface Source {
   readonly opaque: boolean;
 }
 
-/** The alias of a join, which hides the names of the sources from `start` up to `end`. */
+/**
+ * An alias of the join of the sources from `start` up to `end`: the alias of the whole join, which hides their names, or
+ * that of its USING clause (`using`), which names only the USING columns and hides nothing.
+ */
 interface JoinAlias {
   readonly name: string;
+  readonly using: boolean;
+  /** The column aliases of the join, which rename its first columns by position. */
+  readonly renamed: readonly string[];
   readonly start: number;
   readonly end: number;
   /** Negative, so that it is the position of no source. */
@@ -187,6 +193,11 @@ function tablesOf(sources: readonly Source[]): readonly string[] {
   return [...new Set(sources.flatMap(({ origin }) => (typeof origin === 'string' ? [origin] : [])))];
 }
 
+/** Where to search `sources` for a column that names none of them. */
+function candidatesOf(sources: readonly Source[]): CandidateScope {
+  return { tables: tablesOf(sources), opaque: sources.some((source) => source.opaque) };
+}
+
 /**
  * The scope of the FROM items of a SelectStmt that a column can name or come from, and the steps of walking them, both
  * in FROM order. Joins and TABLESAMPLE are entered for the scope. `beside` is the level the items are written in. A
@@ -200,11 +211,10 @@ function scopeOf(
   const from: FromStep[] = [];
   const sources: Source[] = [];
   const joins: JoinAlias[] = [];
-  const scopeSoFar = (): Scope => ({
-    sources: [...sources],
-    joins: [...joins],
-    candidates: { tables: tablesOf(sources), opaque: setOperation || sources.some((source) => source.opaque) },
-  });
+  const scopeSoFar = (): Scope => {
+    const { tables, opaque } = candidatesOf(sources);
+    return { sources: [...sources], joins: [...joins], candidates: { tables, opaque: setOperation || opaque } };
+  };
   const add = (item: AstNode | undefined): void => {
     if (item === undefined) {
       return;
@@ -213,15 +223,19 @@ function scopeOf(
       const start = sources.length;
       add(item.node('larg'));
       add(item.node('rarg'));
+      const addAlias = (name: string | undefined, using: boolean, renamed: readonly string[]): void => {
+        if (name !== undefined) {
+          joins.push({ name, using, renamed, start, end: sources.length, item: -1 - joins.length });
+        }
+      };
+      addAlias(item.node('join_using_alias')?.string('aliasname'), true, []);
       const alias = item.node('alias');
+      const renamed = alias?.strings('colnames') ?? [];
       // Added after the joined items, whose levels the column aliases of their join do not change.
-      if ((alias?.strings('colnames') ?? []).length > 0) {
+      if (renamed.length > 0) {
         sources.push({ name: undefined, schema: undefined, origin: undefined, opaque: true });
       }
-      const name = alias?.string('aliasname');
-      if (name !== undefined) {
-        joins.push({ name, start, end: sources.length, item: -1 - joins.length });
-      }
+      addAlias(alias?.string('aliasname'), false, renamed);
       from.push({ join: item });
       return;
     }
@@ -294,18 +308,8 @@ function positionNamed(scope: Scope, qualifier: readonly string[]): number | und
   return positionOf(scope, (source) => source.name === name && (schema === undefined || source.schema === schema));
 }
 
-/**
- * The FROM item a column qualifier names. The innermost scope that has it decides, so a correlated reference reaches the
- * enclosing query's table. An unqualified FROM item `t` is not matched by `s.t`, although Postgres accepts `s.t.col` for
- * it when `t` resolves into `s`. Undefined for a qualifier no scope knows.
- */
-function sourceNamed(scopes: readonly Scope[], qualifier: readonly string[]): Source | undefined {
-  const found = innermost(scopes, (scope) => positionNamed(scope, qualifier));
-  return found && scopes[found.depth]?.sources[found.item];
-}
-
 /** The queries behind the derived tables and CTEs of a scope. */
-function derivedOf({ sources }: Scope): Derived[] {
+function derivedOf({ sources }: Pick<Scope, 'sources'>): Derived[] {
   return sources.flatMap(({ origin }) => (typeof origin === 'object' ? [origin] : []));
 }
 
@@ -329,7 +333,18 @@ function lookup(
     };
   }
   // Qualified column (u.name, or s.t.name), possibly of an enclosing query (a correlated reference).
-  const origin = sourceNamed(level.scopes, qualifier)?.origin;
+  const named = itemNamed(level.scopes, qualifier);
+  const scope = named && level.scopes[named.depth];
+  const join = scope?.joins.find(({ item }) => item === named?.item);
+  if (scope && join) {
+    // The syntax does not say which column a column alias of the join renames.
+    if (join.renamed.includes(column)) {
+      return { reference: undefined, sources: [] };
+    }
+    const sources = scope.sources.slice(join.start, join.end);
+    return { reference: { column, scopes: [candidatesOf(sources)] }, sources: derivedOf({ sources }) };
+  }
+  const origin = named && scope?.sources[named.item]?.origin;
   if (typeof origin === 'string') {
     return { reference: { column, table: origin }, sources: [] };
   }
@@ -561,8 +576,9 @@ function placeIn(scope: Scope, depth: number, name: string, item: number | undef
 }
 
 /**
- * `positionNamed` over `scopes` for `placesAt`, which also reads a join alias, and `s.t` as a FROM item `t` that writes
- * no schema when no FROM item is written `s.t`. Postgres refuses the latter unless `t` resolves into `s`.
+ * The FROM item or join alias a column qualifier names. The innermost scope that has it decides, so a correlated
+ * reference reaches the enclosing query's table. When no FROM item is written `s.t`, that qualifier names an item `t`
+ * that writes no schema, which Postgres refuses unless `t` resolves into `s`. Undefined for a qualifier no scope knows.
  */
 function itemNamed(
   scopes: readonly Scope[],
@@ -599,7 +615,7 @@ export function placesAt(node: AstNode, { scopes }: Level): readonly Place[] {
   for (const [depth, scope] of [...scopes.entries()].toReversed()) {
     const { sources, joins } = scope;
     if (sources.length > 0) {
-      const covering = joins.find(({ start, end }) => start === 0 && end === sources.length);
+      const covering = joins.find(({ using, start, end }) => !using && start === 0 && end === sources.length);
       places.push(placeIn(scope, depth, name, covering?.item ?? (sources.length === 1 ? 0 : undefined)));
     }
   }

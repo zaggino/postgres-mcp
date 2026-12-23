@@ -132,6 +132,21 @@ test.each([
     'SELECT to_char(j.created, $1) FROM (s JOIN u ON true) AS j GROUP BY to_char(created, $1)',
   ],
   [
+    'a copy that names a column by the alias of a USING clause shares the number',
+    'SELECT to_char(x.created, $1) FROM s JOIN u USING (created) AS x GROUP BY to_char(created, $2)',
+    'SELECT to_char(x.created, $1) FROM s JOIN u USING (created) AS x GROUP BY to_char(created, $1)',
+  ],
+  [
+    'the alias of a USING clause elsewhere in the query does not part the copies of a column it names',
+    'SELECT to_char(s.created, $1) FROM s JOIN u USING (created) AS x WHERE x.created IS NOT NULL GROUP BY to_char(created, $2)',
+    'SELECT to_char(s.created, $1) FROM s JOIN u USING (created) AS x WHERE x.created IS NOT NULL GROUP BY to_char(created, $1)',
+  ],
+  [
+    'a column outside a USING clause with an alias shares the number with and without its table',
+    'SELECT to_char(s.n, $1) FROM s JOIN u USING (created) AS x GROUP BY to_char(n, $2)',
+    'SELECT to_char(s.n, $1) FROM s JOIN u USING (created) AS x GROUP BY to_char(n, $1)',
+  ],
+  [
     'a copy that casts to a type in pg_catalog shares the number',
     'SELECT round(n, $1)::text FROM s GROUP BY round(n, $2)::pg_catalog.text',
     'SELECT round(n, $1)::text FROM s GROUP BY round(n, $1)::pg_catalog.text',

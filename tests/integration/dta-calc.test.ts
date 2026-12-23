@@ -1545,6 +1545,9 @@ describeWithPostgres('database tuning advisor', (postgres) => {
         'SELECT note FROM dta_bind WHERE note::varchar = $1',
         'SELECT note FROM dta_bind WHERE nullif(created, now()::timestamp) > $1',
         'SELECT note FROM dta_bind WHERE $1 = ANY(moods)',
+        'SELECT j.note FROM (dta_bind JOIN dta_bind_notes ON true) AS j WHERE j.int_col = $1',
+        'SELECT note FROM dta_bind WHERE public.dta_bind.int_col = $1',
+        'SELECT x.id FROM dta_bind JOIN dta_bind_notes USING (id) AS x WHERE x.id = $1',
       ];
 
       for (const driver of [sqlDriver, restrictedDriver(sqlDriver)]) {

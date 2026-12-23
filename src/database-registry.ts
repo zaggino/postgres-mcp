@@ -1,6 +1,6 @@
 import { errorMessage, UsageError } from './errors.ts';
 import { IdleTimer } from './idle-timer.ts';
-import { logLine } from './log.ts';
+import { log } from './log.ts';
 import * as cell from './sql/cells.ts';
 import type { AccessMode, SqlDriverFactoryOptions } from './sql/driver-factory.ts';
 import { getSqlDriver as defaultGetSqlDriver } from './sql/driver-factory.ts';
@@ -194,7 +194,7 @@ class IdlePool {
     try {
       await this.#detach()?.close();
     } catch (error) {
-      logLine(`Error closing idle connection pool: ${errorMessage(error)}`);
+      log('ERROR', `Error closing idle connection pool: ${errorMessage(error)}`);
     }
   }
 }

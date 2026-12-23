@@ -28,13 +28,9 @@ Discovery of the databases on a config `servers` entry builds each database URI 
 
 `src/sql/sql-driver.ts` is about 880 lines and holds six concerns: password masking (`obfuscatePassword`, `maskError`), the error classes and their classifier, the pg adapter with the CancelRequest wire protocol (`pgPool`, `sendCancelRequest`, `poolConfig`, the pool constants), the per-call transaction runner (`executeWithClient`), `DbConnPool` and `SqlDriver`. `src/sql/connection-queue.ts` also imports its types from it while it imports `queuedPool` back. Move `PoolLike`/`ClientLike` and the pg adapter into `src/sql/pg-pool.ts` and the masking into its own module.
 
-## 2026-11-27 · Minor · Refactor · Some stderr lines have no level prefix
-
-About 16 `logLine` calls in `src/` (the SQL driver, index advisor, explain, the registry's idle-pool close and the fatal error in `src/index.ts`) write unprefixed lines, while the rest use `log(level, ...)` with an `INFO:`/`WARNING:`/`ERROR:` prefix. Stderr mixes both styles and the severity of the unprefixed lines is lost. Move them to `log(level, ...)` with the right level. The CLI usage error in `src/cli.ts` stays unprefixed; if it is the only caller left, keep `logLine` for it alone. `parameterTypes` attempts Postgres refuses are each logged as "Error executing query" (up to 20 for one query, `src/sql/type-inference.ts`), so the level chosen for that line should suit an expected refusal.
-
 ## 2026-11-27 · Minor · Docs · Code comments cite upstream as the reason for behaviour
 
-About 12 lines in `src/` and 5 in `tests/` that mention upstream or Python, and two reasons in `oxlint.config.ts`, give upstream as the reason for a behaviour: inline lint-disable reasons ("as upstream does"), doc comments such as the one on `logLine` in `src/log.ts`, and test names such as "lists the eleven tools in upstream order". Since upstream is no longer a specification (`AGENTS.md`, "Upstream is a reference"), they read as constraints that no longer exist. Sweep them in one change: reword each one to give the real reason, or turn it into a TODO entry where the behaviour itself should change.
+About 11 lines in `src/` and 5 in `tests/` that mention upstream or Python, and two reasons in `oxlint.config.ts`, give upstream as the reason for a behaviour: inline lint-disable reasons ("as upstream does"), doc comments, and test names such as "lists the eleven tools in upstream order". Since upstream is no longer a specification (`AGENTS.md`, "Upstream is a reference"), they read as constraints that no longer exist. Sweep them in one change: reword each one to give the real reason, or turn it into a TODO entry where the behaviour itself should change.
 
 ## 2026-11-28 · Minor · Refactor · `SqlExecutor` carries parameters only `SafeSqlDriver` uses
 
@@ -112,3 +108,7 @@ _BREAKING CHANGE REQUIRED_
 ## 2026-12-22 · Minor · Bug · An empty result without columns from EXECUTE, FETCH or RETURNING says "No results"
 
 `execute_sql` answers "No results" when an `EXECUTE`, a `FETCH` or a `RETURNING t.*` gives no columns and no rows, although the statement returned a result set; a SELECT gives `[]`. `ClientExecutor.executeTable` (`src/sql/sql-driver.ts`) decides `hasResultSet` from the columns, the rows and, when both are empty, `endsWithSelect` (`src/sql/standalone.ts`), which knows only a SELECT. `pg` does tell the cases apart, in a private field: `_prebuiltEmptyResultObject` of its `Result` stays null unless Postgres sent a RowDescription. Reading it in `pgPool.queryArrays` would cover every statement and make `endsWithSelect` unnecessary, at the price of depending on a field `@types/pg` does not declare.
+
+## 2026-12-23 · Minor · Observability · A refused statement in a health check is logged at ERROR
+
+`section` in `src/database-health/database-health.ts` logs every failure of a single check at ERROR, a statement that Postgres or restricted mode refuses included, for example for a role without a privilege. The SQL driver and the tool log such a refusal at WARNING, so a filter on ERROR still shows the refusals of `analyze_db_health`. Choose the level with `isRefusal` (`src/sql/sql-driver.ts`) there too.

@@ -4,7 +4,7 @@ import tls from 'node:tls';
 import pg from 'pg';
 
 import { errorMessage } from '../errors.ts';
-import { log, logLine } from '../log.ts';
+import { log } from '../log.ts';
 import type { QueuedPool } from './connection-queue.ts';
 import { PoolClosedError, queuedPool } from './connection-queue.ts';
 import { inferParameterTypes } from './parameter-types.ts';
@@ -332,7 +332,7 @@ function cancelTarget(client: pg.PoolClient): CancelTarget | undefined {
     typeof backend.processID !== 'number' ||
     typeof backend.secretKey !== 'number'
   ) {
-    logLine('Cannot cancel query: backend key unavailable');
+    log('WARNING', 'Cannot cancel query: backend key unavailable');
     return undefined;
   }
   const ssl = 'ssl' in backend ? backend.ssl : false;
@@ -404,7 +404,7 @@ export function sendCancelRequest(target: CancelTarget): Promise<void> {
     const fail = (error: unknown): void => {
       if (!failed) {
         failed = true;
-        logLine(`Error sending cancel request: ${errorMessage(error)}`);
+        log('WARNING', `Error sending cancel request: ${errorMessage(error)}`);
       }
       live?.destroy();
       finish();
@@ -457,7 +457,7 @@ export function sendCancelRequest(target: CancelTarget): Promise<void> {
 function pgPool(config: pg.PoolConfig): PoolLike {
   const pool = new pg.Pool(config);
   pool.on('error', (error) => {
-    logLine(`Idle connection pool error: ${error.message}`);
+    log('WARNING', `Idle connection pool error: ${error.message}`);
   });
   return {
     async connect() {
@@ -487,7 +487,7 @@ function pgPool(config: pg.PoolConfig): PoolLike {
           try {
             await sendCancelRequest(target);
           } catch (error) {
-            logLine(`Error cancelling query: ${errorMessage(error)}`);
+            log('WARNING', `Error cancelling query: ${errorMessage(error)}`);
           }
         },
       };
@@ -606,7 +606,7 @@ function mapExecutionError(error: unknown, failure: ClientFailure | undefined, c
     failure.error.code === '57014' &&
     performance.now() - failure.sentAt >= statementTimeoutSeconds * 1000
   ) {
-    logLine(`Query execution timed out after ${statementTimeoutSeconds} seconds`);
+    log('ERROR', `Query execution timed out after ${statementTimeoutSeconds} seconds`);
     const Timeout = restrictedSession ? RestrictedQueryTimeoutError : QueryTimeoutError;
     return new Timeout(statementTimeoutSeconds, { cause: failure.error });
   }
@@ -763,20 +763,21 @@ async function executeWithClient<R>(
         await client.query('ROLLBACK');
       } catch (rollbackError) {
         reusable = false;
-        logLine(`Error rolling back transaction: ${errorMessage(rollbackError)}`);
+        log('ERROR', `Error rolling back transaction: ${errorMessage(rollbackError)}`);
       }
     }
-    logLine(`Error executing query: ${errorMessage(error)}`);
     const failure = client.clientCause(error);
+    // Judged on the client's error: a cancel can mask a connection that died under BEGIN. A non-Postgres error counts
+    // as lost too, because it is unclear whether the connection survived it.
+    const lost = failure !== undefined && !isStatementError(failure.error);
+    const expected = !lost && (signal?.aborted === true || isRefusal(error));
+    log(expected ? 'WARNING' : 'ERROR', `Error executing query: ${errorMessage(error)}`);
     const thrown = mapExecutionError(error, failure, {
       statementTimeoutSeconds,
       restrictedSession,
       signal,
       bodyStarted,
     });
-    // Judged on the client's error: a cancel can mask a connection that died under BEGIN. A non-Postgres error counts
-    // as lost too, because it is unclear whether the connection survived it.
-    const lost = failure !== undefined && !isStatementError(failure.error);
     const cancelled = thrown instanceof QueryCancelledError;
     if (lost || (cancelled && bodyStarted)) {
       reusable = false;
@@ -864,7 +865,7 @@ export class DbConnPool {
     this.#isValid = false;
     if (stale) {
       stale.end().catch((error: unknown) => {
-        logLine(`Error closing connection pool: ${errorMessage(error)}`);
+        log('ERROR', `Error closing connection pool: ${errorMessage(error)}`);
       });
     }
 
@@ -897,7 +898,7 @@ export class DbConnPool {
       try {
         await this.#pool.end();
       } catch (error) {
-        logLine(`Error closing connection pool: ${errorMessage(error)}`);
+        log('ERROR', `Error closing connection pool: ${errorMessage(error)}`);
       } finally {
         this.#pool = null;
         this.#isValid = false;

@@ -459,14 +459,13 @@ export function sendCancelRequest(target: CancelTarget): Promise<void> {
  */
 function arrayResult(result: pg.QueryArrayResult): ArrayResultLike {
   const { fields, rows } = result;
-  const view: object = result;
   return {
     fields,
     rows,
     hasResultSet:
       fields.length > 0 ||
       rows.length > 0 ||
-      ('_prebuiltEmptyResultObject' in view && view._prebuiltEmptyResultObject !== null),
+      ('_prebuiltEmptyResultObject' in result && Boolean(result._prebuiltEmptyResultObject)),
   };
 }
 

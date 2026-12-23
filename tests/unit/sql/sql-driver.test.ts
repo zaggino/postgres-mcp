@@ -38,6 +38,17 @@ function issued(fake: ReturnType<typeof createFakePool>): string[] {
   return fake.queries.map((q) => q.text).slice(1);
 }
 
+/** The stderr lines written while `run` runs. */
+async function loggedDuring(run: () => Promise<void>): Promise<unknown[]> {
+  const stderr = vi.spyOn(process.stderr, 'write').mockReturnValue(true);
+  try {
+    await run();
+    return stderr.mock.calls.map(([line]) => line);
+  } finally {
+    stderr.mockRestore();
+  }
+}
+
 test('a read-only driver wraps the query in a read-only transaction rolled back afterwards', async () => {
   const { fake, driver } = driverFor(
     ({ text }) => (text === 'SELECT * FROM test' ? [rowsResult(TWO_ROWS)] : [noRowsResult]),
@@ -233,7 +244,13 @@ test('a precheck that returns no result refuses the call, never sends the query 
 test.each([
   { failure: 'a statement Postgres rejects', error: databaseError('no such table', '42P01'), level: 'WARNING' },
   { failure: 'a cancelled call', error: databaseError('canceling statement', '57014'), cancel: true, level: 'WARNING' },
-  { failure: 'a lost connection', error: new Error('socket hang up'), level: 'ERROR' },
+  { failure: 'a server timeout', error: databaseError('statement timeout', '57014'), level: 'ERROR' },
+  {
+    failure: 'a connection lost in a cancelled call',
+    error: new Error('socket hang up'),
+    cancel: true,
+    level: 'ERROR',
+  },
 ])('$failure is logged at $level', async ({ error, cancel, level }) => {
   const controller = new AbortController();
   const { conn } = driverFor(({ text }) => {
@@ -246,14 +263,19 @@ test.each([
     return [noRowsResult];
   });
   const driver = new SqlDriver({ conn, signal: controller.signal });
-  const stderr = vi.spyOn(process.stderr, 'write').mockReturnValue(true);
-  try {
-    await expect(queryRows(driver, 'SELECT 2')).rejects.toBeInstanceOf(Error);
 
-    expect(stderr.mock.calls.map(([line]) => line)).toContain(`${level}: Error executing query: ${error.message}\n`);
-  } finally {
-    stderr.mockRestore();
-  }
+  const logged = await loggedDuring(() => expect(queryRows(driver, 'SELECT 2')).rejects.toBeInstanceOf(Error));
+
+  expect(logged).toContain(`${level}: Error executing query: ${error.message}\n`);
+});
+
+test('a call restricted mode refuses is logged at WARNING', async () => {
+  const { driver } = driverFor();
+  const refuse = () => Promise.reject(new CallRefusedError('not allowed'));
+
+  const logged = await loggedDuring(() => expect(driver.transaction(refuse)).rejects.toThrow('not allowed'));
+
+  expect(logged).toContain('WARNING: Error executing query: not allowed\n');
 });
 
 test('a lost connection destroys the client and makes the next call reconnect', async () => {

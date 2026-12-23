@@ -766,18 +766,18 @@ async function executeWithClient<R>(
         log('ERROR', `Error rolling back transaction: ${errorMessage(rollbackError)}`);
       }
     }
-    const expected = signal?.aborted === true || isRefusal(error);
-    log(expected ? 'WARNING' : 'ERROR', `Error executing query: ${errorMessage(error)}`);
     const failure = client.clientCause(error);
+    // Judged on the client's error: a cancel can mask a connection that died under BEGIN. A non-Postgres error counts
+    // as lost too, because it is unclear whether the connection survived it.
+    const lost = failure !== undefined && !isStatementError(failure.error);
+    const expected = !lost && (signal?.aborted === true || isRefusal(error));
+    log(expected ? 'WARNING' : 'ERROR', `Error executing query: ${errorMessage(error)}`);
     const thrown = mapExecutionError(error, failure, {
       statementTimeoutSeconds,
       restrictedSession,
       signal,
       bodyStarted,
     });
-    // Judged on the client's error: a cancel can mask a connection that died under BEGIN. A non-Postgres error counts
-    // as lost too, because it is unclear whether the connection survived it.
-    const lost = failure !== undefined && !isStatementError(failure.error);
     const cancelled = thrown instanceof QueryCancelledError;
     if (lost || (cancelled && bodyStarted)) {
       reusable = false;

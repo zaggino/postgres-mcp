@@ -60,17 +60,6 @@ The function allowlist in `src/sql/allowlists.ts` is checked by name, and the sh
 
 Since domain CHECKs moved to a name-independent arm, `typeArm` in `src/sql/shadow-check.ts` only refuses a named type that reaches the target of a cast function no trusted owner owns, and needs a recursive `pg_type` query, `UsedNames.types` and `#recordCallable` in `src/sql/query-validator.ts`, and refuses a qualified column named like such a type. Dropping the context and JSON filter from the unseen-cast arm, so that every call is refused while any cast function no trusted owner owns exists, refuses a strict superset and would delete all of that, but refuses every call in a database with an untrusted explicit cast instead of only the calls that name its type. Decide whether that trade is worth it.
 
-## 2026-12-10 · Minor · Tests · Discovery server and pool retirement paths without a test
-
-Four paths in the server resolution and pool retirement have no unit test:
-
-- `IdlePool.retire()` in `src/database-registry.ts`: that it still settles when the pool's close fails; and that the registry drops a retired pool that closed by itself from its retired set, so `closeAll` does not end it again.
-- `resolveServer` in `src/config.ts`: that a `${VAR}` holding a string that is not a URL resolves to the error with an empty label.
-- The registry listing: that a server whose resolved URI is an error with a non-empty label lists that label as `server` and names it in the unknown-name message. The existing case uses an empty label.
-- The `${VAR}` success path: that an expanded URI gets the port and database defaults and its label. The resolution table in `tests/unit/config.test.ts` feeds only literal URIs.
-
-Add the retirement and listing cases to `tests/unit/database-registry.test.ts` and the resolution cases to `tests/unit/config.test.ts`.
-
 ## 2026-12-21 · Minor · Feature · Statements newer than the parser always run in a transaction
 
 `standaloneStatement` (`src/sql/standalone.ts`) treats SQL that `libpg-query` 18 cannot parse as an ordinary statement, so one that PostgreSQL 19 added and refuses inside a transaction, such as `REPACK`, fails in unrestricted `execute_sql`. Add its node type once the parser knows it. For the same reason `explain_query` refuses a query with PostgreSQL 19-only syntax (`requireOneStatement` in `src/sql/one-statement.ts`), which a parser upgrade alone fixes. `endsTransaction` (`src/sql/standalone.ts`) does not see a `COMMIT` in SQL the parser cannot read either, so when the array-type lookup then fails, `execute_sql` says that the statement was rolled back although the work before the `COMMIT` remains.

@@ -5,6 +5,7 @@ import { expect, it as test, vi } from 'vitest';
 import { DatabaseRegistry } from '../../src/database-registry.ts';
 import { createServer } from '../../src/server.ts';
 import { AccessMode } from '../../src/sql/driver-factory.ts';
+import { QueryCancelledError } from '../../src/sql/sql-driver.ts';
 import type { QueryHandler } from '../support/fake-pool.ts';
 import { createFakePool, databaseError, noRowsResult, rowsResult } from '../support/fake-pool.ts';
 import { connectClient } from '../support/mcp-client.ts';
@@ -113,6 +114,15 @@ test('a tool failure that is not a Postgres rejection is logged with the tool la
 
   expect(result).toEqual({ content: [{ type: 'text', text: 'Error: socket hang up' }], isError: true });
   expect(logged).toContain('ERROR: Error listing schemas: socket hang up\n');
+});
+
+test.each([
+  { failure: 'a statement Postgres rejects', error: databaseError('permission denied', '42501') },
+  { failure: 'a cancelled call', error: new QueryCancelledError() },
+])('$failure is logged with the tool label at WARNING', async ({ error }) => {
+  const { logged } = await callFailingTool('list_schemas', {}, () => error);
+
+  expect(logged).toContain(`WARNING: Error listing schemas: ${error.message}\n`);
 });
 
 test.each([

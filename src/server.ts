@@ -9,6 +9,7 @@ import { log } from './log.ts';
 import { RunningCalls } from './running-calls.ts';
 import { serverInstructions } from './server-instructions.ts';
 import { AccessMode } from './sql/driver-factory.ts';
+import { isRefusal, QueryCancelledError } from './sql/sql-driver.ts';
 import type { DatabaseTool } from './tools/define.ts';
 import { analyzeQueryIndexesTool, analyzeWorkloadIndexesTool } from './tools/index-advisor.ts';
 import { analyzeDbHealthTool, getTopQueriesTool } from './tools/monitoring.ts';
@@ -34,6 +35,12 @@ function databaseTools(accessMode: AccessMode): DatabaseTool[] {
     getTopQueriesTool,
     executeSqlTool(accessMode),
   ];
+}
+
+/** Logs a tool's failure; a refused statement and a cancelled call are no failure of the server. */
+function logToolFailure(errorLog: string, error: unknown): void {
+  const expected = isRefusal(error) || error instanceof QueryCancelledError;
+  log(expected ? 'WARNING' : 'ERROR', `${errorLog}: ${errorMessage(error)}`);
 }
 
 /** Build an MCP server with every tool registered against the registry's databases and access mode. */
@@ -73,7 +80,7 @@ export function createServer(registry: DatabaseRegistry): McpServer {
           );
         } catch (error) {
           if (!(error instanceof UsageError)) {
-            log('ERROR', `${errorLog}: ${errorMessage(error)}`);
+            logToolFailure(errorLog, error);
           }
           return tool.failure(error);
         }
@@ -97,7 +104,7 @@ export function createServer(registry: DatabaseRegistry): McpServer {
       try {
         return formatTextResponse(toJson(await registry.list({ signal })));
       } catch (error) {
-        log('ERROR', `Error listing databases: ${errorMessage(error)}`);
+        logToolFailure('Error listing databases', error);
         return formatError(error);
       }
     }

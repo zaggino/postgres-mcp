@@ -108,7 +108,3 @@ _BREAKING CHANGE REQUIRED_
 ## 2026-12-22 · Minor · Bug · An empty result without columns from EXECUTE, FETCH or RETURNING says "No results"
 
 `execute_sql` answers "No results" when an `EXECUTE`, a `FETCH` or a `RETURNING t.*` gives no columns and no rows, although the statement returned a result set; a SELECT gives `[]`. `ClientExecutor.executeTable` (`src/sql/sql-driver.ts`) decides `hasResultSet` from the columns, the rows and, when both are empty, `endsWithSelect` (`src/sql/standalone.ts`), which knows only a SELECT. `pg` does tell the cases apart, in a private field: `_prebuiltEmptyResultObject` of its `Result` stays null unless Postgres sent a RowDescription. Reading it in `pgPool.queryArrays` would cover every statement and make `endsWithSelect` unnecessary, at the price of depending on a field `@types/pg` does not declare.
-
-## 2026-12-23 · Minor · Observability · A refused or cancelled tool call is also logged at ERROR
-
-`registerDatabaseTool` in `src/server.ts` logs every tool failure except a `UsageError` at ERROR, under the tool's `errorLog` text. A statement Postgres or restricted mode refuses, or a call the client cancels, therefore appears twice: at WARNING from `executeWithClient` (`src/sql/sql-driver.ts`) and at ERROR from the tool. For `execute_sql` both lines read "Error executing query". A filter on ERROR still shows every refusal that fails a call. Decide whether the tool's line should be WARNING for `isRefusal` errors and `QueryCancelledError`.

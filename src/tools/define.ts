@@ -12,7 +12,7 @@ interface ToolConfig<Shape extends z.ZodRawShape> {
   readonly name: string;
   readonly description: string;
   readonly annotations: ToolAnnotations;
-  /** Prefix of the ERROR line logged for a failure that is not a UsageError. */
+  /** Starts the message logged for a failure that is not a UsageError. */
   readonly errorLog: string;
   /** Without `database`, which every database tool gets on registration. */
   readonly inputSchema: Shape;

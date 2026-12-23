@@ -67,7 +67,10 @@ export async function placeNodes(stmt: AstNode, catalog: CatalogColumns): Promis
     const place = places[index];
     if (place) {
       const { depth, level, item, name } = place;
-      const [only, ...others] = items.get(level)?.get(name) ?? [];
+      const written = [...(items.get(level)?.get(name) ?? [])];
+      // The alias of a USING clause names a column that a FROM item has too, so it counts only when no item is written.
+      const sources = written.filter((position) => position >= 0);
+      const [only, ...others] = sources.length > 0 ? sources : written;
       columns.set(ref, { depth, item: item ?? (others.length === 0 ? only : undefined), name });
     }
   }

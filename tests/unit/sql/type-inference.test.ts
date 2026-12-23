@@ -137,6 +137,11 @@ test.each([
     'SELECT to_char(x.created, $1) FROM s JOIN u USING (created) AS x GROUP BY to_char(created, $1)',
   ],
   [
+    'the alias of a USING clause elsewhere in the query does not part the copies of a column it names',
+    'SELECT to_char(s.created, $1) FROM s JOIN u USING (created) AS x WHERE x.created IS NOT NULL GROUP BY to_char(created, $2)',
+    'SELECT to_char(s.created, $1) FROM s JOIN u USING (created) AS x WHERE x.created IS NOT NULL GROUP BY to_char(created, $1)',
+  ],
+  [
     'a column outside a USING clause with an alias shares the number with and without its table',
     'SELECT to_char(s.n, $1) FROM s JOIN u USING (created) AS x GROUP BY to_char(n, $2)',
     'SELECT to_char(s.n, $1) FROM s JOIN u USING (created) AS x GROUP BY to_char(n, $1)',

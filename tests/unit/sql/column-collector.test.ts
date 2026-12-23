@@ -422,8 +422,8 @@ test.each<[string, string, Roles]>([
     { a: { x: 'equality' } },
   ],
   [
-    'a table beside the join does not get a column of the join alias',
-    'SELECT 1 FROM (a JOIN b ON true) AS j, orders WHERE j.x = 1',
+    'the tables before and after the join do not get a column of the join alias',
+    'SELECT 1 FROM orders, (a JOIN b ON true) AS j, public.items WHERE j.x = 1',
     { a: { x: 'equality' } },
   ],
   [
@@ -435,6 +435,11 @@ test.each<[string, string, Roles]>([
     'a name that the column aliases of a join introduce is credited to no table',
     'SELECT 1 FROM (a JOIN b ON true) AS j(p, q, y) WHERE j.y = 1',
     {},
+  ],
+  [
+    'a column that the column aliases of a join leave alone is credited to its table',
+    'SELECT 1 FROM (a JOIN b ON true) AS j(p) WHERE j.x = 1',
+    { a: { x: 'equality' } },
   ],
   [
     'a schema-qualified column is credited to a table written without its schema',
@@ -452,7 +457,13 @@ test.each<[string, string, Roles]>([
     { a: { id: 'equality' }, b: { id: 'equality' } },
   ],
 ])('a qualified column: %s', async (_behaviour, sql, expected) => {
-  const catalog = { a: ['id', 'x'], b: ['id', 'y'], orders: ['id', 'x', 'total'], 'public.orders': ['total'] };
+  const catalog = {
+    a: ['id', 'x'],
+    b: ['id', 'y'],
+    orders: ['id', 'x', 'total'],
+    'public.orders': ['total'],
+    'public.items': ['x'],
+  };
 
   await expect(rolesOf(sql, catalog)).resolves.toEqual(expected);
 });
@@ -903,11 +914,6 @@ test.each<[string, string, unknown[]]>([
       { param: '$2', use: 'unit' },
       { param: '$3', use: 'equality', column: age },
     ],
-  ],
-  [
-    'a column qualified with a join alias is placed on the table of the join that has it',
-    'SELECT 1 FROM (users JOIN orders ON true) AS j WHERE j.total = $1',
-    [{ param: '$1', use: 'equality', column: total }],
   ],
   [
     'a column qualified with a join alias is followed into a derived table of the join',

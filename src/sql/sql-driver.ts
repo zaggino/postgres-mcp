@@ -10,7 +10,6 @@ import { PoolClosedError, queuedPool } from './connection-queue.ts';
 import { inferParameterTypes } from './parameter-types.ts';
 import type { SessionOptions } from './session.ts';
 import { resetSession, sessionSettings } from './session.ts';
-import { endsWithSelect } from './standalone.ts';
 import { customTypes } from './type-parsers.ts';
 
 const URL_PREFIX = /^(?<scheme>[a-zA-Z][a-zA-Z0-9+.-]*):\/\/(?<netloc>[^/?#]*)/u;
@@ -38,16 +37,15 @@ export interface TableColumn {
 export interface Table {
   columns: readonly TableColumn[];
   rows: unknown[][];
-  /**
-   * Whether the statement returned a result set, which can have no columns (`SELECT FROM t`). False too for one with no
-   * columns and no rows that did not come from a SELECT (an `EXECUTE` or `FETCH`).
-   */
+  /** Whether the statement returned a result set, which can have no columns (`SELECT FROM t`). */
   hasResultSet: boolean;
 }
 
 export interface ArrayResultLike {
   fields: readonly { name: string; dataTypeID: number }[];
   rows: unknown[][];
+  /** Whether Postgres sent a result set, which `fields` and `rows` cannot show for one with no columns and no rows. */
+  hasResultSet: boolean;
 }
 
 export interface QueryResultLike {
@@ -454,6 +452,24 @@ export function sendCancelRequest(target: CancelTarget): Promise<void> {
   });
 }
 
+/**
+ * pg reports no result set and an empty one without columns alike, except in the private `_prebuiltEmptyResultObject`,
+ * which stays null unless Postgres sent a RowDescription. Columns or rows count on their own, so only empty results
+ * without columns depend on it.
+ */
+function arrayResult(result: pg.QueryArrayResult): ArrayResultLike {
+  const { fields, rows } = result;
+  const view: object = result;
+  return {
+    fields,
+    rows,
+    hasResultSet:
+      fields.length > 0 ||
+      rows.length > 0 ||
+      ('_prebuiltEmptyResultObject' in view && view._prebuiltEmptyResultObject !== null),
+  };
+}
+
 function pgPool(config: pg.PoolConfig): PoolLike {
   const pool = new pg.Pool(config);
   pool.on('error', (error) => {
@@ -474,7 +490,7 @@ function pgPool(config: pg.PoolConfig): PoolLike {
             text,
             rowMode: 'array',
           });
-          return Array.isArray(result) ? result : [result];
+          return (Array.isArray(result) ? result : [result]).map(arrayResult);
         },
         release(destroy) {
           client.release(destroy);
@@ -983,13 +999,10 @@ class ClientExecutor implements QueryExecutor {
 
   async executeTable(query: string, options: QueryOptions = {}): Promise<Table> {
     const last = await this.#send(options, () => this.#client.queryArrays(query));
-    const columns = last ? last.fields.map((field) => ({ name: field.name, typeOid: field.dataTypeID })) : [];
-    const rows = last ? last.rows : [];
     return {
-      columns,
-      rows,
-      // `fields` and `rows` are empty both for no result set and for one with no columns and no rows.
-      hasResultSet: columns.length > 0 || rows.length > 0 || (await endsWithSelect(query)),
+      columns: last ? last.fields.map((field) => ({ name: field.name, typeOid: field.dataTypeID })) : [],
+      rows: last ? last.rows : [],
+      hasResultSet: last?.hasResultSet ?? false,
     };
   }
 }

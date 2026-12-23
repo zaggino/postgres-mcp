@@ -193,6 +193,8 @@ describeWithPostgres('execute_sql value types', ({ connectionString }) => {
     { sql: 'SELECT FROM generate_series(1,2)', expected: '[{},{}]' },
     { sql: 'SELECT WHERE false', expected: '[]' },
     { sql: 'CREATE TEMP TABLE z AS SELECT', expected: 'No results' },
+    { sql: 'PREPARE empty_p AS SELECT WHERE false; EXECUTE empty_p', expected: '[]' },
+    { sql: 'DECLARE empty_c CURSOR FOR SELECT WHERE false; FETCH empty_c', expected: '[]' },
   ])('answers $sql with $expected', async ({ sql, expected }) => {
     if (!client) {
       throw new Error('Client was not set up');

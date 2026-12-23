@@ -104,7 +104,3 @@ The walk in `src/sql/column-collector.ts` has no scope for the target table of a
 _BREAKING CHANGE REQUIRED_
 
 `before_explain_plan`, `after_explain_plan` and `explain_plan_diff` in `src/index/advisor-result.ts` are always strings, because an unreadable plan fails the call, but the output schema declares them nullable. Drop `.nullable()`. Clients cache the schema, so narrowing the type breaks it.
-
-## 2026-12-22 · Minor · Bug · An empty result without columns from EXECUTE, FETCH or RETURNING says "No results"
-
-`execute_sql` answers "No results" when an `EXECUTE`, a `FETCH` or a `RETURNING t.*` gives no columns and no rows, although the statement returned a result set; a SELECT gives `[]`. `ClientExecutor.executeTable` (`src/sql/sql-driver.ts`) decides `hasResultSet` from the columns, the rows and, when both are empty, `endsWithSelect` (`src/sql/standalone.ts`), which knows only a SELECT. `pg` does tell the cases apart, in a private field: `_prebuiltEmptyResultObject` of its `Result` stays null unless Postgres sent a RowDescription. Reading it in `pgPool.queryArrays` would cover every statement and make `endsWithSelect` unnecessary, at the price of depending on a field `@types/pg` does not declare.

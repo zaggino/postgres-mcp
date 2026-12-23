@@ -24,11 +24,12 @@ export function arrayRowsResult(names: string[], rows: unknown[][], typeOids: nu
   return {
     rows,
     fields: names.map((name, index) => ({ name, dataTypeID: typeOids[index] ?? pg.types.builtins.TEXT })),
+    hasResultSet: true,
   };
 }
 
 function isArrayResult(result: QueryResultLike | ArrayResultLike): result is ArrayResultLike {
-  return result.rows.some((row) => Array.isArray(row)) || result.fields.some((field) => 'dataTypeID' in field);
+  return 'hasResultSet' in result;
 }
 
 function toArrayResult(result: QueryResultLike | ArrayResultLike): ArrayResultLike {
@@ -39,6 +40,7 @@ function toArrayResult(result: QueryResultLike | ArrayResultLike): ArrayResultLi
   return {
     fields: result.fields.map((field) => ({ name: field.name, dataTypeID: pg.types.builtins.TEXT })),
     rows: result.rows.map((row) => names.map((name) => row[name])),
+    hasResultSet: result.fields.length > 0,
   };
 }
 

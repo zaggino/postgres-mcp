@@ -59,7 +59,7 @@
     "oxlint-tsgolint": "7.0.2008",
     "testcontainers": "12.2.2",
     "tsdown": "0.23.7",
-    "typescript": "7.0.2",
+    "typescript": "7.1.2",
     "ultracite": "8.3.1",
     "vitest": "5.1.1"
   },

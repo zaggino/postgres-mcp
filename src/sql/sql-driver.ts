@@ -9,7 +9,7 @@ import type { QueuedPool } from './connection-queue.ts';
 import { PoolClosedError, queuedPool } from './connection-queue.ts';
 import { inferParameterTypes } from './parameter-types.ts';
 import type { SessionOptions } from './session.ts';
-import { resetSession, sessionSettings } from './session.ts';
+import { HypopgPresence, resetSession, sessionSettings } from './session.ts';
 import { customTypes } from './type-parsers.ts';
 
 const URL_PREFIX = /^(?<scheme>[a-zA-Z][a-zA-Z0-9+.-]*):\/\/(?<netloc>[^/?#]*)/u;
@@ -628,26 +628,36 @@ function mapExecutionError(error: unknown, failure: ClientFailure | undefined, c
   return error;
 }
 
+/** SQL that names hypopg or could install it. */
+const NAMES_HYPOPG = /hypopg|extension/iu;
+
 /**
  * Wraps a checked-out client and remembers every error it throws with when its statement was sent, so a failure can
- * be traced to the client and a timeout measured per statement, as Postgres applies statement_timeout.
+ * be traced to the client and a timeout measured per statement, as Postgres applies statement_timeout. It also
+ * remembers whether a statement named hypopg, for the session reset.
  */
 class RecordingClient implements ClientLike {
   readonly #client: ClientLike;
   readonly #thrown = new WeakMap<object, number>();
+  #namedHypopg = false;
 
   constructor(client: ClientLike) {
     this.#client = client;
   }
 
+  /** Whether a statement sent so far names hypopg or an extension. */
+  get namedHypopg(): boolean {
+    return this.#namedHypopg;
+  }
+
   query(text: string, values?: readonly unknown[]): Promise<QueryResultLike[]> {
-    return this.#record(() =>
+    return this.#record(text, () =>
       values !== undefined && values.length > 0 ? this.#client.query(text, values) : this.#client.query(text)
     );
   }
 
   queryArrays(text: string): Promise<ArrayResultLike[]> {
-    return this.#record(() => this.#client.queryArrays(text));
+    return this.#record(text, () => this.#client.queryArrays(text));
   }
 
   release(destroy?: boolean): void {
@@ -673,7 +683,8 @@ class RecordingClient implements ClientLike {
     return undefined;
   }
 
-  async #record<T>(send: () => Promise<T>): Promise<T> {
+  async #record<T>(text: string, send: () => Promise<T>): Promise<T> {
+    this.#namedHypopg ||= NAMES_HYPOPG.test(text);
     const sentAt = performance.now();
     try {
       return await send();
@@ -719,8 +730,8 @@ function transactionStatements(readOnly: boolean): { begin: string; end: string 
 }
 
 /** Resets the client's session, then releases the client, or destroys it when the reset failed. */
-async function resetAndRelease(client: ClientLike): Promise<void> {
-  const reset = await resetSession(client);
+async function resetAndRelease(client: RecordingClient, hypopg: HypopgPresence): Promise<void> {
+  const reset = await resetSession(client, hypopg, client.namedHypopg);
   client.release(!reset);
 }
 
@@ -808,7 +819,7 @@ async function executeWithClient<R>(
   } finally {
     // A destroyed connection takes its session state with it, so only a connection going back to the pool is reset.
     if (reusable) {
-      onReset(resetAndRelease(client));
+      onReset(resetAndRelease(client, conn.hypopg));
     } else {
       client.release(true);
     }
@@ -818,6 +829,8 @@ async function executeWithClient<R>(
 /** Database connection manager wrapping a node-postgres pool. */
 export class DbConnPool {
   connectionUrl: string | undefined;
+  /** What the session resets of this pool's connections know about hypopg. */
+  readonly hypopg = new HypopgPresence();
   #pool: QueuedPool | null = null;
   #isValid = false;
   #lastError: string | null;

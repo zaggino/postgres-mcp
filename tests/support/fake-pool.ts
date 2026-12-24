@@ -55,7 +55,7 @@ export function databaseError(message: string, code: string): pg.DatabaseError {
 
 export interface FakePoolOptions {
   /** The hypopg functions the session reset's lookup finds; none by default. */
-  hypopgFunctions?: { nspname: string; proname: string }[];
+  hypopgFunctions?: { nspname: string; proname: string; loaded: boolean }[];
   /** Makes the hypopg call of the session reset fail. */
   failReset?: boolean;
   /** Holds every session reset until it resolves. */

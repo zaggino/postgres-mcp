@@ -82,4 +82,50 @@ describeWithPostgres('session reset with a real database', (postgres) => {
       await queryRows(sqlDriver, 'DROP TABLE IF EXISTS session_reset_t');
     }
   });
+
+  test('the reset does not load hypopg on a connection that has not used it', async () => {
+    const first = cell.single(await queryRows(sqlDriver, 'SELECT pg_backend_pid() AS pid'));
+
+    const second = cell.single(
+      await queryRows(
+        sqlDriver,
+        `SELECT pg_backend_pid() AS pid,
+                (SELECT count(*) FROM pg_extension WHERE extname = 'hypopg') AS installed,
+                current_setting('hypopg.enabled', true) AS enabled`
+      )
+    );
+
+    expect(cell.int8(second, 'installed')).toBe(1);
+    expect(cell.integer(second, 'pid')).toBe(cell.integer(first, 'pid'));
+    expect(second.enabled).toBeNull();
+  });
+
+  test('hypothetical indexes do not outlive the call when hypopg was installed after a reset found none', async () => {
+    await queryRows(sqlDriver, 'DROP EXTENSION IF EXISTS hypopg');
+    try {
+      await queryRows(sqlDriver, 'CREATE TABLE session_reset_late (id int)');
+      await queryRows(sqlDriver, 'CREATE EXTENSION hypopg');
+      const first = cell.single(
+        await queryRows(
+          sqlDriver,
+          `SELECT hypopg_create_index('CREATE INDEX ON session_reset_late (id)');
+           SELECT pg_backend_pid() AS pid, (SELECT count(*) FROM hypopg_list_indexes) AS hypothetical`
+        )
+      );
+
+      const second = cell.single(
+        await queryRows(
+          sqlDriver,
+          'SELECT pg_backend_pid() AS pid, (SELECT count(*) FROM hypopg_list_indexes) AS hypothetical'
+        )
+      );
+
+      expect(cell.int8(first, 'hypothetical')).toBe(1);
+      expect(cell.integer(second, 'pid')).toBe(cell.integer(first, 'pid'));
+      expect(cell.int8(second, 'hypothetical')).toBe(0);
+    } finally {
+      await queryRows(sqlDriver, 'DROP TABLE IF EXISTS session_reset_late');
+      await queryRows(sqlDriver, 'CREATE EXTENSION IF NOT EXISTS hypopg');
+    }
+  });
 });

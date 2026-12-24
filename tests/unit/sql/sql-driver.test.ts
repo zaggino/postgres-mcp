@@ -19,7 +19,7 @@ import {
   RestrictedQueryTimeoutError,
   SqlDriver,
 } from '../../../src/sql/sql-driver.ts';
-import type { QueryHandler } from '../../support/fake-pool.ts';
+import type { FakePoolOptions, QueryHandler } from '../../support/fake-pool.ts';
 import { createFakePool, databaseError, noRowsResult, rowsResult } from '../../support/fake-pool.ts';
 
 const TWO_ROWS = [
@@ -97,8 +97,8 @@ test('a statement Postgres rejects is rolled back and keeps the pool and its con
 });
 
 const HYPO_FUNCTIONS = [
-  { nspname: 'Hypo Schema', proname: 'hypopg_reset' },
-  { nspname: 'Hypo Schema', proname: 'hypopg_unhide_all_indexes' },
+  { nspname: 'Hypo Schema', proname: 'hypopg_reset', loaded: true },
+  { nspname: 'Hypo Schema', proname: 'hypopg_unhide_all_indexes', loaded: true },
 ];
 const HYPO_CALL = 'SELECT "Hypo Schema"."hypopg_reset"(); SELECT "Hypo Schema"."hypopg_unhide_all_indexes"()';
 
@@ -126,8 +126,61 @@ test('the session is reset on the same connection after a committed call and aft
     'SELEC 1',
     'ROLLBACK',
     DISCARD_ALL,
-    HYPOPG_RESET_FUNCTIONS,
   ]);
+});
+
+test('a reset looks for hypopg again after a call that names an extension, and once a minute has passed', async () => {
+  let now = 1000;
+  const clock = vi.spyOn(performance, 'now').mockImplementation(() => now);
+  try {
+    const { fake, driver } = driverFor();
+    const resetOf = async (query: string): Promise<string[]> => {
+      const [sent, released] = [fake.resets.length, fake.releases.length];
+      await driver.executeResultSet(query);
+      await expect.poll(() => fake.releases.length).toBeGreaterThan(released);
+      // The first call also releases the connection probe's client, before its own reset has ended.
+      await setImmediate();
+      return fake.resets.slice(sent).map(({ text }) => text);
+    };
+
+    await expect(resetOf('SELECT 1')).resolves.toEqual([DISCARD_ALL, HYPOPG_RESET_FUNCTIONS]);
+    await expect(resetOf('SELECT 2')).resolves.toEqual([DISCARD_ALL]);
+    await expect(resetOf('create Extension hypopg')).resolves.toEqual([DISCARD_ALL, HYPOPG_RESET_FUNCTIONS]);
+    await expect(resetOf('SELECT HypoPG_reset()')).resolves.toEqual([DISCARD_ALL, HYPOPG_RESET_FUNCTIONS]);
+    now += 59_999;
+    await expect(resetOf('SELECT 3')).resolves.toEqual([DISCARD_ALL]);
+    now += 1;
+    await expect(resetOf('SELECT 4')).resolves.toEqual([DISCARD_ALL, HYPOPG_RESET_FUNCTIONS]);
+  } finally {
+    clock.mockRestore();
+  }
+});
+
+test('a reset that finds hypopg makes the later resets of the pool look for it too', async () => {
+  const options: FakePoolOptions = {};
+  const fake = createFakePool(undefined, options);
+  const driver = new SqlDriver({ conn: new DbConnPool('postgresql://user:pass@localhost/db', () => fake.pool) });
+
+  await driver.executeResultSet('SELECT 1');
+  await expect.poll(() => fake.releases).toHaveLength(2);
+  options.hypopgFunctions = HYPO_FUNCTIONS.map((found) => ({ ...found, loaded: false }));
+  await driver.executeResultSet('CREATE EXTENSION hypopg');
+  await driver.executeResultSet('SELECT 2');
+
+  await expect.poll(() => fake.releases).toHaveLength(4);
+  expect(fake.log.slice(-2)).toEqual([DISCARD_ALL, HYPOPG_RESET_FUNCTIONS]);
+});
+
+test('the reset does not call the hypopg functions on a connection that has not loaded the library', async () => {
+  const fake = createFakePool(undefined, {
+    hypopgFunctions: HYPO_FUNCTIONS.map((found) => ({ ...found, loaded: false })),
+  });
+  const driver = new SqlDriver({ conn: new DbConnPool('postgresql://user:pass@localhost/db', () => fake.pool) });
+
+  await driver.executeResultSet('SELECT 2');
+
+  await expect.poll(() => fake.releases).toEqual([undefined, false]);
+  expect(fake.resets.map((q) => q.text)).toEqual([DISCARD_ALL, HYPOPG_RESET_FUNCTIONS]);
 });
 
 test('the reset calls the hypopg functions it finds, schema-qualified and quoted, in one statement', async () => {

@@ -19,7 +19,7 @@ import {
   RestrictedQueryTimeoutError,
   SqlDriver,
 } from '../../../src/sql/sql-driver.ts';
-import type { QueryHandler } from '../../support/fake-pool.ts';
+import type { FakePoolOptions, QueryHandler } from '../../support/fake-pool.ts';
 import { createFakePool, databaseError, noRowsResult, rowsResult } from '../../support/fake-pool.ts';
 
 const TWO_ROWS = [
@@ -154,6 +154,21 @@ test('a reset looks for hypopg again after a call that names an extension, and o
   } finally {
     clock.mockRestore();
   }
+});
+
+test('a reset that finds hypopg makes the later resets of the pool look for it too', async () => {
+  const options: FakePoolOptions = {};
+  const fake = createFakePool(undefined, options);
+  const driver = new SqlDriver({ conn: new DbConnPool('postgresql://user:pass@localhost/db', () => fake.pool) });
+
+  await driver.executeResultSet('SELECT 1');
+  await expect.poll(() => fake.releases).toHaveLength(2);
+  options.hypopgFunctions = HYPO_FUNCTIONS.map((found) => ({ ...found, loaded: false }));
+  await driver.executeResultSet('CREATE EXTENSION hypopg');
+  await driver.executeResultSet('SELECT 2');
+
+  await expect.poll(() => fake.releases).toHaveLength(4);
+  expect(fake.log.slice(-2)).toEqual([DISCARD_ALL, HYPOPG_RESET_FUNCTIONS]);
 });
 
 test('the reset does not call the hypopg functions on a connection that has not loaded the library', async () => {

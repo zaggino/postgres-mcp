@@ -89,3 +89,11 @@ The walk in `src/sql/column-collector.ts` has no scope for the target table of a
 _BREAKING CHANGE REQUIRED_
 
 `before_explain_plan`, `after_explain_plan` and `explain_plan_diff` in `src/index/advisor-result.ts` are always strings, because an unreadable plan fails the call, but the output schema declares them nullable. Drop `.nullable()`. Clients cache the schema, so narrowing the type breaks it.
+
+## 2026-12-24 · Minor · Docs · The server instructions do not mention when a hypothetical index can outlive its call
+
+`serverInstructions` (`src/server-instructions.ts`) says that hypothetical indexes do not carry over between calls. `HypopgPresence` (`src/sql/session.ts`) lets the session reset skip the hypopg lookup for 60 s after one found nothing. When another session installs hypopg in that time and a call creates a hypothetical index only through a function whose name does not mention hypopg, the index stays on the connection until its next lookup. Decide whether the instructions should say so, at the cost of a sentence in every session, or whether the case is too rare.
+
+## 2026-12-24 · Minor · Performance · Setting `hypopg.enabled` by hand makes the session reset load hypopg
+
+The lookup in `src/sql/session.ts` takes a non-null `hypopg.enabled` as the sign that the backend has loaded hypopg. A call that sets it before the library is loaded may leave a placeholder that `DISCARD ALL` does not remove (not reproduced). The reset then calls hypopg's functions, which loads the library, and every later reset of that connection sends the third statement. No state leaks. Decide whether that is worth a more exact check.

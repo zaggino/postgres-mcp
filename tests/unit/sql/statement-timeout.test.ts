@@ -44,7 +44,7 @@ test('restricted mode sets the timeout, string and search_path settings before B
 
   expect(issued(fake).slice(0, 2)).toEqual([
     `SET statement_timeout = 30000; SET standard_conforming_strings = on; ${PG_CATALOG_FIRST}`,
-    'BEGIN TRANSACTION READ ONLY',
+    expect.stringMatching(/^BEGIN TRANSACTION READ ONLY; /u),
   ]);
 });
 
@@ -58,7 +58,7 @@ test('restricted mode without a timeout still sets the restricted settings befor
 
   expect(issued(fake).slice(0, 2)).toEqual([
     `SET standard_conforming_strings = on; ${PG_CATALOG_FIRST}`,
-    'BEGIN TRANSACTION READ ONLY',
+    expect.stringMatching(/^BEGIN TRANSACTION READ ONLY; /u),
   ]);
 });
 

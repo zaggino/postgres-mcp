@@ -62,6 +62,9 @@ export interface FakePoolOptions {
   resetGate?: Promise<unknown>;
 }
 
+/** The BEGIN a precheck shares its message with. */
+const BEGIN_PREFIX = /^BEGIN[^;]*; /u;
+
 /** The reset's hypopg call as `resetSession` (`src/sql/session.ts`) renders it; change the two together. */
 const HYPOPG_CALL = /^SELECT "[^"]*"\."hypopg_/u;
 
@@ -69,7 +72,8 @@ const HYPOPG_CALL = /^SELECT "[^"]*"\."hypopg_/u;
  * A pool that records every statement sent through its clients. The session reset that follows every call is answered
  * by the pool itself and recorded in `resets`, not `queries`; `log` holds both in send order. `cancel` is a spy; while
  * a statement from `hang` is pending, calling `cancel` rejects it with Postgres's "canceling statement due to user
- * request" (57014).
+ * request" (57014). For a message that opens a transaction and goes on, the handler gets what follows the BEGIN, and
+ * BEGIN's own result comes first, as pg returns it.
  */
 export function createFakePool(handler: QueryHandler = () => [noRowsResult], options: FakePoolOptions = {}) {
   const queries: RecordedQuery[] = [];
@@ -113,6 +117,10 @@ export function createFakePool(handler: QueryHandler = () => [noRowsResult], opt
     (isReset ? resets : queries).push(recorded);
     if (recorded.text === DISCARD_ALL) {
       await options.resetGate;
+    }
+    const afterBegin = recorded.text.replace(BEGIN_PREFIX, '');
+    if (afterBegin !== recorded.text) {
+      return [noRowsResult, ...(await handler({ ...recorded, text: afterBegin }))];
     }
     return resetAnswer(recorded.text) ?? (await handler(recorded));
   };

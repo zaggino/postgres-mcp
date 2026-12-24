@@ -264,12 +264,10 @@ test('a refused precheck rolls the call back before its query is sent and keeps 
 
   expect(issued(fake)).toEqual([
     'SET standard_conforming_strings = on',
-    'BEGIN TRANSACTION READ ONLY',
-    'SELECT shadows',
+    'BEGIN TRANSACTION READ ONLY; SELECT shadows',
     'ROLLBACK',
     'SET standard_conforming_strings = on',
-    'BEGIN TRANSACTION READ ONLY',
-    'SELECT shadows',
+    'BEGIN TRANSACTION READ ONLY; SELECT shadows',
     'SELECT 1',
     'ROLLBACK',
   ]);
@@ -287,11 +285,45 @@ test('a precheck that returns no result refuses the call, never sends the query 
 
   expect(issued(fake)).toEqual([
     'SET standard_conforming_strings = on',
-    'BEGIN TRANSACTION READ ONLY',
-    'SELECT shadows',
+    'BEGIN TRANSACTION READ ONLY; SELECT shadows',
     'ROLLBACK',
   ]);
   await expect.poll(() => fake.releases).toEqual([undefined, false]);
+});
+
+test('cancelling a call during its precheck cancels it, never sends the query and drops the connection', async () => {
+  const controller = new AbortController();
+  const fake = createFakePool(({ text }) => (text === 'SELECT shadows' ? fake.hang() : [noRowsResult]));
+  const conn = new DbConnPool('postgresql://user:pass@localhost/db', () => fake.pool);
+  const driver = new SqlDriver({ conn, signal: controller.signal });
+
+  const pending = driver.executeResultSet('SELECT 1', null, {
+    precheck: { query: 'SELECT shadows', check: () => {} },
+  });
+  await expect.poll(() => issued(fake)).toEqual(['BEGIN; SELECT shadows']);
+  controller.abort();
+
+  await expect(pending).rejects.toBeInstanceOf(QueryCancelledError);
+  expect(issued(fake)).toEqual(['BEGIN; SELECT shadows', 'ROLLBACK']);
+  expect(fake.releases).toEqual([undefined, true]);
+});
+
+test('each query of a transaction body is prechecked before it is sent', async () => {
+  const { fake, driver } = driverFor(({ text }) => [text === 'SELECT shadows' ? rowsResult(TWO_ROWS) : noRowsResult]);
+  const refused = {
+    query: 'SELECT shadows',
+    check: (rows: unknown[]) => {
+      throw new CallRefusedError(`${rows.length} shadows`);
+    },
+  };
+
+  const body = driver.transaction(async (tx) => {
+    await tx.executeResultSet('SELECT 1', null, { precheck: { query: 'SELECT none', check: () => {} } });
+    await tx.executeResultSet('SELECT 2', null, { precheck: refused });
+  });
+
+  await expect(body).rejects.toThrow('2 shadows');
+  expect(issued(fake)).toEqual(['BEGIN', 'SELECT none', 'SELECT 1', 'SELECT shadows', 'ROLLBACK']);
 });
 
 test.each([

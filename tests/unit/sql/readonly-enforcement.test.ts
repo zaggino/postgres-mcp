@@ -8,6 +8,11 @@ import { createFakePool, noRowsResult, rowsResult } from '../../support/fake-poo
 import { connectClient } from '../../support/mcp-client.ts';
 import { createTestRegistry } from '../../support/registry.ts';
 
+/** The BEGIN sent, without the precheck that follows it in the same message. */
+function beginOf(fake: ReturnType<typeof createFakePool>): string | undefined {
+  return fake.queries.find((q) => q.text.startsWith('BEGIN'))?.text.split(';')[0];
+}
+
 async function beginStatementFor(accessMode: AccessMode, readOnly?: boolean): Promise<string | undefined> {
   const fake = createFakePool(({ text }) => [
     text.includes('pg_catalog.pg_proc') ? noRowsResult : rowsResult([{ test: 'value' }]),
@@ -17,7 +22,7 @@ async function beginStatementFor(accessMode: AccessMode, readOnly?: boolean): Pr
 
   await driver.executeResultSet('SELECT 1');
 
-  return fake.queries.find((q) => q.text.startsWith('BEGIN'))?.text;
+  return beginOf(fake);
 }
 
 test('unrestricted mode is not read-only by default', async () => {
@@ -51,7 +56,7 @@ test.each([
 
   await run(driver);
 
-  expect(fake.queries.find((q) => q.text.startsWith('BEGIN'))?.text).toBe('BEGIN TRANSACTION READ ONLY');
+  expect(beginOf(fake)).toBe('BEGIN TRANSACTION READ ONLY');
 });
 
 test.each([

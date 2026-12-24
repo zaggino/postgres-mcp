@@ -549,8 +549,8 @@ export interface QueryOptions {
   autocommit?: boolean;
 }
 
-/** Per-call options of `transaction`. */
-export type TransactionOptions = Pick<QueryOptions, 'restrictedSession' | 'readOnly'>;
+/** Per-call options of `transaction`; its `precheck` runs in the message that opens the transaction, before the body. */
+export type TransactionOptions = Pick<QueryOptions, 'restrictedSession' | 'readOnly' | 'precheck'>;
 
 /** Per-call options of `parameterTypes`. */
 export type ParameterTypesOptions = Pick<QueryOptions, 'restrictedSession' | 'precheck'>;
@@ -581,8 +581,9 @@ export function poolCacheKey(executor: QueryExecutor): DbConnPool | QueryExecuto
   return executor.pool ?? executor;
 }
 
-/** What executeWithClient needs; the precheck goes to the call's ClientExecutor instead. */
+/** What executeWithClient needs. */
 interface ExecutionOptions extends SessionOptions {
+  precheck: Precheck | undefined;
   /** Opens no transaction; never set together with `readOnly`. */
   autocommit: boolean;
   signal: AbortSignal | undefined;
@@ -729,6 +730,15 @@ function transactionStatements(readOnly: boolean): { begin: string; end: string 
   return readOnly ? { begin: 'BEGIN TRANSACTION READ ONLY', end: 'ROLLBACK' } : { begin: 'BEGIN', end: 'COMMIT' };
 }
 
+/** Refuses the call unless `result`, the precheck's, passes its check. */
+function requirePassed(precheck: Precheck, result: QueryResultLike | undefined): void {
+  if (!result) {
+    // Failing closed: no result is not the same as a passed check.
+    throw new CallRefusedError('The precheck query returned no result');
+  }
+  precheck.check(result.rows);
+}
+
 /** Resets the client's session, then releases the client, or destroys it when the reset failed. */
 async function resetAndRelease(client: RecordingClient, hypopg: HypopgPresence): Promise<void> {
   const reset = await resetSession(client, hypopg, client.namedHypopg);
@@ -751,7 +761,7 @@ async function executeWithClient<R>(
   options: ExecutionOptions,
   onReset: (reset: Promise<void>) => void
 ): Promise<R> {
-  const { readOnly, autocommit, statementTimeoutSeconds, restrictedSession, signal } = options;
+  const { readOnly, autocommit, statementTimeoutSeconds, restrictedSession, signal, precheck } = options;
   const client = new RecordingClient(checkedOut);
   const settings = sessionSettings(options);
   const { begin, end } = transactionStatements(readOnly);
@@ -765,12 +775,22 @@ async function executeWithClient<R>(
       await client.query(settings.join('; '));
     }
 
-    if (!autocommit) {
+    if (!autocommit && !precheck) {
       await client.query(begin);
       transactionStarted = true;
     }
 
-    const result = await runUserQuery(client, run, options, () => {
+    const checkAndRun = async (c: ClientLike): Promise<R> => {
+      if (precheck) {
+        // One message with BEGIN saves a round trip. Its result is read by position, because BEGIN has one too.
+        transactionStarted = !autocommit;
+        const results = await c.query(autocommit ? precheck.query : `${begin}; ${precheck.query}`);
+        requirePassed(precheck, results[autocommit ? 0 : 1]);
+        throwIfCancelled(signal);
+      }
+      return await run(c);
+    };
+    const result = await runUserQuery(client, checkAndRun, options, () => {
       bodyStarted = true;
     });
 
@@ -984,12 +1004,7 @@ class ClientExecutor implements QueryExecutor {
     // A cancel request that landed between two queries of the body hit nothing, so the next query must not be sent.
     throwIfCancelled(this.#signal);
     if (precheck) {
-      const result = (await this.#client.query(precheck.query)).at(-1);
-      if (!result) {
-        // Failing closed: no result is not the same as a passed check.
-        throw new CallRefusedError('The precheck query returned no result');
-      }
-      precheck.check(result.rows);
+      requirePassed(precheck, (await this.#client.query(precheck.query)).at(-1));
     }
     throwIfCancelled(this.#signal);
     return (await send()).at(-1);
@@ -1065,20 +1080,20 @@ export class SqlDriver implements SqlExecutor {
     params?: readonly unknown[] | null,
     options: QueryOptions = {}
   ): Promise<ResultSet> {
-    return await this.transaction((tx) => tx.executeResultSet(query, params, options), options);
+    return await this.transaction((tx) => tx.executeResultSet(query, params), options);
   }
 
   /** Like executeResultSet without parameters, with rows as arrays so duplicate column names keep every value. */
   async executeTable(query: string, options: QueryOptions = {}): Promise<Table> {
-    return await this.#run((tx) => tx.executeTable(query, options), options);
+    return await this.#run((tx) => tx.executeTable(query), options);
   }
 
   async transaction<R>(
     fn: (tx: QueryExecutor) => Promise<R>,
-    { restrictedSession, readOnly }: TransactionOptions = {}
+    { restrictedSession, readOnly, precheck }: TransactionOptions = {}
   ): Promise<R> {
     // Picked one by one: a caller's wider QueryOptions could carry `autocommit`, which would drop the transaction.
-    return await this.#run(fn, { restrictedSession, readOnly });
+    return await this.#run(fn, { restrictedSession, readOnly, precheck });
   }
 
   async parameterTypes(query: string, options: ParameterTypesOptions = {}): Promise<number[]> {
@@ -1105,6 +1120,7 @@ export class SqlDriver implements SqlExecutor {
         restrictedSession: options.restrictedSession ?? false,
         readOnly,
         autocommit: options.autocommit === true && !readOnly,
+        precheck: options.precheck,
         statementTimeoutSeconds: this.statementTimeoutSeconds,
         signal: this.signal,
       },

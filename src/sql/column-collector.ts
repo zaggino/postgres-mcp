@@ -4,12 +4,12 @@ import type { ParameterUse } from './parameter-uses.ts';
 import { parameterUse, ParameterUses } from './parameter-uses.ts';
 import type { AstNode } from './pg-ast.ts';
 import type { Level } from './query-scope.ts';
-import { isCteReference, levelsOf, namedExpressions, referenceAt, withScope } from './query-scope.ts';
+import { isCteReference, levelsOf, levelsOfWrite, namedExpressions, referenceAt } from './query-scope.ts';
 
 /**
- * What a statement does with a column, strongest first. `equality`: a WHERE, JOIN or HAVING condition compares it for
- * equality (`comparesForEquality`), so an index can lead with it. `filter`: such a condition reads it some other way.
- * `sort`: ORDER BY reads it. `used`: the statement reads it elsewhere.
+ * What a statement does with a column, strongest first. `equality`: a WHERE, JOIN, HAVING or MERGE ON condition compares
+ * it for equality (`comparesForEquality`), so an index can lead with it. `filter`: such a condition reads it some other
+ * way. `sort`: ORDER BY reads it. `used`: the statement reads it elsewhere.
  */
 export type ColumnRole = 'equality' | 'filter' | 'sort' | 'used';
 
@@ -114,6 +114,9 @@ function comparesForEquality(node: AstNode): boolean {
  * (`comparesForEquality`) is an equality. A target-list alias or position is resolved only in its own level's
  * ORDER BY and DISTINCT ON, as Postgres does; everywhere else a single name is an input column.
  *
+ * In an UPDATE, DELETE, INSERT or MERGE, the columns of WHERE, JOIN and the MERGE ON are filters, those of SET,
+ * RETURNING and the WHEN clauses are used, and those of ON CONFLICT have no role.
+ *
  * The `VisitNode` given is called with each node reached.
  */
 class ColumnWalk {
@@ -127,7 +130,7 @@ class ColumnWalk {
     this.visit = visit;
   }
 
-  /** Walks a statement; one that is no SelectStmt contributes the SelectStmts inside it. */
+  /** Walks a statement; one that neither reads nor writes rows contributes the statements inside it. */
   statement(stmt: AstNode): void {
     this.walk(stmt, OUTSIDE, undefined);
   }
@@ -144,11 +147,13 @@ class ColumnWalk {
     }
   }
 
-  /** Walks a node, walking each SelectStmt reached as a query level inside `level`. */
+  /** Walks a node, walking each SelectStmt or data-modifying statement reached as a query level inside `level`. */
   private walk(node: AstNode, level: Level, role: ColumnRole | undefined): void {
     this.visit?.(node, level);
     if (node.is('SelectStmt')) {
       this.select(node, level);
+    } else if (node.is('UpdateStmt') || node.is('DeleteStmt') || node.is('InsertStmt') || node.is('MergeStmt')) {
+      this.write(node, level);
     } else if (node.is('ColumnRef')) {
       this.columnRef(node, level, role);
     } else if (node.is('RangeVar')) {
@@ -159,17 +164,7 @@ class ColumnWalk {
         this.walk(child, level, child.is('ColumnRef') ? 'equality' : role);
       }
     } else {
-      // A WITH on a data-modifying statement makes its CTEs visible to the whole statement, and each CTE body has a
-      // level of its own.
-      const { ctes, bodies } = withScope(node.node('withClause'), level);
-      for (const body of bodies) {
-        this.walk(body.cte, body.level, role);
-      }
-      for (const child of node.children()) {
-        if (!child.is('WithClause')) {
-          this.walk(child, { ...level, ctes }, role);
-        }
-      }
+      this.walkAll(node.children(), level, role);
     }
   }
 
@@ -187,15 +182,7 @@ class ColumnWalk {
       this.walkAll([target.node('val')], level, 'used');
     }
     this.walkAll([select.node('whereClause')], level, 'filter');
-    // The ON condition of a join is a filter; the joined items are not.
-    for (const step of from) {
-      if ('join' in step) {
-        this.visit?.(step.join, level);
-        this.walkAll([step.join.node('quals')], level, 'filter');
-      } else {
-        this.walk(step.item, step.level, 'used');
-      }
-    }
+    this.walkFrom(from, level);
     this.walkAll(select.nodes('groupClause'), level, 'used');
     this.walkAll(namedExpressions(targets, select.nodes('distinctClause')), level, 'used');
     this.walkAll(select.nodes('windowClause'), level, 'used');
@@ -215,12 +202,62 @@ class ColumnWalk {
     this.walkAll([select.node('larg'), select.node('rarg')], beside, undefined);
   }
 
+  /** Walks the clauses of an UPDATE, DELETE, INSERT or MERGE. */
+  private write(stmt: AstNode, outer: Level): void {
+    const { level, conflict, beside, bodies, from } = levelsOfWrite(stmt, outer);
+    const relation = stmt.node('relation');
+    if (relation) {
+      this.visit?.(relation, level);
+      // An INSERT reads no row of its target. A CTE with the target's name does not hide the table.
+      if (!stmt.is('InsertStmt')) {
+        this.rangeVar(relation, { ...level, ctes: new Map() });
+      }
+    }
+    const filters = [stmt.node('whereClause'), stmt.node('joinCondition')];
+    const onConflict = stmt.node('onConflictClause');
+    const select = stmt.node('selectStmt');
+    this.walkAll(filters, level, 'filter');
+    this.walkFrom(from, level);
+    // An index candidate cannot help ON CONFLICT, but its parameters need their columns.
+    this.walkAll([onConflict], conflict, undefined);
+    this.walkAll([select], beside, undefined);
+    for (const body of bodies) {
+      this.walk(body.cte, body.level, undefined);
+    }
+    const handled = new Set(
+      [
+        relation,
+        ...filters,
+        onConflict,
+        select,
+        stmt.node('withClause'),
+        stmt.node('sourceRelation'),
+        ...stmt.nodes('fromClause'),
+        ...stmt.nodes('usingClause'),
+      ].map((node) => node?.fields)
+    );
+    const rest = stmt.children().filter((child) => !handled.has(child.fields));
+    this.walkAll(rest, level, 'used');
+  }
+
+  /** Walks the steps of a FROM clause written at `level`. The ON condition of a join is a filter; its items are not. */
+  private walkFrom(from: ReturnType<typeof levelsOf>['from'], level: Level): void {
+    for (const step of from) {
+      if ('join' in step) {
+        this.visit?.(step.join, level);
+        this.walkAll([step.join.node('quals')], level, 'filter');
+      } else {
+        this.walk(step.item, step.level, 'used');
+      }
+    }
+  }
+
   /**
    * A column reference. A single name is placed by the catalog among the tables of its level, or of the innermost level
    * around it that has the column.
    */
   private columnRef(node: AstNode, level: Level, role: ColumnRole | undefined): void {
-    // A column outside every SelectStmt (in an UPDATE, say) is not collected.
+    // A column outside every query level (in a CREATE INDEX, say) is not collected.
     const reference = referenceAt(node, level);
     if (role !== undefined && reference) {
       this.found.push({ reference, role });

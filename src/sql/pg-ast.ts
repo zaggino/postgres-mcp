@@ -97,19 +97,38 @@ const STRUCT_FIELD_TYPES: ReadonlyMap<string, ReadonlyMap<string, string>> = new
   // nothing in restricted mode: IndexStmt is not on the node allowlist, so the
   // validator rejects it before reaching its fields.
   ['IndexStmt', new Map([['relation', 'RangeVar']])],
-  // For the column collector, which scopes the CTEs of a WITH on a data-modifying statement and reads the parameters of
-  // ON CONFLICT DO UPDATE. They grant nothing in restricted mode: none of these statements is on the node allowlist.
-  // Allowlisting one means revisiting its entry.
+  // For the column collector, which scopes the CTEs of a WITH on a data-modifying statement, places the columns of its
+  // target table and reads the parameters of ON CONFLICT DO UPDATE. They grant nothing in restricted mode: none of these
+  // statements is on the node allowlist. Allowlisting one means revisiting its entry.
   [
     'InsertStmt',
     new Map([
+      ['relation', 'RangeVar'],
       ['withClause', 'WithClause'],
       ['onConflictClause', 'OnConflictClause'],
     ]),
   ],
-  ['UpdateStmt', new Map([['withClause', 'WithClause']])],
-  ['DeleteStmt', new Map([['withClause', 'WithClause']])],
-  ['MergeStmt', new Map([['withClause', 'WithClause']])],
+  [
+    'UpdateStmt',
+    new Map([
+      ['relation', 'RangeVar'],
+      ['withClause', 'WithClause'],
+    ]),
+  ],
+  [
+    'DeleteStmt',
+    new Map([
+      ['relation', 'RangeVar'],
+      ['withClause', 'WithClause'],
+    ]),
+  ],
+  [
+    'MergeStmt',
+    new Map([
+      ['relation', 'RangeVar'],
+      ['withClause', 'WithClause'],
+    ]),
+  ],
 ]);
 
 /**

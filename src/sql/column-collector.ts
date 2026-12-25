@@ -210,7 +210,7 @@ class ColumnWalk {
 
   /** Walks the clauses of a write (`isWrite`). */
   private write(stmt: AstNode, outer: Level): void {
-    const { level, target, conflict, beside, bodies, from } = levelsOfWrite(stmt, outer);
+    const { level, whenLevel, conflict, beside, bodies, from } = levelsOfWrite(stmt, outer);
     const relation = stmt.node('relation');
     if (relation) {
       this.visit?.(relation, level);
@@ -221,30 +221,17 @@ class ColumnWalk {
     }
     this.walkAll([stmt.node('whereClause'), stmt.node('joinCondition')], level, 'filter');
     this.walkFrom(from, level);
-    this.walkValues([...stmt.nodes('cols'), ...stmt.nodes('targetList')], level, 'used');
+    this.walkAll([...stmt.nodes('cols'), ...stmt.nodes('targetList')], level, 'used');
     for (const when of stmt.nodes('mergeWhenClauses')) {
-      const whenLevel = when.string('matchKind') === 'MERGE_WHEN_NOT_MATCHED_BY_SOURCE' ? target : level;
-      this.visit?.(when, whenLevel);
-      this.walkAll([when.node('condition')], whenLevel, 'used');
-      this.walkValues([...when.nodes('targetList'), ...when.nodes('values')], whenLevel, 'used');
+      this.walk(when, whenLevel(when), 'used');
     }
-    const onConflict = stmt.node('onConflictClause');
-    if (onConflict) {
-      // An index candidate cannot help ON CONFLICT, but the parameters of its conditions need their columns.
-      this.visit?.(onConflict, conflict);
-      this.walkAll([onConflict.node('infer'), onConflict.node('whereClause')], conflict, undefined);
-      this.walkValues(onConflict.nodes('targetList'), conflict, undefined);
-    }
-    this.walkValues([stmt.node('returningClause')], level, 'used');
+    // An index candidate cannot help ON CONFLICT, but the parameters of its conditions need their columns.
+    this.walkAll([stmt.node('onConflictClause')], conflict, undefined);
+    this.walkAll([stmt.node('returningClause')], level, 'used');
     this.walkAll([stmt.node('selectStmt')], beside, undefined);
     for (const body of bodies) {
       this.walk(body.cte, body.level, undefined);
     }
-  }
-
-  /** Walks the expressions of the values a write stores or returns. */
-  private walkValues(nodes: readonly (AstNode | undefined)[], level: Level, role: ColumnRole | undefined): void {
-    this.walkAll(nodes, { ...level, computesValues: true }, role);
   }
 
   /** Walks the steps of a FROM clause written at `level`. The ON condition of a join is a filter; its items are not. */

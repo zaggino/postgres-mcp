@@ -70,8 +70,8 @@ function explainStatement(query: string, { analyze, genericPlan, hypotheticalInd
 /** EXPLAIN ran, but its result is not a plan that can be read. */
 export class UnreadablePlanError extends Error {}
 
-/** EXPLAIN returned no plan, as for a write that a rule replaces with nothing. */
-export class NoPlanError extends UnreadablePlanError {}
+/** A rule rewrites the statement, so EXPLAIN returned no plan or several, none of which stands for the statement alone. */
+export class RewrittenQueryError extends Error {}
 
 /** Tool for generating and analyzing PostgreSQL explain plans. */
 export class ExplainPlanTool {
@@ -158,21 +158,34 @@ export class ExplainPlanTool {
     queryText: string,
     indexes: readonly IndexDefinition[]
   ): Promise<PlanNode> {
-    const { planTree } = await this.explainPlan(queryText, { hypotheticalIndexes: indexes });
-    return planTree;
+    const plans = await this.explainPlans(queryText, { hypotheticalIndexes: indexes });
+    if (plans.length !== 1) {
+      throw new RewrittenQueryError(`A rule rewrites this statement: EXPLAIN returned ${plans.length} plans`);
+    }
+    return this.readPlan(plans[0]).planTree;
   }
 
-  /** Runs the EXPLAIN and reads its plan; throws an UnreadablePlanError when the result is not one. */
+  /** Runs the EXPLAIN and reads its first plan; throws an UnreadablePlanError when there is none. */
   private async explainPlan(query: string, options: ExplainOptions): Promise<ExplainPlanArtifact> {
-    const planData = (await this.explainJson(query, options)) ?? [];
-    if (!Array.isArray(planData)) {
+    const plans = await this.explainPlans(query, options);
+    if (plans.length === 0) {
+      throw new UnreadablePlanError('No results returned from EXPLAIN');
+    }
+    return this.readPlan(plans[0]);
+  }
+
+  /** The plans of the statement, one for each statement the rules of its table rewrite it to. */
+  private async explainPlans(query: string, options: ExplainOptions): Promise<readonly unknown[]> {
+    const plans = (await this.explainJson(query, options)) ?? [];
+    if (!Array.isArray(plans)) {
       throw new UnreadablePlanError('Expected a JSON array from EXPLAIN');
     }
-    if (planData.length === 0) {
-      throw new NoPlanError('No results returned from EXPLAIN');
-    }
+    return plans.map((plan: unknown) => plan);
+  }
+
+  private readPlan(plan: unknown): ExplainPlanArtifact {
     try {
-      return ExplainPlanArtifact.fromJsonData(planData[0]);
+      return ExplainPlanArtifact.fromJsonData(plan);
     } catch (error) {
       throw new UnreadablePlanError(`Cannot read the explain plan: ${errorMessage(error)}`, { cause: error });
     }

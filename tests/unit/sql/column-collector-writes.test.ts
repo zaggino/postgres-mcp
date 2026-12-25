@@ -42,16 +42,14 @@ test.each<[string, string, unknown[]]>([
     [{ param: '$1', use: 'equality', column: id }],
   ],
   [
-    'a parameter beside a column in a stored or returned value has the name only',
-    'UPDATE users SET age = age + $1 RETURNING id = $2',
-    [
-      { param: '$1', use: 'shift', column: { name: 'age' } },
-      { param: '$2', use: 'equality', column: { name: 'id' } },
-    ],
+    'WHEN NOT MATCHED reads only the source, which has no known table here',
+    `MERGE INTO users USING (SELECT id, total AS age FROM orders) o ON o.id = users.id
+     WHEN NOT MATCHED AND age = $1 THEN INSERT (id) VALUES (o.id)`,
+    [{ param: '$1', use: 'equality', column: { name: 'total', table: 'orders' } }],
   ],
   [
-    'a subquery in a stored value places the parameters of its conditions',
-    'UPDATE users SET age = (SELECT max(total) FROM orders WHERE users.age > $1)',
+    'the predicate of the index ON CONFLICT names',
+    'INSERT INTO users (id) VALUES (1) ON CONFLICT (id) WHERE age > $1 DO NOTHING',
     [{ param: '$1', use: 'range', column: age }],
   ],
 ])('parameters of a write: %s', async (_behaviour, sql, expected) => {
@@ -118,16 +116,11 @@ test.each<[string, string, Roles]>([
   await expect(rolesOf(sql, catalog)).resolves.toEqual(expected);
 });
 
-test.each<[string, string, string[]]>([
-  ['UPDATE', 'UPDATE users SET age = 1 FROM orders', ['orders', 'users']],
-  ['DELETE, past a CTE of its name', 'WITH users AS (SELECT 1 FROM orders) DELETE FROM users', ['orders', 'users']],
-  ['MERGE', 'MERGE INTO users USING orders ON true WHEN MATCHED THEN DELETE', ['orders', 'users']],
-  ['INSERT, which reads no row of its target', 'INSERT INTO users SELECT * FROM orders', ['orders']],
-])('the tables read by %s', async (_statement, sql, expected) => {
-  const { stmts } = await parseSql(sql);
+test('the tables read by a DELETE hold its target, past a CTE of that name', async () => {
+  const { stmts } = await parseSql('WITH users AS (SELECT 1 FROM orders) DELETE FROM users');
   const stmt = AstNode.from(stmts[0]?.stmt);
 
-  expect(stmt && [...tablesRead(stmt)].toSorted((a, b) => a.localeCompare(b))).toEqual(expected);
+  expect(stmt && tablesRead(stmt)).toEqual(new Set(['orders', 'users']));
 });
 
 test.each<[string, string]>([

@@ -42,6 +42,13 @@ export function asWrappedNode(value: unknown): WrappedNode | undefined {
   return isJsonObject(fields) ? { type, fields } : undefined;
 }
 
+/** The entries of `STRUCT_FIELD_TYPES` that INSERT, UPDATE, DELETE and MERGE share. */
+const WRITE_FIELD_TYPES: readonly (readonly [string, string])[] = [
+  ['relation', 'RangeVar'],
+  ['withClause', 'WithClause'],
+  ['returningClause', 'ReturningClause'],
+];
+
 /**
  * Fields that libpg-query serialises as a bare struct (no node-type wrapper
  * key) instead of a `{ NodeType: {...} }` node, by owning node type. pglast
@@ -100,40 +107,10 @@ const STRUCT_FIELD_TYPES: ReadonlyMap<string, ReadonlyMap<string, string>> = new
   // For the column collector, which scopes the CTEs of a WITH on a data-modifying statement, places the columns of its
   // target table and reads the parameters of ON CONFLICT DO UPDATE. They grant nothing in restricted mode: none of these
   // statements is on the node allowlist. Allowlisting one means revisiting its entry.
-  [
-    'InsertStmt',
-    new Map([
-      ['relation', 'RangeVar'],
-      ['withClause', 'WithClause'],
-      ['returningClause', 'ReturningClause'],
-      ['onConflictClause', 'OnConflictClause'],
-    ]),
-  ],
-  ['OnConflictClause', new Map([['infer', 'InferClause']])],
-  [
-    'UpdateStmt',
-    new Map([
-      ['relation', 'RangeVar'],
-      ['withClause', 'WithClause'],
-      ['returningClause', 'ReturningClause'],
-    ]),
-  ],
-  [
-    'DeleteStmt',
-    new Map([
-      ['relation', 'RangeVar'],
-      ['withClause', 'WithClause'],
-      ['returningClause', 'ReturningClause'],
-    ]),
-  ],
-  [
-    'MergeStmt',
-    new Map([
-      ['relation', 'RangeVar'],
-      ['withClause', 'WithClause'],
-      ['returningClause', 'ReturningClause'],
-    ]),
-  ],
+  ['InsertStmt', new Map([...WRITE_FIELD_TYPES, ['onConflictClause', 'OnConflictClause']])],
+  ['UpdateStmt', new Map(WRITE_FIELD_TYPES)],
+  ['DeleteStmt', new Map(WRITE_FIELD_TYPES)],
+  ['MergeStmt', new Map(WRITE_FIELD_TYPES)],
 ]);
 
 /**

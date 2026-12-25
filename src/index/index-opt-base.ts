@@ -2,7 +2,7 @@ import { readFileSync } from 'node:fs';
 
 import type { PlanNode } from '../artifacts.ts';
 import { errorMessage, UsageError } from '../errors.ts';
-import { ExplainPlanTool, NoPlanError } from '../explain/explain-plan.ts';
+import { ExplainPlanTool, RewrittenQueryError } from '../explain/explain-plan.ts';
 import { log } from '../log.ts';
 import { SqlBindParams } from '../sql/bind-params.ts';
 import { CatalogColumns } from '../sql/catalog-columns.ts';
@@ -64,13 +64,13 @@ export interface SkippedQuery {
 
 /**
  * Whether an EXPLAIN failed because of its query: it holds several statements, Postgres or restricted mode refused it, or
- * it has no plan.
+ * a rule rewrites it.
  */
 function isAboutQuery(error: unknown): boolean {
   return (
     error instanceof MultipleStatementsError ||
     error instanceof QueryValidationError ||
-    error instanceof NoPlanError ||
+    error instanceof RewrittenQueryError ||
     isStatementRejection(error)
   );
 }
@@ -286,9 +286,8 @@ export abstract class IndexTuningBase {
   }
 
   /**
-   * The queries that can be explained without hypothetical indexes. One that holds several statements, that Postgres
-   * rejects or that restricted mode refuses is added to `skipped`; any other failure is not about the query, so it ends
-   * the analysis.
+   * The queries that can be explained without hypothetical indexes. One whose EXPLAIN fails because of it
+   * (`isAboutQuery`) is added to `skipped`; any other failure ends the analysis.
    */
   private async explainableQueries(
     queryWeights: readonly QueryWeight[],

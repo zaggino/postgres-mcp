@@ -396,16 +396,23 @@ function writePositions(): Position[] {
   );
 }
 
-/** Values a write stores or returns, whose parameters take their type from Postgres and not from a column. */
-const COMPUTED_VALUES: readonly Position[] = [
-  'UPDATE bind_target SET tags = tags || $1, status = status || $2',
-  'UPDATE bind_target SET status = CASE WHEN status = $1 THEN target_state ELSE status END',
+const ARRAY_SELECT = 'SELECT tags || $1 FROM bind_target';
+
+/** Parameters whose type neither a cast nor the column beside them gives, wherever a statement has one. */
+const INFERRED_BESIDE_A_COLUMN: readonly string[] = [
+  ARRAY_SELECT,
+  "DELETE FROM bind_target WHERE tags || $1 = '{}'",
+  'INSERT INTO bind_target (id, tags) SELECT id, tags || $1 FROM bind_source',
+  'UPDATE bind_target SET tags = tags || $1',
   'DELETE FROM bind_target RETURNING tags || $1',
-  `INSERT INTO bind_target (id) VALUES (1)
-   ON CONFLICT (id) DO UPDATE SET tags = bind_target.tags || $1 WHERE bind_target.id > 0`,
+  'INSERT INTO bind_target (id) VALUES (1) ON CONFLICT (id) DO UPDATE SET tags = bind_target.tags || $1',
   `MERGE INTO bind_target AS t USING bind_source AS s ON s.id = t.id
-   WHEN MATCHED THEN UPDATE SET tags = t.tags || $1 WHEN NOT MATCHED THEN INSERT (id, status) VALUES (s.id, s.status || $2)`,
-].map((query) => ({ label: query, query, inferred: true }));
+   WHEN MATCHED THEN UPDATE SET tags = t.tags || $1 WHEN NOT MATCHED THEN INSERT (id, status) VALUES (s.id, $2)`,
+];
+
+function inferredPositions(queries: readonly string[]): Position[] {
+  return queries.map((query) => ({ label: query, query, inferred: true }));
+}
 
 async function explainFailures(mode: string, driver: SqlExecutor, positions: readonly Position[]): Promise<string[]> {
   const bind = bindParams(driver);
@@ -494,7 +501,12 @@ describeWithPostgres('binding parameters', ({ connectionString, major }) => {
     await expect(explainFailures('unrestricted', sqlDriver, positions)).resolves.toEqual([]);
   });
 
-  test('binds a value of the inferred type in the values a write stores or returns', async () => {
-    await expect(explainFailures('unrestricted', sqlDriver, COMPUTED_VALUES)).resolves.toEqual([]);
+  test('binds an array beside an array column in every statement', async () => {
+    const failures = [
+      ...(await explainFailures('unrestricted', sqlDriver, inferredPositions(INFERRED_BESIDE_A_COLUMN))),
+      ...(await explainFailures('restricted', restrictedDriver(sqlDriver), inferredPositions([ARRAY_SELECT]))),
+    ];
+
+    expect(failures).toEqual([]);
   });
 });

@@ -4,7 +4,7 @@ import { builtInName, castOf, columnIn, isInterval, isNull, resultsOf, scalarTyp
 import type { AstNode } from './pg-ast.ts';
 import { differsByInterval } from './pg-types.ts';
 import type { ComparedColumn, Level } from './query-scope.ts';
-import { comparedColumnAt, levelsOf, OUTSIDE } from './query-scope.ts';
+import { comparedColumnAt, levelsOf } from './query-scope.ts';
 
 /** The uses that compare or bound, which a column or a type has a value for. */
 export type ComparisonUse =
@@ -561,8 +561,7 @@ export class ParameterUses {
 
   /**
    * Records the parameter `operand` is, if it is one. `other` is the operand it goes with, which counts when it stands for
-   * a column of `level` (`columnIn`) or its syntax gives a type (`typeOf`). In a value a write computes, the column has a
-   * name only.
+   * a column of `level` (`columnIn`) or its syntax gives a type (`typeOf`).
    */
   private record(operand: Side, level: Level, other?: AstNode): void {
     const parameter = parameterIn(operand.node);
@@ -571,8 +570,7 @@ export class ParameterUses {
     }
     // A column cast to a string still gives its values, written as text.
     const column = columnIn(other) ?? columnIn(uncastString(other));
-    const columnLevel = level.computesValues ? OUTSIDE : level;
-    this.add(parameter, operand, column && this.comparedColumn(column, columnLevel), typeOf(other));
+    this.add(parameter, operand, column && this.comparedColumn(column, level), typeOf(other));
   }
 
   private comparedColumn(column: AstNode, level: Level): ComparedColumn | undefined {

@@ -76,11 +76,6 @@ interface CteBody {
 export interface Level {
   readonly ctes: ReadonlyMap<string, Derived | undefined>;
   readonly scopes: readonly Scope[];
-  /**
-   * Set where a write computes the values it stores or returns, outside any subquery there. A parameter beside a column
-   * in such an expression selects no rows, so it goes by its type and not by the column.
-   */
-  readonly computesValues?: true;
 }
 
 /** The level outside every statement. */
@@ -289,8 +284,8 @@ export function isWrite(stmt: AstNode): boolean {
 
 /** The levels of a write. */
 interface WriteLevels extends StatementLevels {
-  /** Reads only the target: that of a MERGE's WHEN NOT MATCHED BY SOURCE. */
-  readonly target: Level;
+  /** The level of a WHEN clause of a MERGE, which reads only the sides that have a row there. */
+  readonly whenLevel: (when: AstNode) => Level;
   /** Reads the target and `excluded`, a row of the target: that of ON CONFLICT. */
   readonly conflict: Level;
 }
@@ -314,9 +309,14 @@ export function levelsOfWrite(stmt: AstNode, outer: Level): WriteLevels {
     ctes,
   });
   // The target goes last: the positions of the join aliases count the sources before it.
+  const level = levelReading([...scope.sources, ...targets]);
+  const whenLevels = new Map([
+    ['MERGE_WHEN_NOT_MATCHED_BY_SOURCE', levelReading(targets)],
+    ['MERGE_WHEN_NOT_MATCHED_BY_TARGET', levelReading(scope.sources)],
+  ]);
   return {
-    level: levelReading([...scope.sources, ...targets]),
-    target: levelReading(targets),
+    level,
+    whenLevel: (when) => whenLevels.get(when.string('matchKind') ?? '') ?? level,
     conflict: levelReading([...targets, ...excluded]),
     beside,
     bodies,

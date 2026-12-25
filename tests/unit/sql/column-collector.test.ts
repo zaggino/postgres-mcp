@@ -567,11 +567,6 @@ test.each<[string, string, unknown[]]>([
     ],
   ],
   [
-    'the WHERE of a DELETE places the parameter in its table',
-    'DELETE FROM users WHERE id = $1',
-    [{ param: '$1', use: 'equality', column: id }],
-  ],
-  [
     'an UPDATE assignment is an equality with its column',
     'UPDATE users SET name = $1::text WHERE age < $2',
     [

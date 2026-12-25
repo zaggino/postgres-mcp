@@ -89,7 +89,3 @@ _BREAKING CHANGE REQUIRED_
 ## 2026-12-25 · Minor · Feature · The advisor's costs leave out index upkeep on writes
 
 EXPLAIN of a write does not cost the maintenance of its indexes, so the advisor can recommend an index whose upkeep on a write-heavy table costs more than it saves (`evaluateConfigurationCost` in `src/index/index-opt-base.ts`).
-
-## 2026-12-25 · Minor · Bug · A parameter concatenated with an array column is bound as a number
-
-`SELECT tags || $1 FROM t` binds `$1` as `'44'`, and Postgres refuses it with "malformed array literal". The parameter has the use `other`, for which `USE_VALUES` in `src/sql/param-values.ts` ignores the profile of the column beside it, and `needsInferredType` does not ask Postgres for the type because the parameter has a profile. `explain_query` then fails where it has to bind (a query with `LIKE`, or PostgreSQL 15), and the advisor skips the query.

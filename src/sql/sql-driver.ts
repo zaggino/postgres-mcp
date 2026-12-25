@@ -518,7 +518,7 @@ export function createPoolFactory(connectTimeoutMs = CONNECT_TIMEOUT_MS): PoolFa
 
 export const defaultPoolFactory: PoolFactory = createPoolFactory();
 
-/** A query run before a call's own, and the check of its rows that refuses the call by throwing. */
+/** A single statement run before a call's own query, and the check of its rows that refuses the call by throwing. */
 export interface Precheck {
   query: string;
   check: (rows: Row[]) => void;
@@ -593,7 +593,7 @@ interface ErrorContext {
   statementTimeoutSeconds: number;
   restrictedSession: boolean;
   signal: AbortSignal | undefined;
-  /** Whether the body ran: a 57014 under the session settings or BEGIN is never reported as a timeout. */
+  /** Whether the body, a precheck sent with BEGIN included, ran: a 57014 before it is never reported as a timeout. */
   bodyStarted: boolean;
 }
 

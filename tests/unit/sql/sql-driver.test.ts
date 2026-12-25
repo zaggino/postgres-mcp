@@ -8,7 +8,7 @@ import { expect, test, vi } from 'vitest';
 import { MultipleStatementsError } from '../../../src/sql/one-statement.ts';
 import { queryRows } from '../../../src/sql/safe-sql.ts';
 import { DISCARD_ALL, HYPOPG_RESET_FUNCTIONS } from '../../../src/sql/session.ts';
-import type { PoolLike } from '../../../src/sql/sql-driver.ts';
+import type { PoolLike, Precheck } from '../../../src/sql/sql-driver.ts';
 import {
   createPoolFactory,
   DbConnPool,
@@ -247,7 +247,16 @@ test('cancelling a query that waits for the session reset before it rejects it a
   expect(issued(fake)).toEqual(['BEGIN', 'SELECT 2', 'COMMIT']);
 });
 
-test('a refused precheck rolls the call back before its query is sent and keeps the connection', async () => {
+test.each([
+  {
+    method: 'executeResultSet',
+    run: (driver: SqlDriver, precheck: Precheck) => driver.executeResultSet('SELECT 1', null, { precheck }),
+  },
+  {
+    method: 'executeTable',
+    run: (driver: SqlDriver, precheck: Precheck) => driver.executeTable('SELECT 1', { precheck }),
+  },
+])('a refused precheck of $method rolls back before its query is sent and keeps the connection', async ({ run }) => {
   const { fake, conn, driver } = driverFor(
     ({ text }) => (text === 'SELECT shadows' ? [rowsResult(TWO_ROWS)] : [noRowsResult]),
     true
@@ -259,8 +268,8 @@ test('a refused precheck rolls the call back before its query is sent and keeps 
     },
   };
 
-  await expect(driver.executeResultSet('SELECT 1', null, { precheck })).rejects.toThrow('2 shadows');
-  await driver.executeResultSet('SELECT 1', null, { precheck: { ...precheck, check: () => {} } });
+  await expect(run(driver, precheck)).rejects.toThrow('2 shadows');
+  await run(driver, { ...precheck, check: () => {} });
 
   expect(issued(fake)).toEqual([
     'SET standard_conforming_strings = on',

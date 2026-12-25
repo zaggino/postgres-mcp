@@ -22,6 +22,7 @@ export const MAX_NUM_INDEX_TUNING_QUERIES = 10;
 
 const MEGABYTE = 1024 * 1024;
 const DEFAULT_TABLE_SIZE_BYTES = 10 * MEGABYTE;
+const ANALYZABLE_STMTS = ['SelectStmt', 'UpdateStmt', 'DeleteStmt', 'MergeStmt', 'InsertStmt'] as const;
 
 /** A query of the analysed workload, with its pg_stat_statements statistics when it came from there. */
 export interface WorkloadQuery {
@@ -372,11 +373,11 @@ export abstract class IndexTuningBase {
 
   /** Check if a statement can be analyzed for index recommendations. */
   isAnalyzableStmt(stmt: AstNode): boolean {
-    if (!stmt.is('SelectStmt')) {
+    if (!ANALYZABLE_STMTS.some((type) => stmt.is(type))) {
       return false;
     }
 
-    // Skip queries that only access system tables
+    // Skip queries that only access system tables, or none at all, as INSERT ... VALUES does
     return ![...tablesRead(stmt)].every((table) => table.startsWith('pg_') || table.startsWith('aurora_'));
   }
 

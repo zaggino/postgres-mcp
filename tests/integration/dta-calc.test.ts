@@ -13,6 +13,7 @@ import { CatalogColumns } from '../../src/sql/catalog-columns.ts';
 import * as cell from '../../src/sql/cells.ts';
 import { collectColumns } from '../../src/sql/column-collector.ts';
 import { AstNode, parseSql } from '../../src/sql/pg-ast.ts';
+import { QueryValidationError } from '../../src/sql/query-validator.ts';
 import type { SqlExecutor } from '../../src/sql/safe-sql.ts';
 import { queryRows } from '../../src/sql/safe-sql.ts';
 import { SqlDriver } from '../../src/sql/sql-driver.ts';
@@ -1678,6 +1679,63 @@ describeWithPostgres('database tuning advisor', (postgres) => {
       }
     } finally {
       await cleanupTestTables(sqlDriver);
+    }
+  });
+
+  const writes = ['UPDATE dta_writes SET note = $1 WHERE k = $2', 'DELETE FROM dta_writes WHERE k = $1'];
+
+  async function createWritesTable(): Promise<void> {
+    await queryRows(
+      sqlDriver,
+      `DROP TABLE IF EXISTS dta_writes;
+       CREATE TABLE dta_writes (id integer, k integer, note text);
+       INSERT INTO dta_writes SELECT i, i % 1000, 'note ' || i FROM generate_series(1, 20000) AS i;
+       ANALYZE dta_writes`
+    );
+  }
+
+  test('recommends an index for an UPDATE and for a DELETE without changing any row', async () => {
+    await createWritesTable();
+    try {
+      for (const query of writes) {
+        const dta = await createDta();
+        const session = await dta.analyzeWorkload({ queryList: [query] });
+
+        expect(session.recommendations.map((rec) => [rec.index.table, rec.index.columns])).toEqual([
+          ['dta_writes', ['k']],
+        ]);
+      }
+
+      const [row] = await queryRows(
+        sqlDriver,
+        "SELECT count(*) AS total, count(*) FILTER (WHERE note = 'note ' || id) AS unchanged FROM dta_writes"
+      );
+      expect(row).toEqual({ total: 20_000, unchanged: 20_000 });
+    } finally {
+      await queryRows(sqlDriver, 'DROP TABLE IF EXISTS dta_writes');
+    }
+  });
+
+  test('lists writes as skipped in restricted mode and fails when no other query is left', async () => {
+    await createWritesTable();
+    try {
+      const restricted = restrictedDriver(sqlDriver);
+      const options = { budgetMb: 100, maxRuntimeSeconds: 120, maxIndexWidth: 3 };
+      await queryRows(sqlDriver, 'SELECT hypopg_reset()');
+
+      const session = await new DatabaseTuningAdvisor(restricted, options).analyzeWorkload({
+        queryList: [...writes, 'SELECT id, note FROM dta_writes WHERE k = $1'],
+      });
+
+      expect(session.recommendations.map((rec) => [rec.index.table, rec.index.columns])).toEqual([
+        ['dta_writes', ['k']],
+      ]);
+      expect(session.skippedQueries.map(({ query }) => query.split(' ')[0])).toEqual(['UPDATE', 'DELETE']);
+      await expect(
+        new DatabaseTuningAdvisor(restricted, options).analyzeWorkload({ queryList: writes })
+      ).rejects.toThrow(QueryValidationError);
+    } finally {
+      await queryRows(sqlDriver, 'DROP TABLE IF EXISTS dta_writes');
     }
   });
 });

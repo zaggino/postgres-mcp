@@ -461,11 +461,15 @@ test.each([
     new QueryValidationError('Function f is not allowed'),
   ],
   ['the parser cannot read', 'SELEC * FROM orders', null],
+  ['a rule replaces with nothing', 'DELETE FROM orders WHERE status = 2', []],
 ])('analyze workload leaves out a query %s and analyzes the others', async (_reason, badQuery, failure) => {
   const goodQuery = "SELECT * FROM users WHERE name = 'x'";
   const driver = createDriver((query) => {
     if (failure && query.includes(badQuery)) {
-      throw failure;
+      if (failure instanceof Error) {
+        throw failure;
+      }
+      return rows({ 'QUERY PLAN': failure });
     }
     if (query.includes('pg_extension')) {
       return rows({ extversion: '1.4.0' });
@@ -1202,6 +1206,8 @@ test.each([
 test('validate workload keeps writes to user tables and leaves out writes that read no user table', async () => {
   const update = "UPDATE users SET name = 'a' WHERE id = 1";
   const remove = 'DELETE FROM users WHERE id = 1';
+  const merge = 'MERGE INTO users USING orders ON users.id = orders.id WHEN MATCHED THEN DELETE';
+  const copy = 'INSERT INTO users (name) SELECT status FROM orders';
   const skipped: SkippedQuery[] = [];
 
   const parsed = await createAdvisor().validateAndParseWorkload(
@@ -1210,10 +1216,12 @@ test('validate workload keeps writes to user tables and leaves out writes that r
       { query: "UPDATE pg_settings SET setting = 'a' WHERE name = 'b'" },
       { query: update },
       { query: remove },
+      { query: merge },
+      { query: copy },
     ],
     skipped
   );
 
-  expect(parsed.map(({ query }) => query)).toEqual([update, remove]);
+  expect(parsed.map(({ query }) => query)).toEqual([update, remove, merge, copy]);
   expect(skipped).toEqual([]);
 });

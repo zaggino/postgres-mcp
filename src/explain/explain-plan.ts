@@ -70,6 +70,9 @@ function explainStatement(query: string, { analyze, genericPlan, hypotheticalInd
 /** EXPLAIN ran, but its result is not a plan that can be read. */
 export class UnreadablePlanError extends Error {}
 
+/** EXPLAIN returned no plan, as for a write that a rule replaces with nothing. */
+export class NoPlanError extends UnreadablePlanError {}
+
 /** Tool for generating and analyzing PostgreSQL explain plans. */
 export class ExplainPlanTool {
   readonly sqlDriver: SqlExecutor;
@@ -166,7 +169,7 @@ export class ExplainPlanTool {
       throw new UnreadablePlanError('Expected a JSON array from EXPLAIN');
     }
     if (planData.length === 0) {
-      throw new UnreadablePlanError('No results returned from EXPLAIN');
+      throw new NoPlanError('No results returned from EXPLAIN');
     }
     try {
       return ExplainPlanArtifact.fromJsonData(planData[0]);

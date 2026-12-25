@@ -396,6 +396,17 @@ function writePositions(): Position[] {
   );
 }
 
+/** Values a write stores or returns, whose parameters take their type from Postgres and not from a column. */
+const COMPUTED_VALUES: readonly Position[] = [
+  'UPDATE bind_target SET tags = tags || $1, status = status || $2',
+  'UPDATE bind_target SET status = CASE WHEN status = $1 THEN target_state ELSE status END',
+  'DELETE FROM bind_target RETURNING tags || $1',
+  `INSERT INTO bind_target (id) VALUES (1)
+   ON CONFLICT (id) DO UPDATE SET tags = bind_target.tags || $1 WHERE bind_target.id > 0`,
+  `MERGE INTO bind_target AS t USING bind_source AS s ON s.id = t.id
+   WHEN MATCHED THEN UPDATE SET tags = t.tags || $1 WHEN NOT MATCHED THEN INSERT (id, status) VALUES (s.id, s.status || $2)`,
+].map((query) => ({ label: query, query, inferred: true }));
+
 async function explainFailures(mode: string, driver: SqlExecutor, positions: readonly Position[]): Promise<string[]> {
   const bind = bindParams(driver);
   const failures: string[] = [];
@@ -422,7 +433,7 @@ async function explainFailures(mode: string, driver: SqlExecutor, positions: rea
 
 /** A table whose text values name the table and the column, each repeated often enough to be a common value. */
 function writeTable(table: 'target' | 'source'): string {
-  return `CREATE TABLE bind_${table} (id int PRIMARY KEY, status text, ${table}_state text);
+  return `CREATE TABLE bind_${table} (id int PRIMARY KEY, status text, ${table}_state text, tags text[]);
     INSERT INTO bind_${table} SELECT i, '${table}_status_' || (i % 2), '${table}_state_' || (i % 2)
       FROM generate_series(1, 100) AS i;
     ANALYZE bind_${table};`;
@@ -472,6 +483,18 @@ describeWithPostgres('binding parameters', ({ connectionString, major }) => {
 
   // Restricted mode refuses every write.
   test('binds a value of the compared column in the conditions of a write', async () => {
-    await expect(explainFailures('unrestricted', sqlDriver, writePositions())).resolves.toEqual([]);
+    const bySource = `MERGE INTO bind_target USING bind_source AS s ON s.id = bind_target.id
+      WHEN NOT MATCHED BY SOURCE AND status = $1 THEN DELETE`;
+    const positions = [
+      ...writePositions(),
+      // PostgreSQL 17 added BY SOURCE, whose condition reads only the target.
+      ...(major >= 17 ? [{ label: bySource, query: bySource, holds: "'target_status_" }] : []),
+    ];
+
+    await expect(explainFailures('unrestricted', sqlDriver, positions)).resolves.toEqual([]);
+  });
+
+  test('binds a value of the inferred type in the values a write stores or returns', async () => {
+    await expect(explainFailures('unrestricted', sqlDriver, COMPUTED_VALUES)).resolves.toEqual([]);
   });
 });

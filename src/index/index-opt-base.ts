@@ -2,7 +2,7 @@ import { readFileSync } from 'node:fs';
 
 import type { PlanNode } from '../artifacts.ts';
 import { errorMessage, UsageError } from '../errors.ts';
-import { ExplainPlanTool } from '../explain/explain-plan.ts';
+import { ExplainPlanTool, NoPlanError } from '../explain/explain-plan.ts';
 import { log } from '../log.ts';
 import { SqlBindParams } from '../sql/bind-params.ts';
 import { CatalogColumns } from '../sql/catalog-columns.ts';
@@ -12,6 +12,7 @@ import { readPgStatStatements, requireHypopg } from '../sql/extension-utils.ts';
 import { IndexDefinition } from '../sql/index-definition.ts';
 import { MultipleStatementsError } from '../sql/one-statement.ts';
 import { AstNode, parseSql, SqlParseError } from '../sql/pg-ast.ts';
+import { isWrite } from '../sql/query-scope.ts';
 import { QueryValidationError } from '../sql/query-validator.ts';
 import type { SqlExecutor } from '../sql/safe-sql.ts';
 import { SafeSqlDriver, queryRows } from '../sql/safe-sql.ts';
@@ -22,7 +23,6 @@ export const MAX_NUM_INDEX_TUNING_QUERIES = 10;
 
 const MEGABYTE = 1024 * 1024;
 const DEFAULT_TABLE_SIZE_BYTES = 10 * MEGABYTE;
-const ANALYZABLE_STMTS = ['SelectStmt', 'UpdateStmt', 'DeleteStmt', 'MergeStmt', 'InsertStmt'] as const;
 
 /** A query of the analysed workload, with its pg_stat_statements statistics when it came from there. */
 export interface WorkloadQuery {
@@ -62,10 +62,16 @@ export interface SkippedQuery {
   readonly error: unknown;
 }
 
-/** Whether an EXPLAIN failed because of its query: it holds several statements, or Postgres or restricted mode refused it. */
+/**
+ * Whether an EXPLAIN failed because of its query: it holds several statements, Postgres or restricted mode refused it, or
+ * it has no plan.
+ */
 function isAboutQuery(error: unknown): boolean {
   return (
-    error instanceof MultipleStatementsError || error instanceof QueryValidationError || isStatementRejection(error)
+    error instanceof MultipleStatementsError ||
+    error instanceof QueryValidationError ||
+    error instanceof NoPlanError ||
+    isStatementRejection(error)
   );
 }
 
@@ -373,7 +379,7 @@ export abstract class IndexTuningBase {
 
   /** Check if a statement can be analyzed for index recommendations. */
   isAnalyzableStmt(stmt: AstNode): boolean {
-    if (!ANALYZABLE_STMTS.some((type) => stmt.is(type))) {
+    if (!stmt.is('SelectStmt') && !isWrite(stmt)) {
       return false;
     }
 

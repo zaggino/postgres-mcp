@@ -105,14 +105,17 @@ const STRUCT_FIELD_TYPES: ReadonlyMap<string, ReadonlyMap<string, string>> = new
     new Map([
       ['relation', 'RangeVar'],
       ['withClause', 'WithClause'],
+      ['returningClause', 'ReturningClause'],
       ['onConflictClause', 'OnConflictClause'],
     ]),
   ],
+  ['OnConflictClause', new Map([['infer', 'InferClause']])],
   [
     'UpdateStmt',
     new Map([
       ['relation', 'RangeVar'],
       ['withClause', 'WithClause'],
+      ['returningClause', 'ReturningClause'],
     ]),
   ],
   [
@@ -120,6 +123,7 @@ const STRUCT_FIELD_TYPES: ReadonlyMap<string, ReadonlyMap<string, string>> = new
     new Map([
       ['relation', 'RangeVar'],
       ['withClause', 'WithClause'],
+      ['returningClause', 'ReturningClause'],
     ]),
   ],
   [
@@ -127,6 +131,7 @@ const STRUCT_FIELD_TYPES: ReadonlyMap<string, ReadonlyMap<string, string>> = new
     new Map([
       ['relation', 'RangeVar'],
       ['withClause', 'WithClause'],
+      ['returningClause', 'ReturningClause'],
     ]),
   ],
 ]);

@@ -90,6 +90,14 @@ _BREAKING CHANGE REQUIRED_
 
 EXPLAIN of a write does not cost the maintenance of its indexes, so the advisor can recommend an index whose upkeep on a write-heavy table costs more than it saves (`evaluateConfigurationCost` in `src/index/index-opt-base.ts`).
 
-## 2026-12-25 · Minor · Bug · `explain_query` does not say when a rule replaces a statement with one other
+## 2026-12-25 · Minor · Bug · `explain_query` misses a replacing rule behind a view or in a WITH clause
 
-A `DO INSTEAD` rule with one action that has a plan makes EXPLAIN return only that plan, which looks like the plan of an ordinary statement. `explainPlan` in `src/explain/explain-plan.ts` therefore shows the plan of the rule's action without a note, and the index advisor (`generateExplainPlanWithHypotheticalIndexes`) uses its cost as that of the caller's statement. Telling the two apart needs a lookup of the table's rules in `pg_rewrite`.
+`isReplacedByRule` in `src/explain/explain-plan.ts` looks only at the rules of the table or view the statement names. A `DO INSTEAD` rule also fires on the base table of an auto-updatable view, and on a write inside a WITH clause. The plan of the rule's action is then shown without the note that it belongs to another statement. For a view, find the base table from the definition of the view, since `pg_depend` also lists the tables its WHERE clause reads.
+
+## 2026-12-25 · Minor · Bug · The note on a replaced statement ignores `session_replication_role`
+
+`REPLACING_RULES_QUERY` in `src/explain/explain-plan.ts` counts a rule as firing when `ev_enabled` is `O` or `A`, which is right for a session in the `origin` or `local` role. Where a role or database sets `session_replication_role` to `replica`, Postgres skips `O` rules and fires `R` rules, so `explain_query` can add the note to the plan of the statement itself, or leave it out for a replaced one. Read `current_setting('session_replication_role')` in the query.
+
+## 2026-12-25 · Minor · Tests · The replacing-rule lookup is not tested for a table off the `search_path` or an `ENABLE ALWAYS` rule
+
+`isReplacedByRule` in `src/explain/explain-plan.ts` passes the schema of the target to a `regclass` cast. If the schema were lost, `explain_query` would fail for a table outside the `search_path`, and no test would notice. Nor would one if `A` were dropped from the `ev_enabled` condition. Add both cases to "says that a plan is of another statement only when a rule replaces the explained one" in `tests/integration/explain-plan.test.ts`.

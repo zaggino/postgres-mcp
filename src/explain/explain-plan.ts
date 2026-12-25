@@ -2,11 +2,12 @@ import type { PlanNode } from '../artifacts.ts';
 import { ErrorResult, ExplainPlanArtifact, HypotheticalPlanComparison, RewrittenPlans } from '../artifacts.ts';
 import { errorMessage } from '../errors.ts';
 import { SqlBindParams } from '../sql/bind-params.ts';
-import { CatalogColumns } from '../sql/catalog-columns.ts';
+import { CatalogColumns, writtenTableName } from '../sql/catalog-columns.ts';
 import * as cell from '../sql/cells.ts';
 import { getPostgresVersion } from '../sql/extension-utils.ts';
 import type { IndexDefinition } from '../sql/index-definition.ts';
 import { requireOneStatement } from '../sql/one-statement.ts';
+import { AstNode, parseSql } from '../sql/pg-ast.ts';
 import type { SqlExecutor } from '../sql/safe-sql.ts';
 import { SafeSqlDriver, queryRows } from '../sql/safe-sql.ts';
 import type { Row } from '../sql/sql-driver.ts';
@@ -36,6 +37,28 @@ function queryPlan(rows: readonly Row[]): unknown {
   const [row] = rows;
   return row ? parsePlanColumn(cell.value(row, 'QUERY PLAN')) : undefined;
 }
+
+/** `pg_rewrite.ev_type` of the writes a rule can replace. Postgres refuses MERGE on a table with rules. */
+const RULE_EVENTS: ReadonlyMap<string, string> = new Map([
+  ['UpdateStmt', '2'],
+  ['InsertStmt', '3'],
+  ['DeleteStmt', '4'],
+]);
+
+/**
+ * The rules that replace every statement of an event on a table. With a condition (`ev_qual` other than `<>`), Postgres
+ * keeps the original statement for the other rows. `ev_enabled` is `D` for a disabled rule and `R` for one that fires
+ * only on a replica.
+ */
+const REPLACING_RULES_QUERY = `
+  SELECT r.rulename
+  FROM pg_catalog.pg_rewrite r
+  WHERE r.ev_class = {}::pg_catalog.regclass
+    AND r.ev_type = {}
+    AND r.is_instead
+    AND r.ev_enabled IN ('O', 'A')
+    AND r.ev_qual::pg_catalog.text = '<>'
+`;
 
 /** EXPLAIN (GENERIC_PLAN) needs PostgreSQL 16. */
 const GENERIC_PLAN_MIN_VERSION = 16;
@@ -214,7 +237,26 @@ export class ExplainPlanTool {
     if (typeof plan === 'string') {
       throw new UnreadablePlanError(`EXPLAIN gives no plan for this statement, only its name: ${plan}`);
     }
-    return this.readPlan(plan);
+    const artifact = this.readPlan(plan);
+    return (await this.isReplacedByRule(query)) ? new RewrittenPlans([artifact]) : artifact;
+  }
+
+  /**
+   * Whether a rule on the table or view that `query` writes replaces it, so its one plan is that of another statement.
+   * Only for a query EXPLAIN accepted: the `regclass` cast raises for a table the role cannot reach.
+   */
+  private async isReplacedByRule(query: string): Promise<boolean> {
+    const { stmts } = await parseSql(query);
+    const stmt = AstNode.from(stmts[0]?.stmt);
+    const event = stmt && RULE_EVENTS.get(stmt.type);
+    const target = stmt?.node('relation');
+    const relname = target?.string('relname');
+    if (event === undefined || relname === undefined) {
+      return false;
+    }
+    const table = writtenTableName(target?.string('schemaname'), relname);
+    const rules = await SafeSqlDriver.executeParamQuery(this.sqlDriver, REPLACING_RULES_QUERY, [table, event]);
+    return rules.length > 0;
   }
 
   /** The plans of the statement, one for each statement the rules of its table rewrite it to. */

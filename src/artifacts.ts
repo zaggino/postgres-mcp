@@ -345,7 +345,7 @@ export class HypotheticalPlanComparison {
 
 /**
  * What EXPLAIN gives for each statement the rules of a table rewrite one statement to. A string is the name of a
- * statement that has no plan, such as "Notify".
+ * statement that has no plan, such as "Notify". A single statement is one that replaces the original.
  */
 export class RewrittenPlans<T extends ExplainPlanArtifact | HypotheticalPlanComparison> {
   readonly statements: readonly (T | string)[];
@@ -356,12 +356,18 @@ export class RewrittenPlans<T extends ExplainPlanArtifact | HypotheticalPlanComp
 
   toText(): string {
     const total = this.statements.length;
+    const texts = this.statements.map((statement) =>
+      typeof statement === 'string' ? `${statement} (no plan)` : statement.toText()
+    );
+    if (total === 1) {
+      return [
+        'A rule replaces this statement with another one, which Postgres runs instead. This is the plan of that other statement.',
+        ...texts,
+      ].join('\n\n');
+    }
     return [
       `A rule rewrites this statement to ${total} statements. EXPLAIN does not say which one, if any, is the original.`,
-      ...this.statements.map((statement, index) => {
-        const text = typeof statement === 'string' ? `${statement} (no plan)` : statement.toText();
-        return `Plan ${index + 1} of ${total}:\n${text}`;
-      }),
+      ...texts.map((text, index) => `Plan ${index + 1} of ${total}:\n${text}`),
     ].join('\n\n');
   }
 }

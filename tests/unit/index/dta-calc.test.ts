@@ -462,14 +462,6 @@ test.each([
   ],
   ['the parser cannot read', 'SELEC * FROM orders', null],
   ['a rule replaces with nothing', 'DELETE FROM orders WHERE status = 2', []],
-  [
-    'a rule adds a NOTIFY to',
-    'DELETE FROM orders WHERE status = 3',
-    [
-      'Notify',
-      { Plan: { 'Node Type': 'Seq Scan', 'Total Cost': 1, 'Startup Cost': 0, 'Plan Rows': 1, 'Plan Width': 1 } },
-    ],
-  ],
 ])('analyze workload leaves out a query %s and analyzes the others', async (_reason, badQuery, failure) => {
   const goodQuery = "SELECT * FROM users WHERE name = 'x'";
   const driver = createDriver((query) => {

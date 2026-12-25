@@ -1716,6 +1716,23 @@ describeWithPostgres('database tuning advisor', (postgres) => {
     }
   });
 
+  test('leaves out a write that a rule rewrites and analyzes the others', async () => {
+    await createWritesTable();
+    try {
+      const rewritten = 'DELETE FROM dta_writes WHERE k = 1';
+      for (const action of ['INSTEAD NOTHING', 'INSTEAD NOTIFY x', 'ALSO NOTIFY x', 'ALSO SELECT 1']) {
+        await queryRows(sqlDriver, `CREATE OR REPLACE RULE dta_rule AS ON DELETE TO dta_writes DO ${action}`);
+        const dta = await createDta();
+        const session = await dta.analyzeWorkload({ queryList: [rewritten, 'SELECT id FROM dta_writes WHERE k = 1'] });
+
+        expect(session.skippedQueries.map(({ query }) => query)).toEqual([rewritten]);
+        expect(session.recommendations).toHaveLength(1);
+      }
+    } finally {
+      await queryRows(sqlDriver, 'DROP TABLE IF EXISTS dta_writes');
+    }
+  });
+
   test('lists writes as skipped in restricted mode and fails when no other query is left', async () => {
     await createWritesTable();
     try {

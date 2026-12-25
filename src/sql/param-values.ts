@@ -414,9 +414,15 @@ function compared(use: ComparisonUse): UseRule {
   );
 }
 
-const SHIFT_VALUE: UseRule = typed(
-  underCast((profile) => (shiftsByInterval(profile) ? SAMPLE_INTERVAL : SAMPLE_NUMBER))
-);
+/** Whether a column's type has operators that take no number: money, a range, an array or a point, say. */
+function takesNoNumber(profile: ColumnProfile | null): boolean {
+  return profile?.kind === 'other';
+}
+
+const SHIFT_VALUE: UseRule = {
+  ...underCast((profile) => (shiftsByInterval(profile) ? SAMPLE_INTERVAL : SAMPLE_NUMBER)),
+  asksType: (profile) => profile === null || takesNoNumber(profile),
+};
 
 const USE_VALUES: Readonly<Record<ParameterUseKind, UseRule>> = {
   equality: typed(compared('equality')),
@@ -439,7 +445,7 @@ const USE_VALUES: Readonly<Record<ParameterUseKind, UseRule>> = {
   ),
   instant: underCast(() => `${literal(SAMPLE_DATE)}::timestamp`),
   duration: underCast(() => SAMPLE_INTERVAL),
-  number: underCast(() => SAMPLE_NUMBER),
+  number: { ...underCast(() => SAMPLE_NUMBER), asksType: takesNoNumber },
   // Postgres gives a NULL the type of the sibling branch.
   untyped: underCast(() => 'NULL'),
   condition: underCast(() => 'true'),

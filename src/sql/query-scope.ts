@@ -302,17 +302,17 @@ export function levelsOfWrite(stmt: AstNode, outer: Level): WriteLevels {
   const { scope, from } = scopeOf(items, beside, false);
   const relation = stmt.node('relation');
   // The target is a table even when a CTE has its name.
-  const targets = relation ? [sourceOf(relation, beside, new Map())] : [];
+  const targets = relation ? [sourceOf(relation, beside, OUTSIDE.ctes)] : [];
   const excluded = targets.map((target) => ({ ...target, name: 'excluded', schema: undefined }));
-  const levelReading = (sources: readonly Source[]): Level => ({
-    scopes: [...outer.scopes, { sources, joins: scope.joins, candidates: candidatesOf(sources) }],
+  const levelReading = (sources: readonly Source[], joins: readonly JoinAlias[] = []): Level => ({
+    scopes: [...outer.scopes, { sources, joins, candidates: candidatesOf(sources) }],
     ctes,
   });
   // The target goes last: the positions of the join aliases count the sources before it.
-  const level = levelReading([...scope.sources, ...targets]);
+  const level = levelReading([...scope.sources, ...targets], scope.joins);
   const whenLevels = new Map([
     ['MERGE_WHEN_NOT_MATCHED_BY_SOURCE', levelReading(targets)],
-    ['MERGE_WHEN_NOT_MATCHED_BY_TARGET', levelReading(scope.sources)],
+    ['MERGE_WHEN_NOT_MATCHED_BY_TARGET', levelReading(scope.sources, scope.joins)],
   ]);
   return {
     level,

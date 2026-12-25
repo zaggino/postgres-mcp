@@ -89,3 +89,7 @@ _BREAKING CHANGE REQUIRED_
 ## 2026-12-25 · Minor · Feature · The advisor's costs leave out index upkeep on writes
 
 EXPLAIN of a write does not cost the maintenance of its indexes, so the advisor can recommend an index whose upkeep on a write-heavy table costs more than it saves (`evaluateConfigurationCost` in `src/index/index-opt-base.ts`).
+
+## 2026-12-25 · Minor · Bug · `explain_query` shows the first plan of a statement that a rule rewrites
+
+EXPLAIN returns one plan for each statement the rules of a table rewrite a write to, and the action of a `DO ALSO` rule on UPDATE or DELETE comes first. `explainPlan` in `src/explain/explain-plan.ts` reads only the first plan, so `explain_query` presents the plan of the rule's action as that of the caller's statement. The index advisor leaves such a statement out (`RewrittenQueryError`).

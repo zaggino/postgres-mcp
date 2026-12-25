@@ -403,7 +403,7 @@ const INFERRED_BESIDE_A_COLUMN: readonly string[] = [
   ARRAY_SELECT,
   "DELETE FROM bind_target WHERE tags || $1 = '{}'",
   'INSERT INTO bind_target (id, tags) SELECT id, tags || $1 FROM bind_source',
-  'UPDATE bind_target SET tags = tags || $1',
+  'UPDATE bind_target SET tags = tags || $1, price = price + $2',
   'DELETE FROM bind_target RETURNING tags || $1',
   'INSERT INTO bind_target (id) VALUES (1) ON CONFLICT (id) DO UPDATE SET tags = bind_target.tags || $1',
   `MERGE INTO bind_target AS t USING bind_source AS s ON s.id = t.id
@@ -440,7 +440,7 @@ async function explainFailures(mode: string, driver: SqlExecutor, positions: rea
 
 /** A table whose text values name the table and the column, each repeated often enough to be a common value. */
 function writeTable(table: 'target' | 'source'): string {
-  return `CREATE TABLE bind_${table} (id int PRIMARY KEY, status text, ${table}_state text, tags text[]);
+  return `CREATE TABLE bind_${table} (id int PRIMARY KEY, status text, ${table}_state text, tags text[], price money);
     INSERT INTO bind_${table} SELECT i, '${table}_status_' || (i % 2), '${table}_state_' || (i % 2)
       FROM generate_series(1, 100) AS i;
     ANALYZE bind_${table};`;
@@ -501,7 +501,28 @@ describeWithPostgres('binding parameters', ({ connectionString, major }) => {
     await expect(explainFailures('unrestricted', sqlDriver, positions)).resolves.toEqual([]);
   });
 
-  test('binds an array beside an array column in every statement', async () => {
+  test('binds an operand Postgres accepts beside a column of every type', async () => {
+    const operands = TYPES.flatMap(([name]) =>
+      ['+', '-', '*', '/', '||'].flatMap((operator) => [`c_${name} ${operator} $1`, `$1 ${operator} c_${name}`])
+    ).map((operand) => ({ label: operand, query: `SELECT ${operand} FROM bind_types` }));
+    const typeable: Position[] = [];
+    for (const position of operands) {
+      // Postgres has no such operator for many of the types.
+      const known = await sqlDriver.parameterTypes(position.query).then(
+        () => true,
+        () => false
+      );
+      // Beside text on its right, `-` removes a key from a jsonb document, which the binder takes for a text.
+      if (known && !/^\$1 - c_(?:text|varchar|bpchar|name|char_1|varchar_2|text_array)$/u.test(position.label)) {
+        typeable.push(position);
+      }
+    }
+
+    expect(typeable.length).toBeGreaterThan(TYPES.length);
+    await expect(explainFailures('unrestricted', sqlDriver, typeable)).resolves.toEqual([]);
+  });
+
+  test('binds an operand of the type Postgres infers beside a column in every statement', async () => {
     const failures = [
       ...(await explainFailures('unrestricted', sqlDriver, inferredPositions(INFERRED_BESIDE_A_COLUMN))),
       ...(await explainFailures('restricted', restrictedDriver(sqlDriver), inferredPositions([ARRAY_SELECT]))),

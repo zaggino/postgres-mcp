@@ -62,7 +62,7 @@ test('a NULL most common value is never written; the most frequent non-null valu
   expect(result).toBe(`SELECT id FROM t WHERE t.n BETWEEN '950'::"pg_catalog"."int8" AND '1050'::"pg_catalog"."int8"`);
 });
 
-test('an UPDATE binds its WHERE parameter from the statistics and its SET parameter from its type', async () => {
+test('an UPDATE binds its WHERE parameter from the statistics and its SET parameter without them', async () => {
   const bind = bindParams(
     columnStatsDriver(
       { t: ['n', 'age'] },

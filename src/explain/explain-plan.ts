@@ -1,5 +1,5 @@
 import type { PlanNode } from '../artifacts.ts';
-import { ErrorResult, ExplainPlanArtifact, HypotheticalPlanComparison } from '../artifacts.ts';
+import { ErrorResult, ExplainPlanArtifact, HypotheticalPlanComparison, RewrittenPlans } from '../artifacts.ts';
 import { errorMessage } from '../errors.ts';
 import { SqlBindParams } from '../sql/bind-params.ts';
 import { CatalogColumns } from '../sql/catalog-columns.ts';
@@ -73,6 +73,34 @@ export class UnreadablePlanError extends Error {}
 /** A rule rewrites the statement, so EXPLAIN did not return one plan: it returned none, several, or the name of a utility statement. */
 export class RewrittenQueryError extends Error {}
 
+type Explained = ExplainPlanArtifact | RewrittenPlans<ExplainPlanArtifact>;
+type Compared = HypotheticalPlanComparison | RewrittenPlans<HypotheticalPlanComparison>;
+
+/** Compares two explains of one query; null when they do not hold the same statements. */
+function compare(current: Explained, hypothetical: Explained): Compared | null {
+  if (current instanceof ExplainPlanArtifact && hypothetical instanceof ExplainPlanArtifact) {
+    return new HypotheticalPlanComparison(current, hypothetical);
+  }
+  if (
+    !(current instanceof RewrittenPlans && hypothetical instanceof RewrittenPlans) ||
+    current.statements.length !== hypothetical.statements.length
+  ) {
+    return null;
+  }
+  const statements: (HypotheticalPlanComparison | string)[] = [];
+  for (const [index, before] of current.statements.entries()) {
+    const after = hypothetical.statements[index];
+    if (before instanceof ExplainPlanArtifact && after instanceof ExplainPlanArtifact) {
+      statements.push(new HypotheticalPlanComparison(before, after));
+    } else if (typeof before === 'string' && before === after) {
+      statements.push(before);
+    } else {
+      return null;
+    }
+  }
+  return new RewrittenPlans(statements);
+}
+
 /** Tool for generating and analyzing PostgreSQL explain plans. */
 export class ExplainPlanTool {
   readonly sqlDriver: SqlExecutor;
@@ -103,13 +131,13 @@ export class ExplainPlanTool {
   }
 
   /** Generate an EXPLAIN plan for a SQL query. */
-  async explain(sqlQuery: string, doAnalyze = false): Promise<ExplainPlanArtifact | ErrorResult> {
+  async explain(sqlQuery: string, doAnalyze = false): Promise<Explained | ErrorResult> {
     const { query, useGenericPlan } = await this.replaceQueryParametersIfNeeded(sqlQuery);
     return await this.runExplainQuery(query, { analyze: doAnalyze, genericPlan: useGenericPlan });
   }
 
   /** Generate an EXPLAIN ANALYZE plan for a SQL query. */
-  explainAnalyze(sqlQuery: string): Promise<ExplainPlanArtifact | ErrorResult> {
+  explainAnalyze(sqlQuery: string): Promise<Explained | ErrorResult> {
     return this.explain(sqlQuery, true);
   }
 
@@ -117,7 +145,7 @@ export class ExplainPlanTool {
   async explainWithHypotheticalIndexes(
     sqlQuery: string,
     hypotheticalIndexes: readonly IndexDefinition[]
-  ): Promise<HypotheticalPlanComparison | ErrorResult> {
+  ): Promise<Compared | ErrorResult> {
     // Replaced once: sampled parameter values can differ between runs, and both plans must see the same query.
     const { query, useGenericPlan } = await this.replaceQueryParametersIfNeeded(sqlQuery);
 
@@ -129,7 +157,10 @@ export class ExplainPlanTool {
     if (hypothetical instanceof ErrorResult) {
       return new ErrorResult(`Plan with hypothetical indexes: ${hypothetical.value}`, { cause: hypothetical.cause });
     }
-    return new HypotheticalPlanComparison(current, hypothetical);
+    return (
+      compare(current, hypothetical) ??
+      new ErrorResult('The rules of the table changed between the two plans, so they cannot be compared; try again')
+    );
   }
 
   /** Check if a query contains bind variables ($1, $2, etc). */
@@ -142,7 +173,7 @@ export class ExplainPlanTool {
     return LIKE_PATTERN.test(query);
   }
 
-  private async runExplainQuery(query: string, options: ExplainOptions): Promise<ExplainPlanArtifact | ErrorResult> {
+  private async runExplainQuery(query: string, options: ExplainOptions): Promise<Explained | ErrorResult> {
     try {
       return await this.explainPlan(query, options);
     } catch (error) {
@@ -165,13 +196,25 @@ export class ExplainPlanTool {
     return this.readPlan(plan).planTree;
   }
 
-  /** Runs the EXPLAIN and reads its first plan; throws an UnreadablePlanError when there is none. */
-  private async explainPlan(query: string, options: ExplainOptions): Promise<ExplainPlanArtifact> {
+  /** Runs the EXPLAIN and reads its plans; throws an UnreadablePlanError when there is none. */
+  private async explainPlan(query: string, options: ExplainOptions): Promise<Explained> {
     const plans = await this.explainPlans(query, options);
-    if (plans.length === 0) {
-      throw new UnreadablePlanError('No results returned from EXPLAIN');
+    const [plan, ...others] = plans;
+    if (plan === undefined) {
+      throw new UnreadablePlanError('A rule rewrites this statement to nothing, so it has no plan');
     }
-    return this.readPlan(plans[0]);
+    if (others.length > 0) {
+      return new RewrittenPlans(plans.map((each) => (typeof each === 'string' ? each : this.readPlan(each))));
+    }
+    // EXPLAIN takes no NOTIFY, so only a rule can lead to one.
+    if (plan === 'Notify') {
+      throw new UnreadablePlanError('A rule rewrites this statement to a NOTIFY, so it has no plan');
+    }
+    // CREATE TABLE IF NOT EXISTS ... AS on an existing table gives only a name too.
+    if (typeof plan === 'string') {
+      throw new UnreadablePlanError(`EXPLAIN gives no plan for this statement, only its name: ${plan}`);
+    }
+    return this.readPlan(plan);
   }
 
   /** The plans of the statement, one for each statement the rules of its table rewrite it to. */

@@ -216,14 +216,14 @@ describe(ExplainPlanTool, () => {
     expect(result).toHaveProperty('value', 'No results returned from EXPLAIN');
   });
 
-  it('reports no results when QUERY PLAN is an empty list', async () => {
+  it('says that a rule left nothing to explain when QUERY PLAN is an empty list', async () => {
     const { driver, executeResultSet } = createDriver();
     executeResultSet.mockResolvedValue(cell({ 'QUERY PLAN': [] }));
 
     const result = await new ExplainPlanTool(driver).explain('SELECT * FROM users');
 
     expect(result).toBeInstanceOf(ErrorResult);
-    expect(result).toHaveProperty('value', expect.stringContaining('No results'));
+    expect(result).toHaveProperty('value', 'A rule rewrites this statement to nothing, so it has no plan');
   });
 
   it('reports a missing plan when EXPLAIN with hypothetical indexes returns none', async () => {
@@ -237,7 +237,53 @@ describe(ExplainPlanTool, () => {
     ]);
 
     expect(result).toBeInstanceOf(ErrorResult);
-    expect(result).toHaveProperty('value', 'Plan with hypothetical indexes: No results returned from EXPLAIN');
+    expect(result).toHaveProperty('value', expect.stringMatching(/^Plan with hypothetical indexes: A rule /u));
+  });
+
+  it('compares the plans of a rewritten statement one by one', async () => {
+    const plan = (relation: string, cost: number) => ({
+      Plan: { ...seqScanPlan.Plan, 'Relation Name': relation, 'Total Cost': cost },
+    });
+    const { driver, executeResultSet } = createDriver();
+    executeResultSet.mockImplementation((query) =>
+      Promise.resolve(
+        cell({
+          'QUERY PLAN': query.includes('hypopg_create_index')
+            ? [plan('audit', 5), 'Notify', plan('users', 2)]
+            : [plan('audit', 5), 'Notify', plan('users', 10)],
+        })
+      )
+    );
+
+    const result = await new ExplainPlanTool(driver).explainWithHypotheticalIndexes('DELETE FROM users', [
+      IndexDefinition.fromElements('users', ['name']),
+    ]);
+
+    const [note, audit, notify, users] = result.toText().split(/\n\n(?=Plan \d of)/u);
+    expect(note).toContain('A rule rewrites this statement to 3 statements');
+    expect(audit).toContain('Cost: 5.00 → 5.00');
+    expect(notify).toBe('Plan 2 of 3:\nNotify (no plan)');
+    expect(users).toContain('Cost: 10.00 → 2.00');
+  });
+
+  it.each([
+    ['a plan more', [seqScanPlan, seqScanPlan, seqScanPlan]],
+    ['a statement without a plan', [seqScanPlan, 'Notify']],
+    ['a single plan', [seqScanPlan]],
+  ])('does not compare plans when the second EXPLAIN returns %s', async (_, hypothetical) => {
+    const { driver, executeResultSet } = createDriver();
+    executeResultSet.mockImplementation((query) =>
+      Promise.resolve(
+        cell({ 'QUERY PLAN': query.includes('hypopg_create_index') ? hypothetical : [seqScanPlan, seqScanPlan] })
+      )
+    );
+
+    const result = await new ExplainPlanTool(driver).explainWithHypotheticalIndexes('DELETE FROM users', [
+      IndexDefinition.fromElements('users', ['name']),
+    ]);
+
+    expect(result).toBeInstanceOf(ErrorResult);
+    expect(result.toText()).toContain('The rules of the table changed between the two plans');
   });
 
   it('samples bind variables once, so the current and the hypothetical plan explain the same query', async () => {

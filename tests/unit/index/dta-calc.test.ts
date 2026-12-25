@@ -3,7 +3,12 @@ import { beforeAll, expect, test, vi } from 'vitest';
 import { diffPlanTrees, ExplainPlanArtifact, PlanNode } from '../../../src/artifacts.ts';
 import type { DatabaseTuningAdvisorOptions } from '../../../src/index/dta-calc.ts';
 import { DatabaseTuningAdvisor } from '../../../src/index/dta-calc.ts';
-import type { IndexConfiguration, IndexCandidate, QueryWeight } from '../../../src/index/index-opt-base.ts';
+import type {
+  IndexConfiguration,
+  IndexCandidate,
+  QueryWeight,
+  SkippedQuery,
+} from '../../../src/index/index-opt-base.ts';
 import { indexCandidate } from '../../../src/index/index-opt-base.ts';
 import { CellError } from '../../../src/sql/cells.ts';
 import { AstNode, loadParser, parseSql } from '../../../src/sql/pg-ast.ts';
@@ -456,11 +461,15 @@ test.each([
     new QueryValidationError('Function f is not allowed'),
   ],
   ['the parser cannot read', 'SELEC * FROM orders', null],
+  ['a rule replaces with nothing', 'DELETE FROM orders WHERE status = 2', []],
 ])('analyze workload leaves out a query %s and analyzes the others', async (_reason, badQuery, failure) => {
   const goodQuery = "SELECT * FROM users WHERE name = 'x'";
   const driver = createDriver((query) => {
     if (failure && query.includes(badQuery)) {
-      throw failure;
+      if (failure instanceof Error) {
+        throw failure;
+      }
+      return rows({ 'QUERY PLAN': failure });
     }
     if (query.includes('pg_extension')) {
       return rows({ extversion: '1.4.0' });
@@ -1192,4 +1201,27 @@ test.each([
   ['only a CTE that reads no table', 'WITH c AS (SELECT 1 AS k) SELECT k FROM c'],
 ])('validate workload skips a query that reads %s', async (_reads, query) => {
   await expect(createAdvisor().validateAndParseWorkload([{ query }])).resolves.toEqual([]);
+});
+
+test('validate workload keeps writes to user tables and leaves out writes that read no user table', async () => {
+  const update = "UPDATE users SET name = 'a' WHERE id = 1";
+  const remove = 'DELETE FROM users WHERE id = 1';
+  const merge = 'MERGE INTO users USING orders ON users.id = orders.id WHEN MATCHED THEN DELETE';
+  const copy = 'INSERT INTO users (name) SELECT status FROM orders';
+  const skipped: SkippedQuery[] = [];
+
+  const parsed = await createAdvisor().validateAndParseWorkload(
+    [
+      { query: "INSERT INTO users (name) VALUES ('a')" },
+      { query: "UPDATE pg_settings SET setting = 'a' WHERE name = 'b'" },
+      { query: update },
+      { query: remove },
+      { query: merge },
+      { query: copy },
+    ],
+    skipped
+  );
+
+  expect(parsed.map(({ query }) => query)).toEqual([update, remove, merge, copy]);
+  expect(skipped).toEqual([]);
 });

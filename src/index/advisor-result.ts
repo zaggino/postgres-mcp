@@ -8,7 +8,9 @@ const costBenefitSchema = z.object({
   new_cost: z
     .number()
     .nullable()
-    .describe('Cost in planner cost units with the indexes; null when there is no recommendation'),
+    .describe(
+      'Cost in planner cost units with the indexes, leaving out the upkeep they add to writes; null when there is no recommendation'
+    ),
   improvement_multiple: z
     .number()
     .nullable()

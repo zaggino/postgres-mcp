@@ -343,24 +343,24 @@ type UseValue = (profile: ColumnProfile | null, parameter: ParameterUse) => stri
 interface UseRule {
   /** Whether a cast on the parameter decides the value in place of `value`. */
   readonly castDecides: boolean;
-  /** Whether the value depends on a type, which Postgres is asked for when neither a cast nor a column gives one. */
-  readonly dependsOnType: boolean;
+  /** Whether Postgres is to be asked for the parameter's type when no cast gives one, by the column beside it. */
+  readonly asksType: (profile: ColumnProfile | null) => boolean;
   readonly value: UseValue;
 }
 
 /** A use whose value a cast on the parameter decides, as it says more about the type than the use does. */
 function underCast(value: UseValue): UseRule {
-  return { castDecides: true, dependsOnType: false, value };
+  return { castDecides: true, asksType: () => false, value };
 }
 
 /** A use whose value does not follow from a cast on the parameter alone. */
 function ownValue(value: UseValue): UseRule {
-  return { castDecides: false, dependsOnType: false, value };
+  return { castDecides: false, asksType: () => false, value };
 }
 
-/** A use whose value depends on a type. */
+/** A use whose value depends on a type, which the column gives when there is one. */
 function typed(rule: UseRule): UseRule {
-  return { ...rule, dependsOnType: true };
+  return { ...rule, asksType: (profile) => profile === null };
 }
 
 /** The element types that have a range type, by the name of that type. */
@@ -414,9 +414,15 @@ function compared(use: ComparisonUse): UseRule {
   );
 }
 
-const SHIFT_VALUE: UseRule = typed(
-  underCast((profile) => (shiftsByInterval(profile) ? SAMPLE_INTERVAL : SAMPLE_NUMBER))
-);
+/** Whether a column's type has operators that take no number: money, a range, an array or a point, say. */
+function takesNoNumber(profile: ColumnProfile | null): boolean {
+  return profile?.kind === 'other';
+}
+
+const SHIFT_VALUE: UseRule = {
+  ...underCast((profile) => (shiftsByInterval(profile) ? SAMPLE_INTERVAL : SAMPLE_NUMBER)),
+  asksType: (profile) => profile === null || takesNoNumber(profile),
+};
 
 const USE_VALUES: Readonly<Record<ParameterUseKind, UseRule>> = {
   equality: typed(compared('equality')),
@@ -439,7 +445,7 @@ const USE_VALUES: Readonly<Record<ParameterUseKind, UseRule>> = {
   ),
   instant: underCast(() => `${literal(SAMPLE_DATE)}::timestamp`),
   duration: underCast(() => SAMPLE_INTERVAL),
-  number: underCast(() => SAMPLE_NUMBER),
+  number: { ...underCast(() => SAMPLE_NUMBER), asksType: takesNoNumber },
   // Postgres gives a NULL the type of the sibling branch.
   untyped: underCast(() => 'NULL'),
   condition: underCast(() => 'true'),
@@ -452,8 +458,9 @@ const USE_VALUES: Readonly<Record<ParameterUseKind, UseRule>> = {
   zone: ownValue(() => "'UTC'"),
   // Also a format that reads itself.
   numeral: underCast(() => "'99'"),
-  // Postgres reads a quoted number as text and as a number.
-  other: typed(underCast(() => QUOTED_SAMPLE_NUMBER)),
+  // Postgres reads a quoted number as text and as a number, but not as an array, say. The type of the column does not say
+  // what the operator takes beside it.
+  other: { ...underCast(() => QUOTED_SAMPLE_NUMBER), asksType: (profile) => profile?.kind !== 'text' },
 };
 
 /** The SQL to write in place of a parameter; `profile` is null when the column or its type is unknown. */
@@ -469,7 +476,7 @@ export function parameterValue(parameter: ParameterUse, profile: ColumnProfile |
 
 /** Whether Postgres is to be asked for the parameter's type. */
 export function needsInferredType({ use, cast }: ParameterUse, profile: ColumnProfile | null): boolean {
-  return !cast && !profile && USE_VALUES[use].dependsOnType;
+  return !cast && USE_VALUES[use].asksType(profile);
 }
 
 /**

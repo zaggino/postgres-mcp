@@ -2,7 +2,7 @@ import { readFileSync } from 'node:fs';
 
 import type { PlanNode } from '../artifacts.ts';
 import { errorMessage, UsageError } from '../errors.ts';
-import { ExplainPlanTool } from '../explain/explain-plan.ts';
+import { ExplainPlanTool, RewrittenQueryError } from '../explain/explain-plan.ts';
 import { log } from '../log.ts';
 import { SqlBindParams } from '../sql/bind-params.ts';
 import { CatalogColumns } from '../sql/catalog-columns.ts';
@@ -12,6 +12,7 @@ import { readPgStatStatements, requireHypopg } from '../sql/extension-utils.ts';
 import { IndexDefinition } from '../sql/index-definition.ts';
 import { MultipleStatementsError } from '../sql/one-statement.ts';
 import { AstNode, parseSql, SqlParseError } from '../sql/pg-ast.ts';
+import { isWrite } from '../sql/query-scope.ts';
 import { QueryValidationError } from '../sql/query-validator.ts';
 import type { SqlExecutor } from '../sql/safe-sql.ts';
 import { SafeSqlDriver, queryRows } from '../sql/safe-sql.ts';
@@ -61,10 +62,16 @@ export interface SkippedQuery {
   readonly error: unknown;
 }
 
-/** Whether an EXPLAIN failed because of its query: it holds several statements, or Postgres or restricted mode refused it. */
+/**
+ * Whether an EXPLAIN failed because of its query: it holds several statements, Postgres or restricted mode refused it, or
+ * a rule rewrites it.
+ */
 function isAboutQuery(error: unknown): boolean {
   return (
-    error instanceof MultipleStatementsError || error instanceof QueryValidationError || isStatementRejection(error)
+    error instanceof MultipleStatementsError ||
+    error instanceof QueryValidationError ||
+    error instanceof RewrittenQueryError ||
+    isStatementRejection(error)
   );
 }
 
@@ -279,9 +286,8 @@ export abstract class IndexTuningBase {
   }
 
   /**
-   * The queries that can be explained without hypothetical indexes. One that holds several statements, that Postgres
-   * rejects or that restricted mode refuses is added to `skipped`; any other failure is not about the query, so it ends
-   * the analysis.
+   * The queries that can be explained without hypothetical indexes. One whose EXPLAIN fails because of it
+   * (`isAboutQuery`) is added to `skipped`; any other failure ends the analysis.
    */
   private async explainableQueries(
     queryWeights: readonly QueryWeight[],
@@ -372,11 +378,11 @@ export abstract class IndexTuningBase {
 
   /** Check if a statement can be analyzed for index recommendations. */
   isAnalyzableStmt(stmt: AstNode): boolean {
-    if (!stmt.is('SelectStmt')) {
+    if (!stmt.is('SelectStmt') && !isWrite(stmt)) {
       return false;
     }
 
-    // Skip queries that only access system tables
+    // Skip queries that only access system tables, or none at all, as INSERT ... VALUES does
     return ![...tablesRead(stmt)].every((table) => table.startsWith('pg_') || table.startsWith('aurora_'));
   }
 

@@ -1,32 +1,13 @@
 import { beforeAll, expect, test } from 'vitest';
 
-import { CatalogColumns } from '../../../src/sql/catalog-columns.ts';
 import type { ColumnRole } from '../../../src/sql/column-collector.ts';
-import { collectColumns, collectParameters } from '../../../src/sql/column-collector.ts';
-import type { ParameterUse } from '../../../src/sql/parameter-uses.ts';
-import { AstNode, loadParser, parseSql } from '../../../src/sql/pg-ast.ts';
-import { catalogExecutor } from '../../support/catalog.ts';
+import { loadParser } from '../../../src/sql/pg-ast.ts';
+import type { Roles } from '../../support/columns.ts';
+import { parametersOf, rolesOf } from '../../support/columns.ts';
 
 beforeAll(async () => {
   await loadParser();
 });
-
-type Roles = Record<string, Record<string, ColumnRole>>;
-
-/** The column roles of a statement, with unqualified columns placed through `catalog`. */
-async function rolesOf(
-  sql: string,
-  catalog: Record<string, string[]> = {},
-  canonical: Record<string, string> = {}
-): Promise<Roles> {
-  const { stmts } = await parseSql(sql);
-  const stmt = AstNode.from(stmts[0]?.stmt);
-  if (!stmt) {
-    throw new Error(`no statement in ${sql}`);
-  }
-  const columns = await collectColumns(stmt, new CatalogColumns(catalogExecutor(catalog, undefined, { canonical })));
-  return Object.fromEntries([...columns].map(([table, roles]) => [table, Object.fromEntries(roles)]));
-}
 
 test('only the columns WHERE reads are equalities or filters', async () => {
   await expect(
@@ -506,23 +487,6 @@ test.each<[string, string, Roles]>([
   await expect(rolesOf(sql)).resolves.toEqual(expected);
 });
 
-/** The parameters of a statement, each with its `$n` as written in place of the location. */
-async function parametersOf(
-  sql: string,
-  catalog: Record<string, string[]> = {}
-): Promise<(Omit<ParameterUse, 'location'> & { param: string })[]> {
-  const { stmts } = await parseSql(sql);
-  const stmt = AstNode.from(stmts[0]?.stmt);
-  if (!stmt) {
-    throw new Error(`no statement in ${sql}`);
-  }
-  const parameters = await collectParameters(stmt, new CatalogColumns(catalogExecutor(catalog)));
-  return parameters.map(({ location, ...use }) => ({
-    param: /^\$\d+/u.exec(sql.slice(location))?.[0] ?? '',
-    ...use,
-  }));
-}
-
 const id = { name: 'id', table: 'users' };
 const age = { name: 'age', table: 'users' };
 const name = { name: 'name', table: 'users' };
@@ -603,11 +567,6 @@ test.each<[string, string, unknown[]]>([
     ],
   ],
   [
-    'outside a SELECT a column has a name only',
-    'DELETE FROM users WHERE id = $1',
-    [{ param: '$1', use: 'equality', column: { name: 'id' } }],
-  ],
-  [
     'an UPDATE assignment is an equality with its column',
     'UPDATE users SET name = $1::text WHERE age < $2',
     [
@@ -617,7 +576,7 @@ test.each<[string, string, unknown[]]>([
         column: { name: 'name' },
         cast: { type: 'text', isArray: false },
       },
-      { param: '$2', use: 'range', column: { name: 'age' } },
+      { param: '$2', use: 'range', column: age },
     ],
   ],
   [

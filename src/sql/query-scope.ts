@@ -64,7 +64,7 @@ interface Scope {
  * A step of walking a FROM clause: an item that is no join, with the level it is walked at, or a join, which comes after
  * its two sides.
  */
-type FromStep = { readonly item: AstNode; readonly level: Level } | { readonly join: AstNode };
+export type FromStep = { readonly item: AstNode; readonly level: Level } | { readonly join: AstNode };
 
 /** A CTE and the level its body is walked at. */
 interface CteBody {
@@ -76,6 +76,17 @@ interface CteBody {
 export interface Level {
   readonly ctes: ReadonlyMap<string, Derived | undefined>;
   readonly scopes: readonly Scope[];
+}
+
+/** The level outside every statement. */
+export const OUTSIDE: Level = { scopes: [], ctes: new Map() };
+
+/** The levels a statement opens. `bodies` are those of its WITH, and `from` the steps of walking its FROM. */
+interface StatementLevels {
+  readonly level: Level;
+  readonly beside: Level;
+  readonly bodies: readonly CteBody[];
+  readonly from: readonly FromStep[];
 }
 
 /** The column a parameter goes with, as written, and the references that can place it, in the order to try them. */
@@ -112,7 +123,7 @@ function derivedFrom(
  * The CTEs of a WITH clause written at `outer`: each with the level of its body, and the CTEs visible after the clause.
  * A body sees the levels around the WITH; in a non-recursive WITH, only the CTEs defined before it.
  */
-export function withScope(
+function withScope(
   withClause: AstNode | undefined,
   outer: Level
 ): { readonly ctes: Level['ctes']; readonly bodies: readonly CteBody[] } {
@@ -254,23 +265,63 @@ function scopeOf(
 
 /**
  * The level a SelectStmt opens inside `outer`, and the one beside it: set-operation arms, VALUES and LIMIT see its
- * CTEs but not its FROM, and so do the subqueries in its FROM that are not LATERAL. `bodies` are those of its WITH, and
- * `from` the steps of walking its FROM.
+ * CTEs but not its FROM, and so do the subqueries in its FROM that are not LATERAL.
  */
-export function levelsOf(
-  select: AstNode,
-  outer: Level
-): {
-  readonly level: Level;
-  readonly beside: Level;
-  readonly bodies: readonly CteBody[];
-  readonly from: readonly FromStep[];
-} {
+export function levelsOf(select: AstNode, outer: Level): StatementLevels {
   const { ctes, bodies } = withScope(select.node('withClause'), outer);
   const beside: Level = { scopes: outer.scopes, ctes };
   const setOperation = (select.string('op') ?? 'SETOP_NONE') !== 'SETOP_NONE';
   const { scope, from } = scopeOf(select.nodes('fromClause'), beside, setOperation);
   return { level: { scopes: [...outer.scopes, scope], ctes }, beside, bodies, from };
+}
+
+const WRITES: ReadonlySet<string> = new Set(['InsertStmt', 'UpdateStmt', 'DeleteStmt', 'MergeStmt']);
+
+/** Whether a statement is an INSERT, UPDATE, DELETE or MERGE. */
+export function isWrite(stmt: AstNode): boolean {
+  return WRITES.has(stmt.type);
+}
+
+/** The levels of a write. */
+interface WriteLevels extends StatementLevels {
+  /** The level of a WHEN clause of a MERGE, which reads only the sides that have a row there. */
+  readonly whenLevel: (when: AstNode) => Level;
+  /** Reads the target and `excluded`, a row of the target: that of ON CONFLICT. */
+  readonly conflict: Level;
+}
+
+/**
+ * The levels of a write (`isWrite`) inside `outer`. `level` reads the FROM items and then the target table. The FROM
+ * items themselves do not see the target.
+ */
+export function levelsOfWrite(stmt: AstNode, outer: Level): WriteLevels {
+  const { ctes, bodies } = withScope(stmt.node('withClause'), outer);
+  const beside: Level = { scopes: outer.scopes, ctes };
+  const merged = stmt.node('sourceRelation');
+  const items = merged ? [merged] : [...stmt.nodes('fromClause'), ...stmt.nodes('usingClause')];
+  const { scope, from } = scopeOf(items, beside, false);
+  const relation = stmt.node('relation');
+  // The target is a table even when a CTE has its name.
+  const targets = relation ? [sourceOf(relation, beside, OUTSIDE.ctes)] : [];
+  const excluded = targets.map((target) => ({ ...target, name: 'excluded', schema: undefined }));
+  const levelReading = (sources: readonly Source[], joins: readonly JoinAlias[] = []): Level => ({
+    scopes: [...outer.scopes, { sources, joins, candidates: candidatesOf(sources) }],
+    ctes,
+  });
+  // The target goes last: the positions of the join aliases count the sources before it.
+  const level = levelReading([...scope.sources, ...targets], scope.joins);
+  const whenLevels = new Map([
+    ['MERGE_WHEN_NOT_MATCHED_BY_SOURCE', levelReading(targets)],
+    ['MERGE_WHEN_NOT_MATCHED_BY_TARGET', levelReading(scope.sources, scope.joins)],
+  ]);
+  return {
+    level,
+    whenLevel: (when) => whenLevels.get(when.string('matchKind') ?? '') ?? level,
+    conflict: levelReading([...targets, ...excluded]),
+    beside,
+    bodies,
+    from,
+  };
 }
 
 /** The innermost of `scopes` (innermost last) in which `itemIn` finds an item: that item, and the index of the scope. */

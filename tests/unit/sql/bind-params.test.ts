@@ -62,6 +62,22 @@ test('a NULL most common value is never written; the most frequent non-null valu
   expect(result).toBe(`SELECT id FROM t WHERE t.n BETWEEN '950'::"pg_catalog"."int8" AND '1050'::"pg_catalog"."int8"`);
 });
 
+test('an UPDATE binds its WHERE parameter from the statistics and its SET parameter without them', async () => {
+  const bind = bindParams(
+    columnStatsDriver(
+      { t: ['n', 'age'] },
+      {
+        't.age': { ...INT8, common_vals: '{30}', common_freqs: [0.5], histogram_bounds: null },
+        't.n': { ...INT8, common_vals: '{1000}', common_freqs: [0.5], histogram_bounds: null },
+      }
+    )
+  );
+
+  await expect(bind.replaceParameters('UPDATE t SET n = $1 WHERE age = $2')).resolves.toBe(
+    `UPDATE t SET n = '44' WHERE age = '30'::"pg_catalog"."int8"`
+  );
+});
+
 test('a quoted array element containing a comma is one literal', async () => {
   const bind = bindParams(
     statsDriver({ ...TEXT, common_vals: '{"a,b",c}', common_freqs: [0.5, 0.3], histogram_bounds: null })

@@ -258,18 +258,33 @@ describeWithPostgres('explain plan with a real database', (postgres) => {
     const deletion = 'DELETE FROM test_orders WHERE id = 1';
     const createRule = (rule: string) =>
       queryRows(sqlDriver, `CREATE OR REPLACE RULE explain_rule AS ON DELETE TO test_orders ${rule}`);
-    const note = 'A rule replaces this statement with another one';
+    const note = /^A rule replaces this statement with another one/u;
+    const planOnly = /^→ ModifyTable /u;
 
     await createRule("DO INSTEAD UPDATE test_orders SET status = 'cancelled' WHERE id = OLD.id");
-    await expect(explain(deletion)).resolves.toContain(note);
-    await expect(explain("UPDATE test_orders SET status = 'pending' WHERE id = 1")).resolves.not.toContain(note);
+    await expect(explain(deletion)).resolves.toMatch(note);
+    await expect(explain("UPDATE test_orders SET status = 'pending' WHERE id = 1")).resolves.toMatch(planOnly);
 
     await queryRows(sqlDriver, 'ALTER TABLE test_orders DISABLE RULE explain_rule');
-    await expect(explain(deletion)).resolves.not.toContain(note);
+    await expect(explain(deletion)).resolves.toMatch(planOnly);
 
     await queryRows(sqlDriver, 'ALTER TABLE test_orders ENABLE RULE explain_rule');
     await createRule('WHERE OLD.id = 5 DO INSTEAD NOTHING');
-    await expect(explain(deletion)).resolves.not.toContain(note);
+    await expect(explain(deletion)).resolves.toMatch(planOnly);
+
+    await queryRows(sqlDriver, 'CREATE VIEW explain_view AS SELECT id, name FROM test_customers');
+    try {
+      const insertion = "INSERT INTO explain_view VALUES (1000, 'x')";
+      const action = 'DO INSTEAD DELETE FROM test_orders';
+      await queryRows(sqlDriver, `CREATE RULE view_update AS ON UPDATE TO explain_view ${action}`);
+      await expect(explain("UPDATE explain_view SET name = 'x'")).resolves.toMatch(note);
+      await expect(explain(insertion)).resolves.toMatch(planOnly);
+
+      await queryRows(sqlDriver, `CREATE RULE view_insert AS ON INSERT TO explain_view ${action}`);
+      await expect(explain(insertion)).resolves.toMatch(note);
+    } finally {
+      await queryRows(sqlDriver, 'DROP VIEW IF EXISTS explain_view');
+    }
   });
 
   // PostgreSQL 19 refuses `standard_conforming_strings = off`.

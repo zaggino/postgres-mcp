@@ -68,10 +68,6 @@ The parse-tree side describes a type as `SqlType` (`src/sql/expressions.ts`: a n
 
 Three tests in `tests/integration/dta-calc.test.ts` are about `SqlBindParams` (`src/sql/bind-params.ts`), and the file has more than 1,500 lines. Move them into `tests/integration/bind-params.test.ts`.
 
-## 2026-12-22 · Minor · Feature · Parameters of an UPDATE, DELETE or INSERT get no value from column statistics
-
-The walk in `src/sql/column-collector.ts` has no scope for the target table of a data-modifying statement, so outside a SELECT in it a parameter gets a constant of the type Postgres infers, not a value from the statistics of its column. The plan can then differ from the plan for the values the application sends.
-
 ## 2026-12-22 · Minor · Refactor · A type on its own is read as a column with no statistics
 
 `PROFILE_QUERY` in `src/sql/column-profile.ts` takes either a type oid or a column, by which of its placeholders are NULL, and `ColumnProfiles.ofType` returns a `ColumnProfile` whose statistics are always null. Split it: add `atttypid` to the columns `src/sql/catalog-columns.ts` reads, look a type up by oid alone as a `TypeProfile`, and make `ColumnProfile` that plus the `pg_stats` row. The compiler then shows that no statistics reach the value of an inferred type. It costs one more cached query per distinct type.
@@ -89,3 +85,7 @@ The walk in `src/sql/column-collector.ts` has no scope for the target table of a
 _BREAKING CHANGE REQUIRED_
 
 `before_explain_plan`, `after_explain_plan` and `explain_plan_diff` in `src/index/advisor-result.ts` are always strings, because an unreadable plan fails the call, but the output schema declares them nullable. Drop `.nullable()`. Clients cache the schema, so narrowing the type breaks it.
+
+## 2026-12-25 · Minor · Feature · The advisor's costs leave out index upkeep on writes
+
+EXPLAIN of a write does not cost the maintenance of its indexes, so the advisor can recommend an index whose upkeep on a write-heavy table costs more than it saves (`evaluateConfigurationCost` in `src/index/index-opt-base.ts`).

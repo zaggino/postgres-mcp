@@ -263,8 +263,8 @@ Every tool except `list_databases` and `cancel_query` takes a required `database
 | `execute_sql`              | Executes SQL. In restricted mode only read-only statements are accepted. `VACUUM`, `CREATE INDEX CONCURRENTLY` and similar must be sent alone.    |
 | `explain_query`            | Gets the execution plan for a query and its cost estimates. With hypothetical indexes, compares the current plan with the plan after adding them. |
 | `get_top_queries`          | Reports the slowest or most resource-intensive queries using `pg_stat_statements`. `sort_by` is `total_time`, `mean_time` or `resources`.         |
-| `analyze_workload_indexes` | Analyzes the workload for resource-intensive queries and recommends indexes.                                                                      |
-| `analyze_query_indexes`    | Analyzes a list of up to 10 SQL queries and recommends indexes.                                                                                   |
+| `analyze_workload_indexes` | Analyzes the workload for resource-intensive queries and recommends indexes. Writes need unrestricted mode.                                       |
+| `analyze_query_indexes`    | Analyzes a list of up to 10 SQL queries and recommends indexes. Writes need unrestricted mode.                                                    |
 | `analyze_db_health`        | Runs health checks: index, connection, constraint, buffer cache, sequence, vacuum, and replication health.                                        |
 | `cancel_query`             | Unrestricted mode only. Lists this session's running tool calls, or cancels one by `call_id`.                                                     |
 
@@ -292,6 +292,8 @@ Index recommendations are generated in several stages:
    If you know a specific query is slow you can provide it. The server can also analyze the workload to find tuning targets, using the `pg_stat_statements` extension, which records the runtime and resource consumption of each query.
 
    A query is a candidate if it is a top resource consumer, either per execution or in aggregate. Execution time is used as a proxy for cumulative resource consumption. `analyze_workload_indexes` focuses on slow queries, using the mean time per execution with thresholds for execution count and mean execution time. Agents may also call `get_top_queries`, which accepts a parameter for mean vs. total execution time, then pass those queries to `analyze_query_indexes`.
+
+   Both tools also analyze UPDATE, DELETE, MERGE and INSERT ... SELECT in unrestricted mode. Restricted mode refuses to explain a write, so it lists writes in `skipped_queries`. The reported costs leave out the upkeep an index adds to writes.
 
    Index tuning systems often use "workload compression" to produce a representative subset of queries. This server does a limited form of it by normalizing queries so that those generated from the same template appear as one. Each query is weighted equally, a simplification that works when the benefits of indexing are large.
 

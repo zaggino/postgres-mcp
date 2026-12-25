@@ -237,9 +237,13 @@ describeWithPostgres('explain plan with a real database', (postgres) => {
       await expect(explainWithRule('INSTEAD NOTHING')).resolves.toBe(
         'A rule rewrites this statement to nothing, so it has no plan'
       );
-      await expect(explainWithRule('INSTEAD NOTIFY x')).resolves.toMatch(
-        /^EXPLAIN gives no plan for this statement, only its name: Notify$/iu
+      await expect(explainWithRule('INSTEAD NOTIFY x')).resolves.toBe(
+        'A rule rewrites this statement to a NOTIFY, so it has no plan'
       );
+
+      const replaced = await explainWithRule('INSTEAD (SELECT 1; SELECT 2)');
+      expect(replaced).toContain('which one, if any, is the original');
+      expect(replaced).not.toContain('ModifyTable');
     } finally {
       await queryRows(sqlDriver, 'DROP RULE IF EXISTS explain_rule ON test_orders');
       await queryRows(sqlDriver, 'DROP TABLE IF EXISTS explain_audit');

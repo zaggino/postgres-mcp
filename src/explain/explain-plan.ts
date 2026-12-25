@@ -206,7 +206,11 @@ export class ExplainPlanTool {
     if (others.length > 0) {
       return new RewrittenPlans(plans.map((each) => (typeof each === 'string' ? each : this.readPlan(each))));
     }
-    // Not always a rule: CREATE TABLE IF NOT EXISTS ... AS on an existing table gives only a name too.
+    // EXPLAIN takes no NOTIFY, so only a rule can lead to one.
+    if (plan === 'Notify') {
+      throw new UnreadablePlanError('A rule rewrites this statement to a NOTIFY, so it has no plan');
+    }
+    // CREATE TABLE IF NOT EXISTS ... AS on an existing table gives only a name too.
     if (typeof plan === 'string') {
       throw new UnreadablePlanError(`EXPLAIN gives no plan for this statement, only its name: ${plan}`);
     }

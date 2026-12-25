@@ -357,7 +357,7 @@ export class RewrittenPlans<T extends ExplainPlanArtifact | HypotheticalPlanComp
   toText(): string {
     const total = this.statements.length;
     return [
-      `A rule rewrites this statement to ${total} statements. EXPLAIN does not say which one is the original.`,
+      `A rule rewrites this statement to ${total} statements. EXPLAIN does not say which one, if any, is the original.`,
       ...this.statements.map((statement, index) => {
         const text = typeof statement === 'string' ? `${statement} (no plan)` : statement.toText();
         return `Plan ${index + 1} of ${total}:\n${text}`;

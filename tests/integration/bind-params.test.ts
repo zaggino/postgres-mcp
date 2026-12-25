@@ -68,6 +68,8 @@ interface Position {
   readonly inferred?: boolean;
   /** Set when no value is to be guessed, where some parameters take their values from a column instead. */
   readonly unguessed?: boolean;
+  /** Text the bound query has to hold, which only the statistics of the compared column give. */
+  readonly holds?: string;
 }
 
 /** A guessed number as bound, bare or quoted and without a cast; `44` inside a column's value does not count. */
@@ -282,10 +284,122 @@ function unrestrictedPositions(): Position[] {
   ]);
 }
 
+/** A write to `bind_target`, over the text that declares the target and the name the target then has. */
+interface Write {
+  readonly form: string;
+  readonly statement: (target: string, name: string, condition: string) => string;
+  /** The status column of the source table, as the condition can name it. */
+  readonly source?: string;
+  /** Set when Postgres refuses a column without a qualifier. */
+  readonly qualifiedOnly?: boolean;
+}
+
+const UPDATE_SET = "SET status = 'x'";
+
+const WRITES: readonly Write[] = [
+  { form: 'update', statement: (target, _name, condition) => `UPDATE ${target} ${UPDATE_SET} WHERE ${condition}` },
+  {
+    form: 'update from',
+    statement: (target, name, condition) =>
+      `UPDATE ${target} ${UPDATE_SET} FROM bind_source AS s WHERE s.id = ${name}.id AND ${condition}`,
+    source: 's.status',
+  },
+  {
+    form: 'update from a join',
+    statement: (target, name, condition) =>
+      `UPDATE ${target} ${UPDATE_SET} FROM bind_source AS s JOIN bind_source AS u ON u.id = s.id
+       WHERE s.id = ${name}.id AND ${condition}`,
+    source: 's.status',
+  },
+  { form: 'delete', statement: (target, _name, condition) => `DELETE FROM ${target} WHERE ${condition}` },
+  {
+    form: 'delete using',
+    statement: (target, name, condition) =>
+      `DELETE FROM ${target} USING bind_source AS s WHERE s.id = ${name}.id AND ${condition}`,
+    source: 's.status',
+  },
+  {
+    form: 'merge on',
+    statement: (target, name, condition) =>
+      `MERGE INTO ${target} USING bind_source AS s ON s.id = ${name}.id AND ${condition} WHEN MATCHED THEN DELETE`,
+    source: 's.status',
+  },
+  {
+    form: 'merge when',
+    statement: (target, name, condition) =>
+      `MERGE INTO ${target} USING bind_source AS s ON s.id = ${name}.id WHEN MATCHED AND ${condition} THEN DELETE`,
+    source: 's.status',
+  },
+  {
+    // `excluded` has the columns of the target, so a bare one is ambiguous.
+    form: 'on conflict',
+    qualifiedOnly: true,
+    statement: (target, _name, condition) =>
+      `INSERT INTO ${target} (id) VALUES (1) ON CONFLICT (id) DO UPDATE ${UPDATE_SET} WHERE ${condition}`,
+  },
+  {
+    form: 'update after with',
+    statement: (target, name, condition) =>
+      `WITH c AS (SELECT id, status FROM bind_source) UPDATE ${target} ${UPDATE_SET} FROM c
+       WHERE c.id = ${name}.id AND ${condition}`,
+    source: 'c.status',
+  },
+  {
+    form: 'delete after with',
+    statement: (target, name, condition) =>
+      `WITH c AS (SELECT id, status FROM bind_source) DELETE FROM ${target} USING c
+       WHERE c.id = ${name}.id AND ${condition}`,
+    source: 'c.status',
+  },
+  {
+    form: 'update in a cte',
+    statement: (target, _name, condition) =>
+      `WITH w AS (UPDATE ${target} ${UPDATE_SET} WHERE ${condition} RETURNING 1) SELECT count(*) FROM w`,
+  },
+  {
+    form: 'delete in a cte',
+    statement: (target, _name, condition) =>
+      `WITH w AS (DELETE FROM ${target} WHERE ${condition} RETURNING 1) SELECT count(*) FROM w`,
+  },
+];
+
+/**
+ * The text that declares the target, its name in the statement, and the ways to write its columns there. Postgres
+ * refuses the table name of an aliased target. `target_state` is a column only the target has.
+ */
+const TARGETS: readonly (readonly [string, string, readonly string[]])[] = [
+  ['bind_target', 'bind_target', ['target_state', 'bind_target.status', 'public.bind_target.status']],
+  ['public.bind_target', 'bind_target', ['target_state', 'bind_target.status', 'public.bind_target.status']],
+  ['bind_target AS t', 't', ['target_state', 't.status']],
+];
+
+/** Conditions of writes that compare a column of the target or of the source with a parameter. */
+function writePositions(): Position[] {
+  return WRITES.flatMap(({ form, statement, source, qualifiedOnly }) =>
+    TARGETS.flatMap(([target, name, columns]) => {
+      const spelled = qualifiedOnly ? columns.filter((column) => column.includes('.')) : columns;
+      const compared = spelled.flatMap((column) => {
+        const holds = `'target_${column.split('.').at(-1)?.replace('target_', '')}_`;
+        return [
+          { condition: `${column} = $1`, holds },
+          { condition: `EXISTS (SELECT 1 FROM bind_source AS x WHERE x.id = 1 AND ${column} = $1)`, holds },
+        ];
+      });
+      if (source) {
+        compared.push({ condition: `${source} = $1`, holds: "'source_status_" });
+      }
+      return compared.map(({ condition, holds }) => {
+        const query = statement(target, name, condition);
+        return { label: `${form}: ${query}`, query, holds };
+      });
+    })
+  );
+}
+
 async function explainFailures(mode: string, driver: SqlExecutor, positions: readonly Position[]): Promise<string[]> {
   const bind = bindParams(driver);
   const failures: string[] = [];
-  for (const { label, query, inferred, unguessed } of positions) {
+  for (const { label, query, inferred, unguessed, holds } of positions) {
     try {
       const bound = await bind.replaceParameters(query);
       await queryRows(driver, `EXPLAIN ${bound}`);
@@ -296,6 +410,9 @@ async function explainFailures(mode: string, driver: SqlExecutor, positions: rea
       ) {
         failures.push(`${mode} ${label}: guessed a value in ${bound}`);
       }
+      if (holds !== undefined && !bound.includes(holds)) {
+        failures.push(`${mode} ${label}: no value of the compared column in ${bound}`);
+      }
     } catch (error) {
       failures.push(`${mode} ${label}: ${errorMessage(error)}`);
     }
@@ -303,7 +420,15 @@ async function explainFailures(mode: string, driver: SqlExecutor, positions: rea
   return failures;
 }
 
-const DROP = `DROP TABLE IF EXISTS bind_types, bind_shapes;
+/** A table whose text values name the table and the column, each repeated often enough to be a common value. */
+function writeTable(table: 'target' | 'source'): string {
+  return `CREATE TABLE bind_${table} (id int PRIMARY KEY, status text, ${table}_state text);
+    INSERT INTO bind_${table} SELECT i, '${table}_status_' || (i % 2), '${table}_state_' || (i % 2)
+      FROM generate_series(1, 100) AS i;
+    ANALYZE bind_${table};`;
+}
+
+const DROP = `DROP TABLE IF EXISTS bind_types, bind_shapes, bind_target, bind_source;
   ${TYPES.map(([name]) => `DROP FUNCTION IF EXISTS f_${name};`).join('\n')}
   DROP DOMAIN IF EXISTS bind_quantity;
   DROP DOMAIN IF EXISTS bind_amount;
@@ -325,6 +450,8 @@ describeWithPostgres('binding parameters', ({ connectionString, major }) => {
        CREATE TABLE bind_shapes (note text, n numeric, created timestamp, day date, doc jsonb);
        INSERT INTO bind_shapes SELECT 'a', i, now(), now(), '{}' FROM generate_series(1, 100) AS i;
        ANALYZE bind_shapes;
+       ${writeTable('target')}
+       ${writeTable('source')}
        ${TYPES.map(([name, type]) => `CREATE FUNCTION f_${name}(x ${type}) RETURNS ${type} LANGUAGE sql AS 'SELECT $1';`).join('\n')}`
     );
   });
@@ -341,5 +468,10 @@ describeWithPostgres('binding parameters', ({ connectionString, major }) => {
     ];
 
     expect(failures).toEqual([]);
+  });
+
+  // Restricted mode refuses every write.
+  test('binds a value of the compared column in the conditions of a write', async () => {
+    await expect(explainFailures('unrestricted', sqlDriver, writePositions())).resolves.toEqual([]);
   });
 });

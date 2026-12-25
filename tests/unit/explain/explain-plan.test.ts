@@ -266,6 +266,25 @@ describe(ExplainPlanTool, () => {
     expect(users).toContain('Cost: 10.00 → 2.00');
   });
 
+  it('says once, above the comparison, that a rule replaces the statement', async () => {
+    const { driver, executeResultSet } = createDriver();
+    executeResultSet.mockImplementation((query) => {
+      if (query.includes('pg_rewrite')) {
+        return Promise.resolve(cell({ rulename: 'soft_delete' }));
+      }
+      const cost = query.includes('hypopg_create_index') ? 2 : 10;
+      return Promise.resolve(cell({ 'QUERY PLAN': [{ Plan: { ...seqScanPlan.Plan, 'Total Cost': cost } }] }));
+    });
+
+    const result = await new ExplainPlanTool(driver).explainWithHypotheticalIndexes('DELETE FROM users', [
+      IndexDefinition.fromElements('users', ['name']),
+    ]);
+
+    const [before, ...others] = result.toText().split('A rule replaces this statement');
+    expect(before).toBe('');
+    expect(others).toEqual([expect.stringContaining('Cost: 10.00 → 2.00')]);
+  });
+
   it.each([
     ['a plan more', [seqScanPlan, seqScanPlan, seqScanPlan]],
     ['a statement without a plan', [seqScanPlan, 'Notify']],

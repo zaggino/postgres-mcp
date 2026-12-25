@@ -931,8 +931,7 @@ describe('SafeSqlDriver.parameterTypes', () => {
     // The first statement is the connection probe.
     expect(fake.queries.map((query) => query.text).slice(1)).toEqual([
       expect.stringContaining('search_path'),
-      'BEGIN TRANSACTION READ ONLY',
-      expect.stringContaining('trusted_owner'),
+      expect.stringMatching(/^BEGIN TRANSACTION READ ONLY; WITH trusted_owner/u),
       'ROLLBACK',
     ]);
   });

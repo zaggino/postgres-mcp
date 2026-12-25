@@ -342,3 +342,26 @@ export class HypotheticalPlanComparison {
     ].join('\n');
   }
 }
+
+/**
+ * What EXPLAIN gives for each statement the rules of a table rewrite one statement to. A string is the name of a
+ * statement that has no plan, such as "Notify".
+ */
+export class RewrittenPlans<T extends ExplainPlanArtifact | HypotheticalPlanComparison> {
+  readonly statements: readonly (T | string)[];
+
+  constructor(statements: readonly (T | string)[]) {
+    this.statements = statements;
+  }
+
+  toText(): string {
+    const total = this.statements.length;
+    return [
+      `A rule rewrites this statement to ${total} statements. EXPLAIN does not say which one is the original.`,
+      ...this.statements.map((statement, index) => {
+        const text = typeof statement === 'string' ? `${statement} (no plan)` : statement.toText();
+        return `Plan ${index + 1} of ${total}:\n${text}`;
+      }),
+    ].join('\n\n');
+  }
+}

@@ -216,6 +216,36 @@ describeWithPostgres('explain plan with a real database', (postgres) => {
     expect(result).toHaveProperty('cause', expect.any(MultipleStatementsError));
   });
 
+  test('shows every plan of a DELETE that a rule rewrites, or why there is none', async () => {
+    await queryRows(sqlDriver, 'CREATE TABLE explain_audit (order_id INTEGER)');
+    try {
+      const explainWithRule = async (action: string) => {
+        await queryRows(sqlDriver, `CREATE OR REPLACE RULE explain_rule AS ON DELETE TO test_orders DO ${action}`);
+        const result = await readOnlyTool(sqlDriver).explain('DELETE FROM test_orders WHERE id = 1');
+        return result.toText();
+      };
+
+      const audited = await explainWithRule('ALSO INSERT INTO explain_audit VALUES (OLD.id)');
+      expect(audited).toContain('A rule rewrites this statement to 2 statements');
+      expect(audited).toMatch(/^→ ModifyTable .* on explain_audit /mu);
+      expect(audited).toMatch(/^→ ModifyTable .* on test_orders /mu);
+
+      const notified = await explainWithRule('ALSO NOTIFY x');
+      expect(notified).toMatch(/^Notify \(no plan\)$/imu);
+      expect(notified).toMatch(/^→ ModifyTable .* on test_orders /mu);
+
+      await expect(explainWithRule('INSTEAD NOTHING')).resolves.toBe(
+        'A rule rewrites this statement to nothing, so it has no plan'
+      );
+      await expect(explainWithRule('INSTEAD NOTIFY x')).resolves.toMatch(
+        /^EXPLAIN gives no plan for this statement, only its name: Notify$/iu
+      );
+    } finally {
+      await queryRows(sqlDriver, 'DROP RULE IF EXISTS explain_rule ON test_orders');
+      await queryRows(sqlDriver, 'DROP TABLE IF EXISTS explain_audit');
+    }
+  });
+
   // PostgreSQL 19 refuses `standard_conforming_strings = off`.
   test.skipIf(postgres.major >= 19)(
     'does not run a second statement hidden in a literal the database reads with backslash escapes',

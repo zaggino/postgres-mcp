@@ -90,6 +90,6 @@ _BREAKING CHANGE REQUIRED_
 
 EXPLAIN of a write does not cost the maintenance of its indexes, so the advisor can recommend an index whose upkeep on a write-heavy table costs more than it saves (`evaluateConfigurationCost` in `src/index/index-opt-base.ts`).
 
-## 2026-12-25 · Minor · Bug · `explain_query` shows the first plan of a statement that a rule rewrites
+## 2026-12-25 · Minor · Bug · `explain_query` does not say when a rule replaces a statement with one other
 
-EXPLAIN returns one plan for each statement the rules of a table rewrite a write to, and the action of a `DO ALSO` rule on UPDATE or DELETE comes first. `explainPlan` in `src/explain/explain-plan.ts` reads only the first plan, so `explain_query` presents the plan of the rule's action as that of the caller's statement. The index advisor leaves such a statement out (`RewrittenQueryError`).
+A `DO INSTEAD` rule with one action that has a plan makes EXPLAIN return only that plan, which looks like the plan of an ordinary statement. `explainPlan` in `src/explain/explain-plan.ts` therefore shows the plan of the rule's action without a note, and the index advisor (`generateExplainPlanWithHypotheticalIndexes`) uses its cost as that of the caller's statement. Telling the two apart needs a lookup of the table's rules in `pg_rewrite`.

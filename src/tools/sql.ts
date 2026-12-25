@@ -1,7 +1,6 @@
 import type { CallToolResult } from '@modelcontextprotocol/sdk/types.js';
 import { z } from 'zod';
 
-import type { ExplainPlanArtifact, HypotheticalPlanComparison } from '../artifacts.ts';
 import { ErrorResult } from '../artifacts.ts';
 import { errorMessage } from '../errors.ts';
 import { ExplainPlanTool } from '../explain/explain-plan.ts';
@@ -56,7 +55,7 @@ async function explainQuery(
 ): Promise<CallToolResult> {
   const hypotheticalIndexes = hypothetical_indexes ?? [];
   const explainTool = new ExplainPlanTool(sqlDriver);
-  let result: ExplainPlanArtifact | HypotheticalPlanComparison | ErrorResult;
+  let result: Awaited<ReturnType<ExplainPlanTool['explain' | 'explainWithHypotheticalIndexes']>>;
 
   // If hypothetical indexes are specified, check for HypoPG extension
   if (hypotheticalIndexes.length > 0) {

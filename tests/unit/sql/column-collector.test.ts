@@ -453,6 +453,16 @@ test.each<[string, string, Roles]>([
     { a: { x: 'equality' } },
   ],
   [
+    'an ON condition in a subquery reaches the outer table past an earlier join alias of that name',
+    'SELECT 1 FROM orders AS s WHERE EXISTS (SELECT 1 FROM (orders JOIN b ON true) AS s, (a JOIN b AS t ON s.x = 1) AS j)',
+    { orders: { x: 'equality' } },
+  ],
+  [
+    'an ON condition reaches its own side past an earlier derived table of that name',
+    'SELECT 1 FROM orders WHERE EXISTS (SELECT 1 FROM (SELECT id AS x FROM orders) AS s, (a AS s JOIN b ON s.x = 1) AS j)',
+    { orders: { id: 'used' }, a: { x: 'equality' } },
+  ],
+  [
     'a join alias hides an alias nested in it',
     'SELECT 1 FROM orders AS x WHERE EXISTS (SELECT 1 FROM ((a JOIN b ON true) AS x JOIN c ON true) AS j WHERE x.total = 1)',
     { orders: { total: 'equality' } },

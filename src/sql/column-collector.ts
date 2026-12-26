@@ -236,12 +236,12 @@ class ColumnWalk {
 
   /** Walks the steps of a FROM clause. The ON condition of a join is a filter; its items are not. */
   private walkFrom(from: readonly FromStep[]): void {
-    for (const step of from) {
-      if ('join' in step) {
-        this.visit?.(step.join, step.level);
-        this.walkAll([step.join.node('quals')], step.level, 'filter');
+    for (const { node, level } of from) {
+      if (node.is('JoinExpr')) {
+        this.visit?.(node, level);
+        this.walkAll([node.node('quals')], level, 'filter');
       } else {
-        this.walk(step.item, step.level, 'used');
+        this.walk(node, level, 'used');
       }
     }
   }

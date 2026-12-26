@@ -1,5 +1,24 @@
 # Changelog
 
+## [1.3.0](https://github.com/zaggino/postgres-mcp/compare/v1.2.1...v1.3.0) (2026-12-25)
+
+
+### Features
+
+* **advisor:** recommend indexes for UPDATE, DELETE, INSERT and MERGE ([#110](https://github.com/zaggino/postgres-mcp/issues/110)) ([6a354cd](https://github.com/zaggino/postgres-mcp/commit/6a354cd7a40ac42254e2429f12d1b245581bb744))
+
+
+### Bug Fixes
+
+* **explain:** say when a rule replaces a statement with another ([#112](https://github.com/zaggino/postgres-mcp/issues/112)) ([1fd8a87](https://github.com/zaggino/postgres-mcp/commit/1fd8a874f8ebf177756b2f4566fe1117aad39136))
+* **explain:** show every plan of a statement a rule rewrites ([#111](https://github.com/zaggino/postgres-mcp/issues/111)) ([e081fa2](https://github.com/zaggino/postgres-mcp/commit/e081fa2a3f4ff46b1cceb2096ad29dc8a394cb4b))
+
+
+### Performance Improvements
+
+* **sql:** cut the statements the session reset sends ([#107](https://github.com/zaggino/postgres-mcp/issues/107)) ([df96e4a](https://github.com/zaggino/postgres-mcp/commit/df96e4a27a0950bfebd5719c5a277008e3841814))
+* **sql:** send the shadow precheck with BEGIN ([#109](https://github.com/zaggino/postgres-mcp/issues/109)) ([f724938](https://github.com/zaggino/postgres-mcp/commit/f724938aa5b5e18f590de221bea875ae2f61190e))
+
 ## [1.2.1](https://github.com/zaggino/postgres-mcp/compare/v1.2.0...v1.2.1) (2026-12-23)
 
 

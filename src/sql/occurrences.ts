@@ -12,6 +12,11 @@ export interface Occurrence {
 
 export type Replacement = (occurrence: Occurrence) => string;
 
+/** The characters of `text` as Postgres counts them. */
+export function codePoints(text: string): string[] {
+  return text.match(/[^]/gu) ?? [];
+}
+
 /** The query with each `$n` written as `replacement` says, in the order of `occurrences`. */
 export function splice(query: string, occurrences: readonly Occurrence[], replacement: Replacement): string {
   // `ParamRef.location` counts UTF-8 bytes, so the text is cut as bytes.
@@ -25,4 +30,35 @@ export function splice(query: string, occurrences: readonly Occurrence[], replac
     text += piece.replace(PARAM_AT_START_PATTERN, () => value);
   }
   return text;
+}
+
+/**
+ * The byte offset in `query` of the place that is `fromEnd` code points before the end of the text `splice` returns. A
+ * place where a replacement starts is its `$n`, and one further inside a replacement is none.
+ */
+export function offsetOf(
+  query: string,
+  occurrences: readonly Occurrence[],
+  replacement: Replacement,
+  fromEnd: number
+): number | undefined {
+  const bytes = Buffer.from(query);
+  let left = fromEnd;
+  let end = bytes.length;
+  const within = (text: string): number => end - Buffer.byteLength(codePoints(text).slice(-left).join(''));
+  for (const occurrence of occurrences.toReversed()) {
+    const { location } = occurrence.parameter;
+    const kept = bytes.subarray(location, end).toString().replace(PARAM_AT_START_PATTERN, '');
+    const { length } = codePoints(kept);
+    if (left <= length) {
+      return within(kept);
+    }
+    left -= length + codePoints(replacement(occurrence)).length;
+    if (left <= 0) {
+      return left === 0 ? location : undefined;
+    }
+    end = location;
+  }
+  const head = bytes.subarray(0, end).toString();
+  return left <= codePoints(head).length ? within(head) : undefined;
 }

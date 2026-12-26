@@ -27,14 +27,14 @@ export async function rolesOf(
 export async function parametersOf(
   sql: string,
   catalog: Record<string, string[]> = {}
-): Promise<(Omit<ParameterUse, 'location'> & { param: string })[]> {
+): Promise<(Omit<ParameterUse, 'location' | 'operatorLocation'> & { param: string })[]> {
   const { stmts } = await parseSql(sql);
   const stmt = AstNode.from(stmts[0]?.stmt);
   if (!stmt) {
     throw new Error(`no statement in ${sql}`);
   }
   const parameters = await collectParameters(stmt, new CatalogColumns(catalogExecutor(catalog)));
-  return parameters.map(({ location, ...use }) => ({
+  return parameters.map(({ location, operatorLocation: _operatorLocation, ...use }) => ({
     param: /^\$\d+/u.exec(sql.slice(location))?.[0] ?? '',
     ...use,
   }));

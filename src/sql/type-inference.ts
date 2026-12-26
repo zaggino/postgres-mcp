@@ -1,7 +1,8 @@
 import { errorMessage } from '../errors.ts';
 import { log } from '../log.ts';
 import type { Occurrence, Replacement } from './occurrences.ts';
-import { splice } from './occurrences.ts';
+import { offsetOf, splice } from './occurrences.ts';
+import { refusedFromEnd } from './parameter-types.ts';
 import { SqlParseError } from './pg-ast.ts';
 import type { SqlExecutor } from './safe-sql.ts';
 import { isRefusal } from './sql-driver.ts';
@@ -12,16 +13,25 @@ const MAX_ATTEMPTS = 20;
 /** Occurrences asked for under one number. */
 type Unit = readonly Occurrence[];
 
-type Outcome = { readonly oids: readonly number[] } | { readonly refusal: string };
+type Outcome =
+  | { readonly oids: readonly number[] }
+  | { readonly refusal: string; readonly fromEnd: number | undefined };
 
 const INTERVAL = "'1 day'::interval";
 
 /** What a stand-in writes for an addend: its value, or a text. */
 type Written = 'value' | 'NULL' | typeof INTERVAL;
 
+/** What one addend is written as, in the order tried. */
+const ADDEND_CHOICES: readonly Written[] = ['NULL', 'value', INTERVAL];
+
 /** An operand of `+`, `-` or a RANGE offset, beside which a NULL can leave the operator ambiguous. */
 function isAddend({ parameter: { use } }: Occurrence): boolean {
   return use === 'shift' || use === 'pairedShift' || use === 'distance';
+}
+
+function write({ value }: Occurrence, written: Written): string {
+  return written === 'value' ? value : written;
 }
 
 /** Writes an addend beside another parameter as `paired`, any other addend as `other` and the rest as NULL. */
@@ -30,8 +40,7 @@ function standInWriting([paired, other]: readonly [Written, Written]): Replaceme
     if (!isAddend(occurrence)) {
       return 'NULL';
     }
-    const written = occurrence.parameter.use === 'pairedShift' ? paired : other;
-    return written === 'value' ? occurrence.value : written;
+    return write(occurrence, occurrence.parameter.use === 'pairedShift' ? paired : other);
   };
 }
 
@@ -57,7 +66,7 @@ async function attempt(driver: Pick<SqlExecutor, 'parameterTypes'>, text: string
     if (!isRefusal(error) && !(error instanceof SqlParseError)) {
       throw error;
     }
-    return { refusal: errorMessage(error) };
+    return { refusal: errorMessage(error), fromEnd: refusedFromEnd(error) };
   }
 }
 
@@ -80,6 +89,14 @@ export async function inferTypes(
   const untyped = new Set(units.flat());
   let attempts = 0;
   let firstRefusal: string | undefined;
+  let refusedAt: number | undefined;
+  let limitReached = false;
+
+  /** `standIn` for the untyped occurrences and the value for every other. */
+  const unaskedAs =
+    (standIn: Replacement): Replacement =>
+    (occurrence) =>
+      untyped.has(occurrence) ? standIn(occurrence) : occurrence.value;
 
   /** Asks for the types of `asked`, writing the other untyped occurrences as `standIn` says. False when refused. */
   const ask = async (asked: readonly Unit[], standIn: Replacement): Promise<boolean> => {
@@ -87,14 +104,12 @@ export async function inferTypes(
     const numbers = new Map(asked.flatMap((unit, index) => unit.map((occurrence) => [occurrence, `$${index + 1}`])));
     // Every other parameter keeps its value: restricted mode wants a constant LIKE pattern, and `interval $1` does not
     // parse.
-    const text = splice(
-      query,
-      occurrences,
-      (occurrence) => numbers.get(occurrence) ?? (untyped.has(occurrence) ? standIn(occurrence) : occurrence.value)
-    );
+    const written = unaskedAs(standIn);
+    const text = splice(query, occurrences, (occurrence) => numbers.get(occurrence) ?? written(occurrence));
     const outcome = await attempt(driver, text);
     if ('refusal' in outcome) {
       firstRefusal ??= outcome.refusal;
+      refusedAt = outcome.fromEnd;
       return false;
     }
     for (const [index, unit] of asked.entries()) {
@@ -106,6 +121,62 @@ export async function inferTypes(
       }
     }
     return true;
+  };
+
+  /**
+   * A stand-in chosen for each addend, for a query that no stand-in suits as a whole. Each refusal that Postgres places
+   * at an addend moves that addend and its possible copies to their next choice. `fromEnd` places the refusal of the
+   * statement with every choice the first one.
+   */
+  const chooseStandIn = async (fromEnd: number | undefined): Promise<Replacement | undefined> => {
+    // Postgres points at the operator of a `+` or `-`, and at a RANGE offset itself.
+    const addends = new Map<number, Occurrence>();
+    for (const occurrence of units.flat()) {
+      const { use, location, operatorLocation } = occurrence.parameter;
+      if (use === 'distance') {
+        addends.set(location, occurrence);
+      } else if (use === 'shift' && operatorLocation !== undefined) {
+        addends.set(operatorLocation, occurrence);
+      }
+    }
+    const copies = new Map<Occurrence, readonly Occurrence[]>();
+    for (const group of possible) {
+      const together = group.flat();
+      for (const occurrence of together) {
+        copies.set(occurrence, together);
+      }
+    }
+    const chosen = new Map<Occurrence, number>();
+    const standIn: Replacement = (occurrence) => {
+      if (!isAddend(occurrence)) {
+        return 'NULL';
+      }
+      const choice = occurrence.parameter.use === 'pairedShift' ? 'value' : ADDEND_CHOICES[chosen.get(occurrence) ?? 0];
+      return write(occurrence, choice ?? 'NULL');
+    };
+
+    let place = fromEnd;
+    while (place !== undefined) {
+      const offset = offsetOf(query, occurrences, unaskedAs(standIn), place);
+      const addend = offset === undefined ? undefined : addends.get(offset);
+      const next = addend === undefined ? 0 : (chosen.get(addend) ?? 0) + 1;
+      if (addend === undefined || next === ADDEND_CHOICES.length) {
+        return undefined;
+      }
+      if (attempts >= MAX_ATTEMPTS) {
+        limitReached = true;
+        return undefined;
+      }
+      // A copy written differently from the others gets the statement refused.
+      for (const copy of copies.get(addend) ?? [addend]) {
+        chosen.set(copy, next);
+      }
+      if (await ask([], standIn)) {
+        return standIn;
+      }
+      place = refusedAt;
+    }
+    return undefined;
   };
 
   /** A way to write the unasked occurrences with which Postgres accepts the statement. */
@@ -123,12 +194,17 @@ export async function inferTypes(
       // A NULL leaves `date + NULL` ambiguous and a guessed number cannot be added to an interval.
       written.push(['value', 'value'], [INTERVAL, INTERVAL]);
     }
-    for (const standIn of written.map(standInWriting)) {
+    // The first of these writes what `chooseStandIn` starts from, so its refusal is not asked for again.
+    let first: number | undefined;
+    for (const [index, standIn] of written.map(standInWriting).entries()) {
       if (await ask([], standIn)) {
         return standIn;
       }
+      if (index === 0) {
+        first = refusedAt;
+      }
     }
-    return undefined;
+    return unasked.some(isAddend) ? await chooseStandIn(first) : undefined;
   };
 
   const askGroup = (group: readonly (readonly Unit[])[], standIn: Replacement): Promise<boolean> =>
@@ -137,7 +213,6 @@ export async function inferTypes(
       standIn
     );
 
-  let limitReached = false;
   const search = async (): Promise<void> => {
     if ((await ask(units, () => 'NULL')) || units.length === 1) {
       return;

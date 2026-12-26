@@ -75,8 +75,8 @@ interface Position {
 /** A guessed number as bound, bare or quoted and without a cast; `44` inside a column's value does not count. */
 const GUESSED_NUMBER = /(?<![\d{-])'?44'?(?![\d}:'-])/u;
 
-/** Postgres cannot type the parameter added to `max(day)`, so this is the one guess a mixed position may hold. */
-const DAY_ADDEND_GUESS = /max\(day\) \+ '?44'?/u;
+/** Postgres cannot type a parameter beside `max(day)`, so these are the only guesses a mixed position may hold. */
+const DAY_ADDEND_GUESS = /max\(day\) [+-] '?44'?|'?44'? \+ max\(day\)/gu;
 
 /** Conditions with a parameter that Postgres cannot type by itself; `?` marks a parameter. */
 const UNTYPEABLE: readonly string[] = [
@@ -107,20 +107,22 @@ const ADDENDS: readonly string[] = [
   '? + ? > 0',
   '? - ? > 0',
   "max(day) + ? > '2020-01-01'",
+  "? + max(day) > '2020-01-01'",
+  "max(day) - ? > '2020-01-01'",
+  'count(*) + ? > 0',
   INTERVAL_ADDEND,
   `count(*) > (SELECT count(*) FROM (SELECT count(*) OVER (ORDER BY age(created) RANGE BETWEEN ? PRECEDING AND CURRENT ROW)
     FROM bind_shapes) AS totals)`,
 ];
 
-/** Pairs and triples of `ADDENDS`, without those that hold both pairs of parameters, which take the same stand-ins. */
+/** Groups of two to four of `ADDENDS`, without those that hold both pairs of parameters, which take the same stand-ins. */
 function addendGroups(): string[][] {
   const groups = ADDENDS.reduce<string[][]>(
     (subsets, addend) => subsets.flatMap((subset) => [subset, [...subset, addend]]),
     [[]]
   );
   return groups.filter(
-    (group) =>
-      (group.length === 2 || group.length === 3) && !(group.includes('? + ? > 0') && group.includes('? - ? > 0'))
+    (group) => group.length >= 2 && group.length <= 4 && !(group.includes('? + ? > 0') && group.includes('? - ? > 0'))
   );
 }
 
@@ -141,8 +143,9 @@ function beside(part: string, companion: string): Position {
 
 function mixedPositions(): Position[] {
   const single = UNTYPEABLE.flatMap((part) => TYPEABLE.map((companion) => beside(part, companion)));
-  const addends = addendGroups().flatMap((group) =>
-    TYPEABLE.map((companion) => ({
+  const addends = addendGroups().flatMap((group, index) =>
+    // Every pair stands beside every companion. The many larger groups take one each, in turn, to keep the test short.
+    (group.length === 2 ? TYPEABLE : TYPEABLE.slice(index % TYPEABLE.length).slice(0, 1)).map((companion) => ({
       ...beside(group.join(' AND '), companion),
       unguessed: true,
     }))
@@ -463,7 +466,7 @@ async function explainFailures(mode: string, driver: SqlExecutor, positions: rea
       // Two copies with guessed values pass EXPLAIN, because the guesses are equal.
       if (
         (inferred && bound.split('::"pg_catalog".').length !== query.split('$').length) ||
-        (unguessed && GUESSED_NUMBER.test(bound.replace(DAY_ADDEND_GUESS, '')))
+        (unguessed && GUESSED_NUMBER.test(bound.replaceAll(DAY_ADDEND_GUESS, '')))
       ) {
         failures.push(`${mode} ${label}: guessed a value in ${bound}`);
       }

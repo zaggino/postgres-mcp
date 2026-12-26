@@ -96,6 +96,8 @@ export interface ParameterUse {
   readonly cast?: SqlType;
   /** Set when the innermost cast around the parameter is the typed-literal form (`interval $1`). */
   readonly typedLiteral?: boolean;
+  /** For `shift` and `pairedShift`, `A_Expr.location` of the `+` or `-`: a UTF-8 byte offset into the SQL. */
+  readonly operatorLocation?: number;
 }
 
 /** The parameter an operand is. */
@@ -111,12 +113,15 @@ interface Side {
   readonly use: ParameterUseKind;
   /** The type the array around it gives it. */
   readonly elementCast?: SqlType | undefined;
+  /** `A_Expr.location` of the operator it is an operand of. */
+  readonly operatorLocation?: number | undefined;
 }
 
 /** A parameter the walk recorded. */
 interface FoundParameter extends Operand {
   readonly use: ParameterUseKind;
   readonly column: ComparedColumn | undefined;
+  readonly operatorLocation?: number;
 }
 
 const COMPARISON_USES: ReadonlyMap<string, ParameterUseKind> = new Map([
@@ -398,7 +403,7 @@ export class ParameterUses {
     const right = node.node('rexpr');
     const items = right?.is('List') ? right.nodes('items') : [];
     if (kind === 'AEXPR_OP') {
-      this.operator(node.strings('name'), left, right, level);
+      this.operator(node, level);
     } else if (kind === 'AEXPR_IN') {
       for (const item of items) {
         this.pair({ node: left, use: 'equality' }, { node: item, use: 'equality' }, level);
@@ -424,12 +429,10 @@ export class ParameterUses {
     }
   }
 
-  private operator(
-    names: readonly string[],
-    left: AstNode | undefined,
-    right: AstNode | undefined,
-    level: Level
-  ): void {
+  private operator(node: AstNode, level: Level): void {
+    const names = node.strings('name');
+    const left = node.node('lexpr');
+    const right = node.node('rexpr');
     const leftArray = arrayIn(left);
     const array = leftArray ?? arrayIn(right);
     if (array && ARRAY_OPERATORS.has(names.at(-1) ?? '')) {
@@ -441,7 +444,8 @@ export class ParameterUses {
       return;
     }
     const [leftUse, rightUse] = operandUses(names, left, right);
-    this.pair({ node: left, use: leftUse }, { node: right, use: rightUse }, level);
+    const operatorLocation = node.number('location');
+    this.pair({ node: left, use: leftUse, operatorLocation }, { node: right, use: rightUse, operatorLocation }, level);
   }
 
   /** Records the bounds of a BETWEEN, and the value they bound when that is the parameter. */
@@ -592,7 +596,7 @@ export class ParameterUses {
    */
   private add(
     parameter: Operand | undefined,
-    { use, elementCast }: Pick<Side, 'use' | 'elementCast'>,
+    { use, elementCast, operatorLocation }: Pick<Side, 'use' | 'elementCast' | 'operatorLocation'>,
     compared: ComparedColumn | undefined,
     cast: ParameterUse['cast']
   ): void {
@@ -605,6 +609,7 @@ export class ParameterUses {
       ...(parameter.typedLiteral && { typedLiteral: true }),
       use,
       column: compared,
+      ...((use === 'shift' || use === 'pairedShift') && operatorLocation !== undefined && { operatorLocation }),
     });
   }
 }
@@ -628,7 +633,7 @@ function placedColumn(
 
 /** A found parameter as reported, its column carrying the table it is placed in. */
 export function parameterUse(
-  { location, use, column, cast, typedLiteral }: FoundParameter,
+  { location, use, column, cast, typedLiteral, operatorLocation }: FoundParameter,
   owners: ReadonlyMap<ColumnReference, readonly string[]>
 ): ParameterUse {
   const placed = column && placedColumn(column, owners);
@@ -640,5 +645,6 @@ export function parameterUse(
     ...(placed && { column: placed }),
     ...(type && { cast: type }),
     ...(typedLiteral && { typedLiteral }),
+    ...(operatorLocation !== undefined && { operatorLocation }),
   };
 }

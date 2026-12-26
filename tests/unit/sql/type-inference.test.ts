@@ -1,5 +1,6 @@
 import { expect, test } from 'vitest';
 
+import { inferParameterTypes } from '../../../src/sql/parameter-types.ts';
 import { SqlParseError } from '../../../src/sql/pg-ast.ts';
 import type { Row } from '../../../src/sql/sql-driver.ts';
 import { CallRefusedError, QueryCancelledError, QueryTimeoutError } from '../../../src/sql/sql-driver.ts';
@@ -405,6 +406,107 @@ test.each([
     );
   }
 );
+
+/**
+ * An executor whose Postgres refuses a statement at the leftmost match of `refused`, and infers int4 for the parameters
+ * of any other. The refusal says where that is unless `placed` is false.
+ */
+function placingExecutor(refused: readonly RegExp[], { placed = true } = {}) {
+  return catalogExecutor({}, () => [statsRow('int4')], {
+    parameterTypes: (text) => {
+      let parameters: number[] = [];
+      return inferParameterTypes(
+        {
+          transaction: (body) =>
+            body({
+              executeResultSet: (sql) => {
+                const places = refused.flatMap((pattern) => pattern.exec(sql)?.index ?? []);
+                if (places.length > 0) {
+                  const error = databaseError('operator is not unique', '42725');
+                  if (placed) {
+                    const before = sql.slice(0, Math.min(...places)).match(/[^]/gu) ?? [];
+                    error.position = String(before.length + 1);
+                  }
+                  return Promise.reject(error);
+                }
+                if (sql.startsWith('PREPARE')) {
+                  parameters = [...new Set(sql.match(/\$\d+/gu))].map(() => 1);
+                }
+                return Promise.resolve({ columns: [], rows: [{ parameter_types: parameters }] });
+              },
+              executeTable: () => Promise.reject(new Error('not used')),
+            }),
+        },
+        text,
+        {}
+      );
+    },
+  });
+}
+
+/** A number takes no interval, a date no NULL and no untyped parameter, an interval no number; `count` types nothing. */
+const ADDEND_REFUSALS = [
+  /(?<=max\(n\) )\+ '1 day'/u,
+  /(?<=max\(day\) )\+ (?:NULL|\$)/u,
+  /(?<=age\(max\(created\)\) )\+ '?44/u,
+  /count\(\$/u,
+];
+
+const MIXED_ADDENDS = `max(n) + $1 > 0 AND max(day) + $2 > '2020-01-01' AND age(max(created)) + $3 > '1 day'::interval AND count($4) > 0`;
+
+test.each([
+  ['', ''],
+  [' after multi-byte text', "'žluťoučký 🐎' <> '' AND "],
+])('each addend gets a stand-in of its own, so the others get their types%s', async (_where, head) => {
+  const executor = placingExecutor(ADDEND_REFUSALS);
+
+  await expect(
+    bindParams(executor).replaceParameters(`SELECT count(*) FROM t HAVING ${head}${MIXED_ADDENDS}`)
+  ).resolves.toBe(
+    `SELECT count(*) FROM t HAVING ${head}max(n) + '1'::"pg_catalog"."int4" > 0 AND max(day) + 44 > '2020-01-01' AND age(max(created)) + '1'::"pg_catalog"."int4" > '1 day'::interval AND count('44') > 0`
+  );
+});
+
+test('the possible copies of an addend take its stand-in together', async () => {
+  // Refused at the NULL, and without a place when the two copies differ.
+  const executor = placingExecutor([/(?<=created )\+ NULL/u, /count\(\$/u, /created \+ \$/u]);
+  const differing = /^(?=.*created \+ 44)(?=.*created \+ NULL)/u;
+  const sql =
+    'SELECT created + $1 FROM s GROUP BY 1 HAVING EXISTS (SELECT 1 FROM x, y WHERE created + $2 IS NOT NULL) AND count($3) > 0';
+  const ask = executor.parameterTypes.getMockImplementation();
+  executor.parameterTypes.mockImplementation(async (text, options) => {
+    if (differing.test(text)) {
+      throw databaseError('column "s.created" must appear in the GROUP BY clause', '42803');
+    }
+    return (await ask?.(text, options)) ?? [];
+  });
+
+  await bindParams(executor).replaceParameters(sql);
+
+  expect(executor.parameterTypes.mock.calls.map(([text]) => text)).toContain(
+    sql.replace('$1', '44').replace('$2', '44').replace('$3', '$1')
+  );
+});
+
+test('a refusal without a position leaves the addends to the stand-ins for all of them', async () => {
+  const executor = placingExecutor(ADDEND_REFUSALS, { placed: false });
+
+  await bindParams(executor).replaceParameters(`SELECT count(*) FROM t HAVING ${MIXED_ADDENDS}`);
+
+  // All the parameters, then NULL, the values and intervals as stand-ins.
+  expect(executor.parameterTypes).toHaveBeenCalledTimes(4);
+});
+
+test('choosing a stand-in for each of many addends stops at 20 attempts', async () => {
+  const executor = placingExecutor([/(?<=max\(day\) )\+ (?:NULL|\$|'1 day')/u, /(?<=max\(n\) )\+ '/u]);
+  const addends = Array.from({ length: 30 }, (_, index) => `max(day) + $${index + 1} > '2020-01-01'`);
+
+  await bindParams(executor).replaceParameters(
+    `SELECT count(*) FROM t HAVING ${addends.join(' AND ')} AND max(n) + $31 > 0`
+  );
+
+  expect(executor.parameterTypes).toHaveBeenCalledTimes(20);
+});
 
 test('a statement refused with no parameters left is not asked about again', async () => {
   const executor = refusingExecutor(/./u);

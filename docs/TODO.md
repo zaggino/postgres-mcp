@@ -72,14 +72,6 @@ Three tests in `tests/integration/dta-calc.test.ts` are about `SqlBindParams` (`
 
 `PROFILE_QUERY` in `src/sql/column-profile.ts` takes either a type oid or a column, by which of its placeholders are NULL, and `ColumnProfiles.ofType` returns a `ColumnProfile` whose statistics are always null. Split it: add `atttypid` to the columns `src/sql/catalog-columns.ts` reads, look a type up by oid alone as a `TypeProfile`, and make `ColumnProfile` that plus the `pg_stats` row. The compiler then shows that no statistics reach the value of an inferred type. It costs one more cached query per distinct type.
 
-## 2026-12-22 · Minor · Bug · Rare mixed or repeated expressions still leave untyped parameters guessed
-
-`inferTypes` (`src/sql/type-inference.ts`) finds no common stand-in when one query adds unknowns to a number column, a date and an interval (`max(n) + $1`, `max(day) + $2`, `age(x) + $3`), since a date refuses NULL, an interval refuses a number and a number refuses an interval. `repeatedParameters` (`src/sql/repeated-expressions.ts`) does not link these copies, so Postgres rejects the statement and the parameters are guessed:
-
-- A copy with an unqualified outer column, inside a subquery whose FROM may have outputs the syntax does not name: a star, a function, a table with column aliases, a CTE with SEARCH or CYCLE, or an output such as an unnamed CASE.
-- A copy with a reference to a whole outer row, inside a subquery.
-- An outer `s.created` inside a subquery that reads `(s JOIN u ON true) AS j`. The alias `j` hides the inner `s` everywhere but in the join's own ON clause, and `itemNamed` (`src/sql/query-scope.ts`) finds it all the same. The fix needs a level of its own for the ON clause, which `ColumnWalk.select` walks at the level of the whole query.
-
 ## 2026-12-22 · Minor · Refactor · The advisor's plan fields are declared nullable but never null
 
 _BREAKING CHANGE REQUIRED_

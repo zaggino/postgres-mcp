@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.3.1](https://github.com/zaggino/postgres-mcp/compare/v1.3.0...v1.3.1) (2026-12-26)
+
+
+### Bug Fixes
+
+* note every rule replacement and guess fewer parameter types ([#113](https://github.com/zaggino/postgres-mcp/issues/113)) ([e2a9370](https://github.com/zaggino/postgres-mcp/commit/e2a93705f7f38ccb2bae53de4aaea81b63597b78))
+
 ## [1.3.0](https://github.com/zaggino/postgres-mcp/compare/v1.2.1...v1.3.0) (2026-12-25)
 
 

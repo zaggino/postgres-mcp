@@ -1,13 +1,14 @@
-import type { PlanNode } from '../artifacts.ts';
+import type { PlanNode, ReplacedPart } from '../artifacts.ts';
 import { ErrorResult, ExplainPlanArtifact, HypotheticalPlanComparison, RewrittenPlans } from '../artifacts.ts';
 import { errorMessage } from '../errors.ts';
 import { SqlBindParams } from '../sql/bind-params.ts';
 import { CatalogColumns, writtenTableName } from '../sql/catalog-columns.ts';
 import * as cell from '../sql/cells.ts';
+import { visitNodes } from '../sql/column-collector.ts';
 import { getPostgresVersion } from '../sql/extension-utils.ts';
 import type { IndexDefinition } from '../sql/index-definition.ts';
 import { requireOneStatement } from '../sql/one-statement.ts';
-import { AstNode, parseSql } from '../sql/pg-ast.ts';
+import { AstNode, parseSql, SqlParseError } from '../sql/pg-ast.ts';
 import type { SqlExecutor } from '../sql/safe-sql.ts';
 import { SafeSqlDriver, queryRows } from '../sql/safe-sql.ts';
 import type { Row } from '../sql/sql-driver.ts';
@@ -38,27 +39,67 @@ function queryPlan(rows: readonly Row[]): unknown {
   return row ? parsePlanColumn(cell.value(row, 'QUERY PLAN')) : undefined;
 }
 
-/** `pg_rewrite.ev_type` of the writes a rule can replace. Postgres refuses MERGE on a table with rules. */
-const RULE_EVENTS: ReadonlyMap<string, string> = new Map([
-  ['UpdateStmt', '2'],
-  ['InsertStmt', '3'],
-  ['DeleteStmt', '4'],
+interface RuleEvent {
+  /** `pg_rewrite.ev_type` */
+  readonly ruleType: string;
+  /** The bit of the event in `pg_trigger.tgtype`. */
+  readonly triggerBit: number;
+}
+
+/** The writes a rule can replace. Postgres refuses MERGE on a table with rules. */
+const RULE_EVENTS: ReadonlyMap<string, RuleEvent> = new Map([
+  ['UpdateStmt', { ruleType: '2', triggerBit: 16 }],
+  ['InsertStmt', { ruleType: '3', triggerBit: 4 }],
+  ['DeleteStmt', { ruleType: '4', triggerBit: 8 }],
 ]);
 
 /**
- * The rules that replace every statement of an event on a table. With a condition (`ev_qual` other than `<>`), Postgres
- * keeps the original statement for the other rows. `ev_enabled` is `D` for a disabled rule and `R` for one that fires
- * only on a replica.
+ * For one relation and event: whether a rule replaces every such statement, and the definition of a view Postgres
+ * rewrites the statement through. A rule with a condition (`ev_qual` other than `<>`) keeps the original statement for
+ * the other rows. `ev_enabled` says in which `session_replication_role` a rule fires: `A` always, `O` unless it is
+ * `replica`, `R` only when it is, `D` never. A view with an INSTEAD OF trigger (`tgtype` bit 64) for the event, enabled or
+ * not, is not rewritten to its base relation.
  */
-const REPLACING_RULES_QUERY = `
-  SELECT r.rulename
-  FROM pg_catalog.pg_rewrite r
-  WHERE r.ev_class = {}::pg_catalog.regclass
-    AND r.ev_type = {}
-    AND r.is_instead
-    AND r.ev_enabled IN ('O', 'A')
-    AND r.ev_qual::pg_catalog.text = '<>'
+export const REPLACEMENT_QUERY = `
+  SELECT EXISTS (
+           SELECT 1
+           FROM pg_catalog.pg_rewrite r
+           WHERE r.ev_class = c.oid
+             AND r.ev_type::pg_catalog.text = {}
+             AND r.is_instead
+             AND r.ev_enabled::pg_catalog.text IN (
+               'A',
+               CASE pg_catalog.current_setting('session_replication_role') WHEN 'replica' THEN 'R' ELSE 'O' END
+             )
+             AND r.ev_qual::pg_catalog.text = '<>'
+         ) AS replaced,
+         CASE
+           WHEN c.relkind = 'v' AND NOT EXISTS (
+             SELECT 1
+             FROM pg_catalog.pg_trigger t
+             WHERE t.tgrelid = c.oid AND (t.tgtype & 64) <> 0 AND (t.tgtype & {}) <> 0
+           ) THEN pg_catalog.pg_get_viewdef(c.oid)
+         END AS definition
+  FROM pg_catalog.pg_class c
+  WHERE c.oid = {}
 `;
+
+/**
+ * The one table or view a view definition reads in FROM, which is what Postgres writes when the view is written.
+ * Undefined for any other FROM clause, or a definition the parser cannot read.
+ */
+async function baseRelation(definition: string): Promise<AstNode | undefined> {
+  try {
+    const { stmts } = await parseSql(definition);
+    const [item, ...others] = AstNode.from(stmts[0]?.stmt)?.nodes('fromClause') ?? [];
+    return item?.is('RangeVar') && others.length === 0 ? item : undefined;
+  } catch (error) {
+    if (error instanceof SqlParseError) {
+      return undefined;
+    }
+    throw error;
+  }
+}
 
 /** EXPLAIN (GENERIC_PLAN) needs PostgreSQL 16. */
 const GENERIC_PLAN_MIN_VERSION = 16;
@@ -106,6 +147,7 @@ function compare(current: Explained, hypothetical: Explained): Compared | null {
   }
   if (
     !(current instanceof RewrittenPlans && hypothetical instanceof RewrittenPlans) ||
+    current.replaced !== hypothetical.replaced ||
     current.statements.length !== hypothetical.statements.length
   ) {
     return null;
@@ -121,7 +163,7 @@ function compare(current: Explained, hypothetical: Explained): Compared | null {
       return null;
     }
   }
-  return new RewrittenPlans(statements);
+  return current.withStatements(statements);
 }
 
 /** Tool for generating and analyzing PostgreSQL explain plans. */
@@ -227,7 +269,7 @@ export class ExplainPlanTool {
       throw new UnreadablePlanError('A rule rewrites this statement to nothing, so it has no plan');
     }
     if (others.length > 0) {
-      return new RewrittenPlans(plans.map((each) => (typeof each === 'string' ? each : this.readPlan(each))));
+      return RewrittenPlans.several(plans.map((each) => (typeof each === 'string' ? each : this.readPlan(each))));
     }
     // EXPLAIN takes no NOTIFY, so only a rule can lead to one.
     if (plan === 'Notify') {
@@ -238,25 +280,85 @@ export class ExplainPlanTool {
       throw new UnreadablePlanError(`EXPLAIN gives no plan for this statement, only its name: ${plan}`);
     }
     const artifact = this.readPlan(plan);
-    return (await this.isReplacedByRule(query)) ? new RewrittenPlans([artifact]) : artifact;
+    const replaced = await this.replacedPart(query);
+    return replaced === undefined ? artifact : RewrittenPlans.replacedBy(artifact, replaced);
   }
 
   /**
-   * Whether a rule on the table or view that `query` writes replaces it, so its one plan is that of another statement.
-   * Only for a query EXPLAIN accepted: the `regclass` cast raises for a table the role cannot reach.
+   * Which part of `query` rules replace, so that its one plan is, there, that of another statement. The writes are the
+   * statement itself and those in its WITH clause.
    */
-  private async isReplacedByRule(query: string): Promise<boolean> {
+  private async replacedPart(query: string): Promise<ReplacedPart | undefined> {
     const { stmts } = await parseSql(query);
     const stmt = AstNode.from(stmts[0]?.stmt);
-    const event = stmt && RULE_EVENTS.get(stmt.type);
-    const target = stmt?.node('relation');
-    const relname = target?.string('relname');
-    if (event === undefined || relname === undefined) {
+    if (!stmt) {
+      return undefined;
+    }
+    const writes: AstNode[] = [];
+    visitNodes(stmt, (node) => {
+      if (RULE_EVENTS.has(node.type)) {
+        writes.push(node);
+      }
+    });
+    const catalog = new CatalogColumns(this.sqlDriver);
+    let statement = false;
+    let withClause = false;
+    for (const write of writes) {
+      // oxlint-disable-next-line no-await-in-loop -- one catalog cache, and a statement has few writes
+      if (await this.isReplacedByRule(write, catalog)) {
+        if (write.fields === stmt.fields) {
+          statement = true;
+        } else {
+          withClause = true;
+        }
+      }
+    }
+    if (statement) {
+      return withClause ? 'both' : 'statement';
+    }
+    return withClause ? 'with' : undefined;
+  }
+
+  /**
+   * Whether a rule replaces a write: one on its target or, through views Postgres rewrites itself, on the relation
+   * underneath. Names are resolved by reading the catalog, not by a `regclass` cast, which raises for a schema the role
+   * cannot use, such as that of a table behind a view.
+   */
+  private async isReplacedByRule(write: AstNode, catalog: CatalogColumns): Promise<boolean> {
+    const event = RULE_EVENTS.get(write.type);
+    const seen = new Set<number>();
+    if (!event) {
       return false;
     }
-    const table = writtenTableName(target?.string('schemaname'), relname);
-    const rules = await SafeSqlDriver.executeParamQuery(this.sqlDriver, REPLACING_RULES_QUERY, [table, event]);
-    return rules.length > 0;
+    let relation = write.node('relation');
+    while (relation) {
+      const relname = relation.string('relname');
+      if (relname === undefined) {
+        return false;
+      }
+      // oxlint-disable-next-line no-await-in-loop -- each view names the next relation
+      const table = await catalog.table(writtenTableName(relation.string('schemaname'), relname));
+      if (!table || seen.has(table.oid)) {
+        return false;
+      }
+      seen.add(table.oid);
+      // oxlint-disable-next-line no-await-in-loop -- each view names the next relation
+      const [row] = await SafeSqlDriver.executeParamQuery(this.sqlDriver, REPLACEMENT_QUERY, [
+        event.ruleType,
+        event.triggerBit,
+        table.oid,
+      ]);
+      if (!row) {
+        return false;
+      }
+      if (cell.boolean(row, 'replaced')) {
+        return true;
+      }
+      const definition = cell.nullableText(row, 'definition');
+      // oxlint-disable-next-line no-await-in-loop -- each view names the next relation
+      relation = definition === null ? undefined : await baseRelation(definition);
+    }
+    return false;
   }
 
   /** The plans of the statement, one for each statement the rules of its table rewrite it to. */

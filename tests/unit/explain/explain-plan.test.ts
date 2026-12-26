@@ -266,23 +266,44 @@ describe(ExplainPlanTool, () => {
     expect(users).toContain('Cost: 10.00 → 2.00');
   });
 
-  it('says once, above the comparison, that a rule replaces the statement', async () => {
+  const statementNote = 'A rule replaces this statement with another one';
+  const withNote = 'A rule replaces a statement in the WITH clause with another one';
+
+  it.each([
+    ['the statement', 'DELETE FROM users', [statementNote]],
+    ['a write in WITH', 'WITH gone AS (DELETE FROM users) SELECT 1', [withNote]],
+    ['both', 'WITH gone AS (DELETE FROM users) DELETE FROM users', [statementNote, withNote]],
+  ])('says once, above the comparison, that a rule replaces %s', async (_, sql, notes) => {
     const { driver, executeResultSet } = createDriver();
     executeResultSet.mockImplementation((query) => {
       if (query.includes('pg_rewrite')) {
-        return Promise.resolve(cell({ rulename: 'soft_delete' }));
+        return Promise.resolve(cell({ replaced: true, definition: null }));
+      }
+      if (query.includes('parse_ident')) {
+        return Promise.resolve(
+          cell({
+            table_name: 'users',
+            oid: 1,
+            canonical: 'users',
+            schema_name: 'public',
+            relname: 'users',
+            column_name: 'id',
+          })
+        );
       }
       const cost = query.includes('hypopg_create_index') ? 2 : 10;
       return Promise.resolve(cell({ 'QUERY PLAN': [{ Plan: { ...seqScanPlan.Plan, 'Total Cost': cost } }] }));
     });
 
-    const result = await new ExplainPlanTool(driver).explainWithHypotheticalIndexes('DELETE FROM users', [
+    const result = await new ExplainPlanTool(driver).explainWithHypotheticalIndexes(sql, [
       IndexDefinition.fromElements('users', ['name']),
     ]);
 
-    const [before, ...others] = result.toText().split('A rule replaces this statement');
-    expect(before).toBe('');
-    expect(others).toEqual([expect.stringContaining('Cost: 10.00 → 2.00')]);
+    const paragraphs = result.toText().split('\n\n');
+    const ruleNotes = paragraphs.filter((paragraph) => paragraph.startsWith('A rule '));
+    expect(ruleNotes.map((paragraph) => notes.find((note) => paragraph.startsWith(note)))).toEqual(notes);
+    expect(paragraphs[0]).toContain(notes[0]);
+    expect(result.toText()).toContain('Cost: 10.00 → 2.00');
   });
 
   it.each([

@@ -448,6 +448,11 @@ test.each<[string, string, Roles]>([
     { a: { x: 'equality' } },
   ],
   [
+    'the ON condition of a join does not see the FROM items before the join',
+    'SELECT 1 FROM orders AS s, (a AS s JOIN b ON s.x = 1) AS j',
+    { a: { x: 'equality' } },
+  ],
+  [
     'a join alias hides an alias nested in it',
     'SELECT 1 FROM orders AS x WHERE EXISTS (SELECT 1 FROM ((a JOIN b ON true) AS x JOIN c ON true) AS j WHERE x.total = 1)',
     { orders: { total: 'equality' } },
@@ -984,3 +989,9 @@ test.each<[string, string, ColumnRole]>([
     await expect(rolesOf(sql, { t: ['a'] })).resolves.toEqual({ t: { a: role } });
   }
 );
+
+test('an unqualified column in an ON condition comes from the two sides of its join only', async () => {
+  await expect(rolesOf('SELECT 1 FROM a, (b JOIN c ON k = 1) AS j', { a: ['k'], b: ['k'] })).resolves.toEqual({
+    b: { k: 'equality' },
+  });
+});

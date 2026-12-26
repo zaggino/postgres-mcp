@@ -467,6 +467,25 @@ test.each([
   );
 });
 
+test.each([
+  ['after', "current_date - $1 > '2020-01-01'", "current_date - 44 > '2020-01-01'"],
+  ['before', "'2020-01-01' < current_date - $1", "'2020-01-01' < current_date - 44"],
+])('a refusal placed at a literal %s the addend moves that addend', async (_where, condition, bound) => {
+  const executor = placingExecutor([
+    /'2020-01-01'(?= < current_date - (?:NULL|\$))/u,
+    /(?<=current_date - (?:NULL|\$\d) > )'2020-01-01'/u,
+    ...ADDEND_REFUSALS,
+  ]);
+
+  await expect(
+    bindParams(executor).replaceParameters(
+      `SELECT count(*) FROM t HAVING ${condition} AND max(n) + $2 > 0 AND age(max(created)) + $3 > '1 day'::interval`
+    )
+  ).resolves.toBe(
+    `SELECT count(*) FROM t HAVING ${bound} AND max(n) + '1'::"pg_catalog"."int4" > 0 AND age(max(created)) + '1'::"pg_catalog"."int4" > '1 day'::interval`
+  );
+});
+
 test('the possible copies of an addend take its stand-in together', async () => {
   // Refused at the NULL, and without a place when the two copies differ.
   const executor = placingExecutor([/(?<=created )\+ NULL/u, /count\(\$/u, /created \+ \$/u]);

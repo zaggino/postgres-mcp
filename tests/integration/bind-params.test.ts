@@ -76,8 +76,8 @@ interface Position {
 /** A guessed number as bound, bare or quoted and without a cast; `44` inside a column's value does not count. */
 const GUESSED_NUMBER = /(?<![\d{-])'?44'?(?![\d}:'-])/u;
 
-/** Postgres cannot type a parameter beside `max(day)`, so these are the only guesses a mixed position may hold. */
-const DAY_ADDEND_GUESS = /max\(day\) [+-] '?44'?|'?44'? \+ max\(day\)/gu;
+/** Postgres cannot type a parameter beside a date, so these are the only guesses a mixed position may hold. */
+const DAY_ADDEND_GUESS = /(?:max\(day\)|current_date) [+-] '?44'?|'?44'? \+ max\(day\)/gu;
 
 /** Conditions with a parameter that Postgres cannot type by itself; `?` marks a parameter. */
 const UNTYPEABLE: readonly string[] = [
@@ -110,6 +110,8 @@ const ADDENDS: readonly string[] = [
   "max(day) + ? > '2020-01-01'",
   "? + max(day) > '2020-01-01'",
   "max(day) - ? > '2020-01-01'",
+  // Postgres refuses a NULL here at the literal, not at the operator.
+  "current_date - ? > '2020-01-01'",
   'count(*) + ? > 0',
   INTERVAL_ADDEND,
   `count(*) > (SELECT count(*) FROM (SELECT count(*) OVER (ORDER BY age(created) RANGE BETWEEN ? PRECEDING AND CURRENT ROW)

@@ -14,20 +14,34 @@ function isAddend({ parameter: { use } }: Occurrence): boolean {
   return use === 'shift' || use === 'pairedShift' || use === 'distance';
 }
 
-/** Writes an addend beside another parameter as `paired`, any other addend as `other` and the rest as NULL. */
-function standInWriting([paired, other]: readonly [Written, Written]): Replacement {
-  return (occurrence) => {
-    if (!isAddend(occurrence)) {
-      return 'NULL';
-    }
-    const written = occurrence.parameter.use === 'pairedShift' ? paired : other;
-    return written === 'value' ? occurrence.value : written;
-  };
+/** An addend beside another parameter as `paired`, any other addend as `other`, and the rest as NULL. */
+function writtenAs(occurrence: Occurrence, paired: Written, other: Written): string {
+  if (!isAddend(occurrence)) {
+    return 'NULL';
+  }
+  const written = occurrence.parameter.use === 'pairedShift' ? paired : other;
+  return written === 'value' ? occurrence.value : written;
 }
 
 /**
- * A stand-in chosen for each addend, for a query that no stand-in suits as a whole. Each refusal that Postgres places at
- * an addend moves that addend and its possible copies to their next choice. `fromEnd` places the refusal of the statement
+ * The addend a refusal at `offset` is about: the one Postgres points at, else the nearest. In
+ * `current_date - NULL > '2020-01-01'` the subtraction gives an integer, and Postgres points at the literal.
+ */
+function refusedAddend(addends: ReadonlyMap<number, Occurrence>, offset: number): Occurrence | undefined {
+  let nearest: Occurrence | undefined;
+  let distance = Infinity;
+  for (const [location, addend] of addends) {
+    if (Math.abs(location - offset) < distance) {
+      nearest = addend;
+      distance = Math.abs(location - offset);
+    }
+  }
+  return nearest;
+}
+
+/**
+ * A stand-in chosen for each addend, for a query that no stand-in suits as a whole. Each refusal that Postgres places
+ * moves the addend it is about and its possible copies to their next choice. `fromEnd` places the refusal of the statement
  * with every choice the first one.
  */
 async function chooseStandIn(
@@ -49,12 +63,12 @@ async function chooseStandIn(
   }
   const chosen = new Map<Occurrence, number>();
   const standIn: Replacement = (occurrence) =>
-    standInWriting(['value', ADDEND_CHOICES[chosen.get(occurrence) ?? 0] ?? 'NULL'])(occurrence);
+    writtenAs(occurrence, 'value', ADDEND_CHOICES[chosen.get(occurrence) ?? 0] ?? 'NULL');
 
   let place = fromEnd;
   while (place !== undefined) {
     const offset = attempts.offsetOf(standIn, place);
-    const addend = offset === undefined ? undefined : addends.get(offset);
+    const addend = offset === undefined ? undefined : refusedAddend(addends, offset);
     const next = addend === undefined ? 0 : (chosen.get(addend) ?? 0) + 1;
     if (addend === undefined || next === ADDEND_CHOICES.length) {
       return undefined;
@@ -78,31 +92,30 @@ export async function findStandIn(
   groups: readonly PossibleCopies[]
 ): Promise<Replacement | undefined> {
   const unasked = groups.flat().flat();
-  // A NULL leaves a pair of parameters ambiguous, so a pair keeps its values while another addend of the query may take
-  // no number. With a pair, NULL everywhere is never accepted.
-  const written: (readonly [Written, Written])[] = unasked.some(({ parameter }) => parameter.use === 'pairedShift')
-    ? [
-        ['value', 'NULL'],
-        ['value', INTERVAL],
-      ]
-    : [['NULL', 'NULL']];
-  const hasAddend = unasked.some(isAddend);
-  if (hasAddend) {
-    // A NULL leaves `date + NULL` ambiguous and a guessed number cannot be added to an interval.
-    written.push(['value', 'value'], [INTERVAL, INTERVAL]);
+  // `chooseStandIn` starts from this one. A NULL leaves a pair of parameters ambiguous, so a pair keeps its values while
+  // another addend of the query may take no number.
+  const first: Replacement = (occurrence) => writtenAs(occurrence, 'value', 'NULL');
+  const answer = await attempts.ask([], first);
+  if (answer.accepted) {
+    return first;
   }
-  // These go before the choice per addend: they work when Postgres places no refusal, and they take at most four
+  if (!unasked.some(isAddend)) {
+    return undefined;
+  }
+  // A NULL leaves `date + NULL` ambiguous and a guessed number cannot be added to an interval.
+  const uniform: Replacement[] = [
+    (occurrence) => writtenAs(occurrence, 'value', 'value'),
+    (occurrence) => writtenAs(occurrence, INTERVAL, INTERVAL),
+  ];
+  if (unasked.some(({ parameter }) => parameter.use === 'pairedShift')) {
+    uniform.unshift((occurrence) => writtenAs(occurrence, 'value', INTERVAL));
+  }
+  // These go before the choice per addend: they work when Postgres places no refusal, and they take at most three
   // attempts, while the choice takes one for each addend it moves.
-  // The first of them writes what `chooseStandIn` starts from, so its refusal is not asked for again.
-  let first: number | undefined;
-  for (const [index, standIn] of written.map(standInWriting).entries()) {
-    const answer = await attempts.ask([], standIn);
-    if (answer.accepted) {
+  for (const standIn of uniform) {
+    if ((await attempts.ask([], standIn)).accepted) {
       return standIn;
     }
-    if (index === 0) {
-      first = answer.refusedAt;
-    }
   }
-  return hasAddend ? await chooseStandIn(attempts, groups, first) : undefined;
+  return await chooseStandIn(attempts, groups, answer.refusedAt);
 }

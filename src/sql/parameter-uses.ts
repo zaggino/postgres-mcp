@@ -96,8 +96,11 @@ export interface ParameterUse {
   readonly cast?: SqlType;
   /** Set when the innermost cast around the parameter is the typed-literal form (`interval $1`). */
   readonly typedLiteral?: boolean;
-  /** For `shift` and `pairedShift`, `A_Expr.location` of the `+` or `-`: a UTF-8 byte offset into the SQL. */
-  readonly operatorLocation?: number;
+  /**
+   * Where Postgres points when it refuses the addend, as a UTF-8 byte offset into the SQL: the `+` or `-` of a `shift`,
+   * and the parameter of a `distance` itself.
+   */
+  readonly refusalLocation?: number;
 }
 
 /** The parameter an operand is. */
@@ -121,7 +124,7 @@ interface Side {
 interface FoundParameter extends Operand {
   readonly use: ParameterUseKind;
   readonly column: ComparedColumn | undefined;
-  readonly operatorLocation?: number;
+  readonly refusalLocation?: number;
 }
 
 const COMPARISON_USES: ReadonlyMap<string, ParameterUseKind> = new Map([
@@ -603,13 +606,19 @@ export class ParameterUses {
     if (!parameter || this.found.has(parameter.location)) {
       return;
     }
+    let refusalLocation: number | undefined;
+    if (use === 'shift') {
+      refusalLocation = operatorLocation;
+    } else if (use === 'distance') {
+      refusalLocation = parameter.location;
+    }
     this.found.set(parameter.location, {
       location: parameter.location,
       cast: parameter.cast ?? elementCast ?? (takesOperandType(use) ? cast : undefined),
       ...(parameter.typedLiteral && { typedLiteral: true }),
       use,
       column: compared,
-      ...((use === 'shift' || use === 'pairedShift') && operatorLocation !== undefined && { operatorLocation }),
+      ...(refusalLocation !== undefined && { refusalLocation }),
     });
   }
 }
@@ -633,7 +642,7 @@ function placedColumn(
 
 /** A found parameter as reported, its column carrying the table it is placed in. */
 export function parameterUse(
-  { location, use, column, cast, typedLiteral, operatorLocation }: FoundParameter,
+  { location, use, column, cast, typedLiteral, refusalLocation }: FoundParameter,
   owners: ReadonlyMap<ColumnReference, readonly string[]>
 ): ParameterUse {
   const placed = column && placedColumn(column, owners);
@@ -645,6 +654,6 @@ export function parameterUse(
     ...(placed && { column: placed }),
     ...(type && { cast: type }),
     ...(typedLiteral && { typedLiteral }),
-    ...(operatorLocation !== undefined && { operatorLocation }),
+    ...(refusalLocation !== undefined && { refusalLocation }),
   };
 }

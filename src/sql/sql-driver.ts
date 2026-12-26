@@ -7,7 +7,7 @@ import { errorMessage } from '../errors.ts';
 import { log } from '../log.ts';
 import type { QueuedPool } from './connection-queue.ts';
 import { PoolClosedError, queuedPool } from './connection-queue.ts';
-import { inferParameterTypes } from './parameter-types.ts';
+import { inferParameterTypes, StatementRefusedError } from './parameter-types.ts';
 import type { SessionOptions } from './session.ts';
 import { HypopgPresence, resetSession, sessionSettings } from './session.ts';
 import { customTypes } from './type-parsers.ts';
@@ -150,7 +150,7 @@ export class CallRefusedError extends Error {
 
 /** Whether Postgres or restricted mode refused the statement because of what it says, and no interruption ended it. */
 export function isRefusal(error: unknown): boolean {
-  return error instanceof CallRefusedError || isStatementRejection(error);
+  return error instanceof CallRefusedError || error instanceof StatementRefusedError || isStatementRejection(error);
 }
 
 /** Raised when Postgres aborted the statement for exceeding statement_timeout. */

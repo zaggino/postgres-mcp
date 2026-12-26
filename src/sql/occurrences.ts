@@ -12,6 +12,12 @@ export interface Occurrence {
 
 export type Replacement = (occurrence: Occurrence) => string;
 
+/** Occurrences asked for under one number. */
+export type Unit = readonly Occurrence[];
+
+/** Units that may be copies of one expression. */
+export type PossibleCopies = readonly Unit[];
+
 /** The characters of `text` as Postgres counts them. */
 export function codePoints(text: string): string[] {
   return text.match(/[^]/gu) ?? [];
@@ -42,23 +48,29 @@ export function offsetOf(
   replacement: Replacement,
   fromEnd: number
 ): number | undefined {
-  const bytes = Buffer.from(query);
-  let left = fromEnd;
-  let end = bytes.length;
-  const within = (text: string): number => end - Buffer.byteLength(codePoints(text).slice(-left).join(''));
-  for (const occurrence of occurrences.toReversed()) {
-    const { location } = occurrence.parameter;
-    const kept = bytes.subarray(location, end).toString().replace(PARAM_AT_START_PATTERN, '');
-    const { length } = codePoints(kept);
-    if (left <= length) {
-      return within(kept);
-    }
-    left -= length + codePoints(replacement(occurrence)).length;
-    if (left <= 0) {
-      return left === 0 ? location : undefined;
-    }
-    end = location;
+  const characters = codePoints(splice(query, occurrences, replacement));
+  if (fromEnd > characters.length) {
+    return undefined;
   }
-  const head = bytes.subarray(0, end).toString();
-  return left <= codePoints(head).length ? within(head) : undefined;
+  const place = Buffer.byteLength(characters.slice(0, characters.length - fromEnd).join(''));
+  const bytes = Buffer.from(query);
+  // How many bytes longer the spliced text is than the query, up to the place.
+  let shift = 0;
+  for (const [index, occurrence] of occurrences.entries()) {
+    const { location } = occurrence.parameter;
+    const start = location + shift;
+    if (place < start) {
+      break;
+    }
+    if (place === start) {
+      return location;
+    }
+    const written = Buffer.byteLength(replacement(occurrence));
+    if (place < start + written) {
+      return undefined;
+    }
+    const piece = bytes.subarray(location, occurrences[index + 1]?.parameter.location).toString();
+    shift += written - (PARAM_AT_START_PATTERN.exec(piece)?.[0].length ?? 0);
+  }
+  return place - shift;
 }

@@ -235,6 +235,43 @@ const DISTINCT_AGGREGATES: readonly string[] = [
   'array_agg(DISTINCT age(created) + ? ORDER BY age(created) + ?)',
 ];
 
+/** FROM items of a subquery that leave it unclear whether a column of the copy is an outer one. */
+const UNCLEAR_ITEMS: readonly string[] = [
+  '(SELECT * FROM bind_types) AS d',
+  'generate_series(1, 2)',
+  'bind_types AS b(x)',
+  '(SELECT CASE WHEN true THEN 1 END) AS d',
+];
+
+/**
+ * A copy of an outer expression in a subquery that reads `item`, which shares its number only if Postgres is asked
+ * whether it can.
+ */
+function unclearCopy(first: string, item: string, copy = first): string {
+  return `SELECT count(*) FROM bind_shapes AS s GROUP BY ${first} HAVING EXISTS (SELECT 1 FROM ${item} WHERE ${copy} IS NOT NULL)`;
+}
+
+function unclearCopies(): string[] {
+  return [
+    ...REPEATED.flatMap((spelled) => [
+      ...UNCLEAR_ITEMS.map((item) => unclearCopy(spelled('', ''), item)),
+      unclearCopy(spelled('', ''), '(bind_shapes AS s JOIN bind_types ON true) AS j', spelled('', 's.')),
+    ]),
+    unclearCopy('length(s::text) + ?', 'bind_types'),
+  ];
+}
+
+/** The same over recursive CTEs with SEARCH and CYCLE, clauses that restricted mode refuses. */
+function recursiveCopies(): Position[] {
+  const rows = 'WITH RECURSIVE r AS (SELECT 1 AS x UNION ALL SELECT x + 1 FROM r WHERE x < 2)';
+  return ['SEARCH DEPTH FIRST BY x SET ordering', 'CYCLE x SET looped USING path'].flatMap((clause) =>
+    REPEATED.map((spelled) => {
+      const query = `${rows} ${clause} ${unclearCopy(spelled('', ''), 'r')}`;
+      return { label: query, query: numbered(query), inferred: true };
+    })
+  );
+}
+
 function repeatedPositions(major: number): Position[] {
   const typeable = [
     ...spelledCopies().flatMap((copies) => [
@@ -242,6 +279,7 @@ function repeatedPositions(major: number): Position[] {
       ...(major >= 19 ? subqueryCopies(copies) : []),
     ]),
     ...(major >= 19 ? [`SELECT (SELECT ${NESTED_COPY}) FROM bind_shapes GROUP BY ${NESTED_COPY}`] : []),
+    ...(major >= 19 ? unclearCopies() : []),
     ...DISTINCT_AGGREGATES.map((aggregate) => `SELECT ${aggregate} FROM bind_shapes`),
   ];
   const mixed = spelledCopies().flatMap((copies) =>
@@ -272,9 +310,9 @@ function readPositions(major: number): Position[] {
   return [...subqueries, ...shapes, ...mixedPositions(), ...repeatedPositions(major)];
 }
 
-/** Functions off the allowlist and writes, which restricted mode refuses. */
-function unrestrictedPositions(): Position[] {
-  return TYPES.flatMap(([name]) => [
+/** Functions off the allowlist, writes and CTE clauses, which restricted mode refuses. */
+function unrestrictedPositions(major: number): Position[] {
+  const writes = TYPES.flatMap(([name]) => [
     { label: `${name} function argument`, query: `SELECT f_${name}($1)` },
     { label: `${name} insert`, query: `INSERT INTO bind_types (c_${name}) VALUES ($1)` },
     { label: `${name} update`, query: `UPDATE bind_types SET c_${name} = $1` },
@@ -282,6 +320,7 @@ function unrestrictedPositions(): Position[] {
       ? []
       : [{ label: `${name} delete`, query: `DELETE FROM bind_types WHERE c_${name} = $1` }]),
   ]);
+  return [...writes, ...(major >= 19 ? recursiveCopies() : [])];
 }
 
 /** A write to `bind_target`, over the text that declares the target and the name the target then has. */
@@ -481,7 +520,7 @@ describeWithPostgres('binding parameters', ({ connectionString, major }) => {
 
   test('EXPLAIN accepts the bound query for every type and position, unrestricted and restricted', async () => {
     const failures = [
-      ...(await explainFailures('unrestricted', sqlDriver, [...readPositions(major), ...unrestrictedPositions()])),
+      ...(await explainFailures('unrestricted', sqlDriver, [...readPositions(major), ...unrestrictedPositions(major)])),
       ...(await explainFailures('restricted', restrictedDriver(sqlDriver), readPositions(major))),
     ];
 

@@ -77,9 +77,15 @@ export class SqlBindParams {
     // Each occurrence has its own number, since one `$n` can stand where two types are needed. The copies of a
     // parameter in a repeated expression share one.
     const units = [
-      ...Map.groupBy(untyped, ({ parameter }) => copies.get(parameter.location) ?? parameter.location).values(),
+      ...Map.groupBy(untyped, ({ parameter }) => copies.sure.get(parameter.location) ?? parameter.location).values(),
     ];
-    for (const [occurrence, oid] of await inferTypes(this.sqlDriver, query, occurrences, units)) {
+    const possible = [
+      ...Map.groupBy(units, (unit) => {
+        const location = unit[0]?.parameter.location ?? 0;
+        return copies.possible.get(location) ?? location;
+      }).values(),
+    ];
+    for (const [occurrence, oid] of await inferTypes(this.sqlDriver, query, occurrences, units, possible)) {
       const type = await this.columnProfiles.ofType(oid);
       if (type) {
         values.set(occurrence, inferredValue(occurrence.parameter, type));

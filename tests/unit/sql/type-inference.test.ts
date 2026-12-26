@@ -277,6 +277,38 @@ test.each([
   await expect(askedText(sql, { s: ['created', 'n'] })).resolves.toBe(sql);
 });
 
+test('after a refusal, the expressions of one shape are asked about under one number', async () => {
+  const executor = refusingExecutor(/\$2/u);
+  const sql = (copy: string) =>
+    `SELECT to_char(created, $1) FROM s GROUP BY 1 HAVING EXISTS (SELECT 1 FROM x, y WHERE to_char(created, ${copy}) IS NOT NULL)`;
+
+  await expect(bindParams(executor).replaceParameters(sql('$2'))).resolves.not.toContain('$');
+
+  expect(executor.parameterTypes.mock.calls.map(([text]) => text)).toStrictEqual([sql('$2'), sql('$1')]);
+});
+
+test('expressions of one shape that need different types both get theirs', async () => {
+  // `count($n)` has no type, and the two `round` calls are refused under one number.
+  const executor = refusingExecutor(/count\(\$|(?<number>\$\d+)\).*\k<number>\)/u);
+
+  await expect(
+    bindParams(executor).replaceParameters('SELECT round(a.t.x, $1), count($2) FROM a.t, b.t GROUP BY round(b.t.x, $3)')
+  ).resolves.toBe(
+    `SELECT round(a.t.x, '1'::"pg_catalog"."int4"), count('44') FROM a.t, b.t GROUP BY round(b.t.x, '1'::"pg_catalog"."int4")`
+  );
+});
+
+test('a refused statement whose possible copies are its sure ones is not asked about them again', async () => {
+  const executor = refusingExecutor(/./u);
+
+  await bindParams(executor).replaceParameters('SELECT to_char(a, $1), lower($2) FROM t GROUP BY to_char(a, $3)');
+
+  expect(executor.parameterTypes.mock.calls.map(([text]) => text)).toStrictEqual([
+    'SELECT to_char(a, $1), lower($2) FROM t GROUP BY to_char(a, $1)',
+    'SELECT to_char(a, NULL), lower(NULL) FROM t GROUP BY to_char(a, NULL)',
+  ]);
+});
+
 /** A query over `s` that selects and groups by `calls` of `round(n, $i)` inside `levels` subqueries over `u`. */
 function nestedCopies(levels: number, calls: number): { readonly written: string; readonly linked: string } {
   let expression = `ARRAY[${Array.from<string>({ length: calls }).fill('round(n, ?)').join(', ')}]`;
@@ -316,6 +348,17 @@ test('a CTE with 12000 outputs that 8000 subqueries read is bound instead of blo
       { s: ['n'] }
     )
   ).resolves.toBe(sql(() => 1));
+});
+
+test('8000 possible copies that Postgres first refuses are bound instead of blocking the server', async () => {
+  const reads = Array.from({ length: 8000 }, (_, index) => `(SELECT round(n, $${index + 1}) FROM x, y)`);
+  const sql = `SELECT ${reads.join(', ')} FROM s GROUP BY round(n, $8001)`;
+  const executor = refusingExecutor(/\$2/u);
+
+  await expect(bindParams(executor).replaceParameters(sql)).resolves.toBe(
+    sql.replaceAll(/\$\d+/gu, `'1'::"pg_catalog"."int4"`)
+  );
+  expect(executor.parameterTypes).toHaveBeenCalledTimes(2);
 });
 
 test('a GROUP BY item that is only a parameter links no parameters', async () => {

@@ -2,7 +2,7 @@ import type { CallToolResult } from '@modelcontextprotocol/sdk/types.js';
 
 import { ErrorResult } from '../artifacts.ts';
 import { errorMessage } from '../errors.ts';
-import { isStatementError } from '../sql/sql-driver.ts';
+import { isStatementError } from '../sql/statement-errors.ts';
 
 export function formatTextResponse(text: string): CallToolResult {
   return { content: [{ type: 'text', text }] };

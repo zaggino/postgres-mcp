@@ -343,9 +343,33 @@ export class HypotheticalPlanComparison {
   }
 }
 
+/** A part of a statement a rule can replace: the statement itself, or a write in its WITH clause. */
+export type ReplacedPart = 'statement' | 'with';
+
+const REPLACED_NOTES: Readonly<Record<ReplacedPart, string>> = {
+  statement:
+    'A rule replaces this statement with another one, which Postgres runs instead. This is the plan of that other statement.',
+  with: 'A rule replaces a statement in the WITH clause with another one, which Postgres runs instead. That part of this plan is of the other statement.',
+};
+
+/** One plan, or a comparison of two, of a statement in which rules replace parts. */
+export class ReplacedPlan {
+  readonly plan: ExplainPlanArtifact | HypotheticalPlanComparison;
+  readonly parts: readonly ReplacedPart[];
+
+  constructor(plan: ExplainPlanArtifact | HypotheticalPlanComparison, parts: readonly ReplacedPart[]) {
+    this.plan = plan;
+    this.parts = parts;
+  }
+
+  toText(): string {
+    return [...this.parts.map((part) => REPLACED_NOTES[part]), this.plan.toText()].join('\n\n');
+  }
+}
+
 /**
- * What EXPLAIN gives for each statement the rules of a table rewrite one statement to. A string is the name of a
- * statement that has no plan, such as "Notify". A single statement is one that replaces the original.
+ * The plans of the several statements that rules rewrite a statement to. A string is the name of a statement that has no
+ * plan, such as "Notify".
  */
 export class RewrittenPlans<T extends ExplainPlanArtifact | HypotheticalPlanComparison> {
   readonly statements: readonly (T | string)[];
@@ -359,12 +383,6 @@ export class RewrittenPlans<T extends ExplainPlanArtifact | HypotheticalPlanComp
     const texts = this.statements.map((statement) =>
       typeof statement === 'string' ? `${statement} (no plan)` : statement.toText()
     );
-    if (total === 1) {
-      return [
-        'A rule replaces this statement with another one, which Postgres runs instead. This is the plan of that other statement.',
-        ...texts,
-      ].join('\n\n');
-    }
     return [
       `A rule rewrites this statement to ${total} statements. EXPLAIN does not say which one, if any, is the original.`,
       ...texts.map((text, index) => `Plan ${index + 1} of ${total}:\n${text}`),

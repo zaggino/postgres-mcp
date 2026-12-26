@@ -196,6 +196,35 @@ describe(ExplainPlanTool, () => {
     expect(result).toHaveProperty('value', expect.stringContaining('Database error'));
   });
 
+  it('returns an error, not a plan without a note, when the lookup for replacing rules fails', async () => {
+    const { driver, executeResultSet } = createDriver();
+    executeResultSet.mockImplementation((query) =>
+      query.includes('pg_rewrite')
+        ? Promise.reject(new Error('Connection lost'))
+        : Promise.resolve(cell({ 'QUERY PLAN': [seqScanPlan] }))
+    );
+
+    const result = await new ExplainPlanTool(driver).explain('DELETE FROM users');
+
+    expect(result).toBeInstanceOf(ErrorResult);
+    expect(result).toHaveProperty('value', 'Error executing explain plan: Connection lost');
+  });
+
+  it('shows the plan of a write on a view whose definition the parser cannot read', async () => {
+    const { driver, executeResultSet } = createDriver();
+    executeResultSet.mockImplementation((query) =>
+      Promise.resolve(
+        query.includes('pg_rewrite')
+          ? cell({ oid: 1, replaced: false, definition: 'SELECT id FROM users NEW SYNTAX (' })
+          : cell({ 'QUERY PLAN': [seqScanPlan] })
+      )
+    );
+
+    const result = await new ExplainPlanTool(driver).explain('DELETE FROM shown');
+
+    expect(result).toBeInstanceOf(ExplainPlanArtifact);
+  });
+
   it('rejects a QUERY PLAN that is not a list', async () => {
     const { driver, executeResultSet } = createDriver();
     executeResultSet.mockResolvedValue(cell({ 'QUERY PLAN': 'invalid' }));
@@ -266,23 +295,32 @@ describe(ExplainPlanTool, () => {
     expect(users).toContain('Cost: 10.00 → 2.00');
   });
 
-  it('says once, above the comparison, that a rule replaces the statement', async () => {
+  const statementNote = 'A rule replaces this statement with another one';
+  const withNote = 'A rule replaces a statement in the WITH clause with another one';
+
+  it.each([
+    ['the statement', 'DELETE FROM users', [statementNote]],
+    ['a write in WITH', 'WITH gone AS (DELETE FROM users) SELECT 1', [withNote]],
+    ['both', 'WITH gone AS (DELETE FROM users) DELETE FROM users', [statementNote, withNote]],
+  ])('says once, above the comparison, that a rule replaces %s', async (_, sql, notes) => {
     const { driver, executeResultSet } = createDriver();
     executeResultSet.mockImplementation((query) => {
       if (query.includes('pg_rewrite')) {
-        return Promise.resolve(cell({ rulename: 'soft_delete' }));
+        return Promise.resolve(cell({ oid: 1, replaced: true, definition: null }));
       }
       const cost = query.includes('hypopg_create_index') ? 2 : 10;
       return Promise.resolve(cell({ 'QUERY PLAN': [{ Plan: { ...seqScanPlan.Plan, 'Total Cost': cost } }] }));
     });
 
-    const result = await new ExplainPlanTool(driver).explainWithHypotheticalIndexes('DELETE FROM users', [
+    const result = await new ExplainPlanTool(driver).explainWithHypotheticalIndexes(sql, [
       IndexDefinition.fromElements('users', ['name']),
     ]);
 
-    const [before, ...others] = result.toText().split('A rule replaces this statement');
-    expect(before).toBe('');
-    expect(others).toEqual([expect.stringContaining('Cost: 10.00 → 2.00')]);
+    const paragraphs = result.toText().split('\n\n');
+    const ruleNotes = paragraphs.filter((paragraph) => paragraph.startsWith('A rule '));
+    expect(ruleNotes.map((paragraph) => notes.find((note) => paragraph.startsWith(note)))).toEqual(notes);
+    expect(paragraphs[0]).toContain(notes[0]);
+    expect(result.toText()).toContain('Cost: 10.00 → 2.00');
   });
 
   it.each([

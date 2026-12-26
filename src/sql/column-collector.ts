@@ -188,7 +188,7 @@ class ColumnWalk {
       this.walkAll([target.node('val')], level, 'used');
     }
     this.walkAll([select.node('whereClause')], level, 'filter');
-    this.walkFrom(from, level);
+    this.walkFrom(from);
     this.walkAll(select.nodes('groupClause'), level, 'used');
     this.walkAll(namedExpressions(targets, select.nodes('distinctClause')), level, 'used');
     this.walkAll(select.nodes('windowClause'), level, 'used');
@@ -220,7 +220,7 @@ class ColumnWalk {
       }
     }
     this.walkAll([stmt.node('whereClause'), stmt.node('joinCondition')], level, 'filter');
-    this.walkFrom(from, level);
+    this.walkFrom(from);
     this.walkAll([...stmt.nodes('cols'), ...stmt.nodes('targetList')], level, 'used');
     for (const when of stmt.nodes('mergeWhenClauses')) {
       this.walk(when, whenLevel(when), 'used');
@@ -234,14 +234,14 @@ class ColumnWalk {
     }
   }
 
-  /** Walks the steps of a FROM clause written at `level`. The ON condition of a join is a filter; its items are not. */
-  private walkFrom(from: readonly FromStep[], level: Level): void {
-    for (const step of from) {
-      if ('join' in step) {
-        this.visit?.(step.join, level);
-        this.walkAll([step.join.node('quals')], level, 'filter');
+  /** Walks the steps of a FROM clause. The ON condition of a join is a filter; its items are not. */
+  private walkFrom(from: readonly FromStep[]): void {
+    for (const { node, level } of from) {
+      if (node.is('JoinExpr')) {
+        this.visit?.(node, level);
+        this.walkAll([node.node('quals')], level, 'filter');
       } else {
-        this.walk(step.item, step.level, 'used');
+        this.walk(node, level, 'used');
       }
     }
   }

@@ -2,6 +2,7 @@ import { afterEach, beforeEach, expect, test } from 'vitest';
 
 import { ErrorResult, ExplainPlanArtifact, HypotheticalPlanComparison } from '../../src/artifacts.ts';
 import { ExplainPlanTool } from '../../src/explain/explain-plan.ts';
+import { replacedParts } from '../../src/explain/replacing-rules.ts';
 import * as cell from '../../src/sql/cells.ts';
 import { AccessMode, getSqlDriver } from '../../src/sql/driver-factory.ts';
 import { IndexDefinition } from '../../src/sql/index-definition.ts';
@@ -287,15 +288,157 @@ describeWithPostgres('explain plan with a real database', (postgres) => {
     }
   });
 
+  /** Runs `use` on a new database, which is dropped afterwards with everything in it. */
+  const inDatabase = async (name: string, use: (driver: SqlDriver, url: URL) => Promise<void>) => {
+    const uri = new URL(postgres.connectionString());
+    uri.pathname = `/${name}`;
+    await sqlDriver.executeTable(`CREATE DATABASE ${name}`, { autocommit: true });
+    const driver = new SqlDriver({ engineUrl: uri.toString() });
+    try {
+      await use(driver, uri);
+    } finally {
+      await driver.conn?.close();
+      await sqlDriver.executeTable(`DROP DATABASE ${name} WITH (FORCE)`, { autocommit: true });
+    }
+  };
+
+  const explainText = async (driver: SqlDriver, sql: string) => {
+    const result = await readOnlyTool(driver).explain(sql);
+    return result.toText();
+  };
+
+  const STATEMENT_NOTE = /^A rule replaces this statement with another one/u;
+  const WITH_NOTE = /^A rule replaces a statement in the WITH clause/u;
+  const PLAN_ONLY = /^→ /u;
+
+  /** The query is part of the assertion, so that a failure of a table-driven case names it. */
+  const expectExplain = async (driver: SqlDriver, sql: string, pattern: RegExp) => {
+    const wanted: unknown = expect.stringMatching(pattern);
+    expect([sql, await explainText(driver, sql)]).toEqual([sql, wanted]);
+  };
+
+  test('notes a replacing rule on the relation a write reaches, as statement and in WITH', async () => {
+    await inDatabase('explain_targets', async (driver) => {
+      for (const ddl of [
+        'CREATE TABLE sink (id int)',
+        'CREATE TABLE plain (id int, name text)',
+        'CREATE SCHEMA hidden',
+        'CREATE TABLE hidden.apart (id int, name text)',
+        'CREATE TABLE "Mixed Case" (id int, name text)',
+        'CREATE TABLE viewed (id int, name text)',
+        'CREATE VIEW over_table AS SELECT id, name FROM viewed',
+        'CREATE TABLE nested (id int, name text)',
+        'CREATE VIEW inner_view AS SELECT id, name FROM ONLY nested',
+        'CREATE VIEW outer_view AS SELECT id, name FROM inner_view',
+        'CREATE TABLE filtered (id int, name text)',
+        'CREATE TABLE listed (id int, name text)',
+        'CREATE VIEW with_subquery AS SELECT id, name FROM filtered WHERE id IN (SELECT id FROM listed)',
+        'CREATE TABLE triggered (id int, name text)',
+        'CREATE VIEW with_trigger AS SELECT id, name FROM triggered',
+        'CREATE FUNCTION keep_row() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$',
+        'CREATE TRIGGER instead INSTEAD OF INSERT OR UPDATE OR DELETE ON with_trigger FOR EACH ROW EXECUTE FUNCTION keep_row()',
+        'CREATE VIEW insert_trigger AS SELECT id, name FROM triggered',
+        'CREATE TRIGGER instead INSTEAD OF INSERT ON insert_trigger FOR EACH ROW EXECUTE FUNCTION keep_row()',
+        'CREATE VIEW update_trigger AS SELECT id, name FROM triggered',
+        'CREATE TRIGGER instead INSTEAD OF UPDATE ON update_trigger FOR EACH ROW EXECUTE FUNCTION keep_row()',
+      ]) {
+        await queryRows(driver, ddl);
+      }
+      const all = ['INSERT', 'UPDATE', 'DELETE'];
+      const targets = [
+        { written: 'plain', ruleOn: 'plain', noted: all },
+        { written: 'hidden.apart', ruleOn: 'hidden.apart', noted: all },
+        { written: '"Mixed Case"', ruleOn: '"Mixed Case"', noted: all },
+        { written: 'over_table', ruleOn: 'viewed', noted: all },
+        { written: 'outer_view', ruleOn: 'nested', noted: all },
+        { written: 'with_subquery', ruleOn: 'listed', noted: [] },
+        { written: 'with_trigger', ruleOn: 'triggered', noted: [] },
+        { written: 'insert_trigger', ruleOn: 'triggered', noted: ['UPDATE', 'DELETE'] },
+        { written: 'update_trigger', ruleOn: 'triggered', noted: ['INSERT', 'DELETE'] },
+      ];
+      const events = [
+        { event: 'INSERT', sql: (target: string) => `INSERT INTO ${target} VALUES (1, 'x')` },
+        { event: 'UPDATE', sql: (target: string) => `UPDATE ${target} SET name = 'y'` },
+        { event: 'DELETE', sql: (target: string) => `DELETE FROM ${target}` },
+      ];
+
+      for (const { written, ruleOn, noted } of targets) {
+        for (const { event, sql } of events) {
+          const statement = sql(written);
+          const inWith = `WITH changed AS (${statement}) SELECT 1`;
+          await queryRows(
+            driver,
+            `CREATE RULE replace AS ON ${event} TO ${ruleOn} DO INSTEAD INSERT INTO sink VALUES (1)`
+          );
+          await expectExplain(driver, statement, noted.includes(event) ? STATEMENT_NOTE : PLAN_ONLY);
+          await expectExplain(driver, inWith, noted.includes(event) ? WITH_NOTE : PLAN_ONLY);
+
+          await queryRows(driver, `DROP RULE replace ON ${ruleOn}`);
+          await expectExplain(driver, statement, PLAN_ONLY);
+          await expectExplain(driver, inWith, PLAN_ONLY);
+        }
+      }
+
+      // explain_query refuses a write in restricted mode, so the lookup is run there by itself.
+      await queryRows(driver, 'CREATE RULE replace AS ON DELETE TO viewed DO INSTEAD INSERT INTO sink VALUES (1)');
+      await expect(replacedParts(restrictedDriver(driver), 'DELETE FROM over_table')).resolves.toEqual(['statement']);
+    });
+  });
+
+  // oxlint-disable-next-line vitest/expect-expect -- the assertions are in check
+  test('follows session_replication_role in which rules replace a statement', async () => {
+    const check = async (driver: SqlDriver, replacing: readonly string[]) => {
+      await queryRows(driver, 'CREATE TABLE replaced (id int)');
+      await queryRows(
+        driver,
+        'CREATE RULE replace AS ON DELETE TO replaced DO INSTEAD INSERT INTO replaced VALUES (1)'
+      );
+      for (const state of ['ENABLE', 'ENABLE ALWAYS', 'ENABLE REPLICA', 'DISABLE']) {
+        await queryRows(driver, `ALTER TABLE replaced ${state} RULE replace`);
+        const expected = replacing.includes(state) ? STATEMENT_NOTE : PLAN_ONLY;
+        await expectExplain(driver, `DELETE FROM replaced /* ${state} */`, expected);
+      }
+    };
+
+    await inDatabase('explain_origin', (driver) => check(driver, ['ENABLE', 'ENABLE ALWAYS']));
+    await inDatabase('explain_replica', async (driver) => {
+      await queryRows(sqlDriver, 'ALTER DATABASE explain_replica SET session_replication_role = replica');
+      await check(driver, ['ENABLE ALWAYS', 'ENABLE REPLICA']);
+    });
+  });
+
+  test('explains a write on a view for a role that cannot use the schema of the table behind it', async () => {
+    await queryRows(sqlDriver, "CREATE ROLE explain_viewer LOGIN PASSWORD 'viewer'");
+    try {
+      await inDatabase('explain_viewed', async (driver, url) => {
+        for (const ddl of [
+          'CREATE SCHEMA secret',
+          'CREATE TABLE secret.kept (id int)',
+          'CREATE RULE replace AS ON DELETE TO secret.kept DO INSTEAD INSERT INTO secret.kept VALUES (1)',
+          'CREATE VIEW shown AS SELECT id FROM secret.kept',
+          'GRANT SELECT, DELETE ON shown TO explain_viewer',
+        ]) {
+          await queryRows(driver, ddl);
+        }
+        url.username = 'explain_viewer';
+        url.password = 'viewer';
+        const viewer = new SqlDriver({ engineUrl: url.toString() });
+        try {
+          await expect(explainText(viewer, 'DELETE FROM shown')).resolves.toMatch(STATEMENT_NOTE);
+        } finally {
+          await viewer.conn?.close();
+        }
+      });
+    } finally {
+      await queryRows(sqlDriver, 'DROP ROLE explain_viewer');
+    }
+  });
+
   // PostgreSQL 19 refuses `standard_conforming_strings = off`.
   test.skipIf(postgres.major >= 19)(
     'does not run a second statement hidden in a literal the database reads with backslash escapes',
     async () => {
-      const uri = new URL(postgres.connectionString());
-      uri.pathname = '/explain_escapes';
-      await sqlDriver.executeTable('CREATE DATABASE explain_escapes', { autocommit: true });
-      const escapes = new SqlDriver({ engineUrl: uri.toString() });
-      try {
+      await inDatabase('explain_escapes', async (escapes) => {
         await queryRows(sqlDriver, 'ALTER DATABASE explain_escapes SET standard_conforming_strings = off');
         await queryRows(escapes, 'CREATE TABLE kept AS SELECT 1 AS id');
 
@@ -303,10 +446,7 @@ describeWithPostgres('explain plan with a real database', (postgres) => {
 
         await expect(queryRows(escapes, 'SELECT id FROM kept')).resolves.toEqual([{ id: 1 }]);
         expect(result).toBeInstanceOf(ExplainPlanArtifact);
-      } finally {
-        await escapes.conn?.close();
-        await sqlDriver.executeTable('DROP DATABASE explain_escapes WITH (FORCE)', { autocommit: true });
-      }
+      });
     }
   );
 

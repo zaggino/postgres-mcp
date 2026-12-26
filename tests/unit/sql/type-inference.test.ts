@@ -1,5 +1,6 @@
 import { expect, test } from 'vitest';
 
+import { inferParameterTypes } from '../../../src/sql/parameter-types.ts';
 import { SqlParseError } from '../../../src/sql/pg-ast.ts';
 import type { Row } from '../../../src/sql/sql-driver.ts';
 import { CallRefusedError, QueryCancelledError, QueryTimeoutError } from '../../../src/sql/sql-driver.ts';
@@ -191,6 +192,11 @@ test.each([
     'SELECT to_char(s.created, $1) FROM (u JOIN u AS v ON true) AS j, s GROUP BY to_char(created, $2)',
     'SELECT to_char(s.created, $1) FROM (u JOIN u AS v ON true) AS j, s GROUP BY to_char(created, $1)',
   ],
+  [
+    'a name that a join alias hides in a subquery is that of the outer table',
+    'SELECT count(*) FROM s GROUP BY to_char(s.created, $1) HAVING EXISTS (SELECT 1 FROM (u AS s JOIN u AS v ON true) AS j WHERE to_char(s.created, $2) IS NOT NULL)',
+    'SELECT count(*) FROM s GROUP BY to_char(s.created, $1) HAVING EXISTS (SELECT 1 FROM (u AS s JOIN u AS v ON true) AS j WHERE to_char(s.created, $1) IS NOT NULL)',
+  ],
 ])('%s', async (_what, sql, asked) => {
   await expect(askedText(sql, { s: ['created', 'n', 'k'], u: ['k'] })).resolves.toBe(asked);
 });
@@ -272,6 +278,38 @@ test.each([
   await expect(askedText(sql, { s: ['created', 'n'] })).resolves.toBe(sql);
 });
 
+test('after a refusal, the expressions of one shape are asked about under one number', async () => {
+  const executor = refusingExecutor(/\$2/u);
+  const sql = (copy: string) =>
+    `SELECT to_char(created, $1) FROM s GROUP BY 1 HAVING EXISTS (SELECT 1 FROM x, y WHERE to_char(created, ${copy}) IS NOT NULL)`;
+
+  await expect(bindParams(executor).replaceParameters(sql('$2'))).resolves.not.toContain('$');
+
+  expect(executor.parameterTypes.mock.calls.map(([text]) => text)).toStrictEqual([sql('$2'), sql('$1')]);
+});
+
+test('expressions of one shape that need different types both get theirs', async () => {
+  // `count($n)` has no type, and the two `round` calls are refused under one number.
+  const executor = refusingExecutor(/count\(\$|(?<number>\$\d+)\).*\k<number>\)/u);
+
+  await expect(
+    bindParams(executor).replaceParameters('SELECT round(a.t.x, $1), count($2) FROM a.t, b.t GROUP BY round(b.t.x, $3)')
+  ).resolves.toBe(
+    `SELECT round(a.t.x, '1'::"pg_catalog"."int4"), count('44') FROM a.t, b.t GROUP BY round(b.t.x, '1'::"pg_catalog"."int4")`
+  );
+});
+
+test('a refused statement whose possible copies are its sure ones is not asked about them again', async () => {
+  const executor = refusingExecutor(/./u);
+
+  await bindParams(executor).replaceParameters('SELECT to_char(a, $1), lower($2) FROM t GROUP BY to_char(a, $3)');
+
+  expect(executor.parameterTypes.mock.calls.map(([text]) => text)).toStrictEqual([
+    'SELECT to_char(a, $1), lower($2) FROM t GROUP BY to_char(a, $1)',
+    'SELECT to_char(a, NULL), lower(NULL) FROM t GROUP BY to_char(a, NULL)',
+  ]);
+});
+
 /** A query over `s` that selects and groups by `calls` of `round(n, $i)` inside `levels` subqueries over `u`. */
 function nestedCopies(levels: number, calls: number): { readonly written: string; readonly linked: string } {
   let expression = `ARRAY[${Array.from<string>({ length: calls }).fill('round(n, ?)').join(', ')}]`;
@@ -311,6 +349,17 @@ test('a CTE with 12000 outputs that 8000 subqueries read is bound instead of blo
       { s: ['n'] }
     )
   ).resolves.toBe(sql(() => 1));
+});
+
+test('8000 possible copies that Postgres first refuses are bound instead of blocking the server', async () => {
+  const reads = Array.from({ length: 8000 }, (_, index) => `(SELECT round(n, $${index + 1}) FROM x, y)`);
+  const sql = `SELECT ${reads.join(', ')} FROM s GROUP BY round(n, $8001)`;
+  const executor = refusingExecutor(/\$2/u);
+
+  await expect(bindParams(executor).replaceParameters(sql)).resolves.toBe(
+    sql.replaceAll(/\$\d+/gu, `'1'::"pg_catalog"."int4"`)
+  );
+  expect(executor.parameterTypes).toHaveBeenCalledTimes(2);
 });
 
 test('a GROUP BY item that is only a parameter links no parameters', async () => {
@@ -357,6 +406,148 @@ test.each([
     );
   }
 );
+
+/**
+ * An executor whose Postgres refuses a statement at the leftmost match of `refused`, and infers int4 for the parameters
+ * of any other. The refusal says where that is unless `placed` is false.
+ */
+function placingExecutor(refused: readonly RegExp[], { placed = true } = {}) {
+  return catalogExecutor({}, () => [statsRow('int4')], {
+    parameterTypes: (text) => {
+      let parameters: number[] = [];
+      return inferParameterTypes(
+        {
+          transaction: (body) =>
+            body({
+              executeResultSet: (sql) => {
+                const places = refused.flatMap((pattern) => pattern.exec(sql)?.index ?? []);
+                if (places.length > 0) {
+                  const error = databaseError('operator is not unique', '42725');
+                  if (placed) {
+                    const before = sql.slice(0, Math.min(...places)).match(/[^]/gu) ?? [];
+                    error.position = String(before.length + 1);
+                  }
+                  return Promise.reject(error);
+                }
+                if (sql.startsWith('PREPARE')) {
+                  parameters = [...new Set(sql.match(/\$\d+/gu))].map(() => 1);
+                }
+                return Promise.resolve({ columns: [], rows: [{ parameter_types: parameters }] });
+              },
+              executeTable: () => Promise.reject(new Error('not used')),
+            }),
+        },
+        text,
+        {}
+      );
+    },
+  });
+}
+
+/** A number takes no interval, a date no NULL and no untyped parameter, an interval no number; `count` types nothing. */
+const ADDEND_REFUSALS = [
+  /(?<=max\(n\) )\+ '1 day'/u,
+  /(?<=max\(day\) )\+ (?:NULL|\$)/u,
+  /(?<=age\(max\(created\)\) )\+ '?44/u,
+  /count\(\$/u,
+];
+
+const MIXED_ADDENDS = `max(n) + $1 > 0 AND max(day) + $2 > '2020-01-01' AND age(max(created)) + $3 > '1 day'::interval AND count($4) > 0`;
+
+test.each([
+  ['', ''],
+  [' after multi-byte text', "'žluťoučký 🐎' <> '' AND "],
+])('each addend gets a stand-in of its own, so the others get their types%s', async (_where, head) => {
+  const executor = placingExecutor(ADDEND_REFUSALS);
+
+  await expect(
+    bindParams(executor).replaceParameters(`SELECT count(*) FROM t HAVING ${head}${MIXED_ADDENDS}`)
+  ).resolves.toBe(
+    `SELECT count(*) FROM t HAVING ${head}max(n) + '1'::"pg_catalog"."int4" > 0 AND max(day) + 44 > '2020-01-01' AND age(max(created)) + '1'::"pg_catalog"."int4" > '1 day'::interval AND count('44') > 0`
+  );
+});
+
+test.each([
+  ['after', "current_date - $1 > '2020-01-01'", "current_date - 44 > '2020-01-01'"],
+  ['before', "'2020-01-01' < current_date - $1", "'2020-01-01' < current_date - 44"],
+])('a refusal placed at a literal %s the addend moves that addend', async (_where, condition, bound) => {
+  const executor = placingExecutor([
+    /'2020-01-01'(?= < current_date - (?:NULL|\$))/u,
+    /(?<=current_date - (?:NULL|\$\d) > )'2020-01-01'/u,
+    ...ADDEND_REFUSALS,
+  ]);
+
+  await expect(
+    bindParams(executor).replaceParameters(
+      `SELECT count(*) FROM t HAVING ${condition} AND max(n) + $2 > 0 AND age(max(created)) + $3 > '1 day'::interval`
+    )
+  ).resolves.toBe(
+    `SELECT count(*) FROM t HAVING ${bound} AND max(n) + '1'::"pg_catalog"."int4" > 0 AND age(max(created)) + '1'::"pg_catalog"."int4" > '1 day'::interval`
+  );
+});
+
+test('the possible copies of an addend take its stand-in together', async () => {
+  // Refused at the NULL, and without a place when the two copies differ.
+  const executor = placingExecutor([/(?<=created )\+ NULL/u, /count\(\$/u, /created \+ \$/u]);
+  const differing = /^(?=.*created \+ 44)(?=.*created \+ NULL)/u;
+  const sql =
+    'SELECT created + $1 FROM s GROUP BY 1 HAVING EXISTS (SELECT 1 FROM x, y WHERE created + $2 IS NOT NULL) AND count($3) > 0';
+  const ask = executor.parameterTypes.getMockImplementation();
+  executor.parameterTypes.mockImplementation(async (text, options) => {
+    if (differing.test(text)) {
+      throw databaseError('column "s.created" must appear in the GROUP BY clause', '42803');
+    }
+    return (await ask?.(text, options)) ?? [];
+  });
+
+  await bindParams(executor).replaceParameters(sql);
+
+  expect(executor.parameterTypes.mock.calls.map(([text]) => text)).toContain(
+    sql.replace('$1', '44').replace('$2', '44').replace('$3', '$1')
+  );
+});
+
+test('a lock timeout that Postgres places at a table fails the binding at once', async () => {
+  const failure = databaseError('canceling statement due to lock timeout', '55P03');
+  failure.position = '60';
+  const executor = catalogExecutor({}, () => [], {
+    parameterTypes: (text) =>
+      inferParameterTypes(
+        {
+          transaction: (body) =>
+            body({
+              executeResultSet: () => Promise.reject(failure),
+              executeTable: () => Promise.reject(new Error('not used')),
+            }),
+        },
+        text,
+        {}
+      ),
+  });
+
+  await expect(bindParams(executor).replaceParameters('SELECT lower($1), upper($2) FROM t')).rejects.toBe(failure);
+  expect(executor.parameterTypes).toHaveBeenCalledOnce();
+});
+
+test('a refusal without a position leaves the addends to the stand-ins for all of them', async () => {
+  const executor = placingExecutor(ADDEND_REFUSALS, { placed: false });
+
+  await bindParams(executor).replaceParameters(`SELECT count(*) FROM t HAVING ${MIXED_ADDENDS}`);
+
+  // All the parameters, then NULL, the values and intervals as stand-ins.
+  expect(executor.parameterTypes).toHaveBeenCalledTimes(4);
+});
+
+test('choosing a stand-in for each of many addends stops at 20 attempts', async () => {
+  const executor = placingExecutor([/(?<=max\(day\) )\+ (?:NULL|\$|'1 day')/u, /(?<=max\(n\) )\+ '/u]);
+  const addends = Array.from({ length: 30 }, (_, index) => `max(day) + $${index + 1} > '2020-01-01'`);
+
+  await bindParams(executor).replaceParameters(
+    `SELECT count(*) FROM t HAVING ${addends.join(' AND ')} AND max(n) + $31 > 0`
+  );
+
+  expect(executor.parameterTypes).toHaveBeenCalledTimes(20);
+});
 
 test('a statement refused with no parameters left is not asked about again', async () => {
   const executor = refusingExecutor(/./u);

@@ -1,6 +1,7 @@
 import { afterAll, beforeAll, expect, test } from 'vitest';
 
 import { errorMessage } from '../../src/errors.ts';
+import { DatabaseTuningAdvisor } from '../../src/index/dta-calc.ts';
 import type { SqlExecutor } from '../../src/sql/safe-sql.ts';
 import { queryRows } from '../../src/sql/safe-sql.ts';
 import { SqlDriver } from '../../src/sql/sql-driver.ts';
@@ -75,8 +76,8 @@ interface Position {
 /** A guessed number as bound, bare or quoted and without a cast; `44` inside a column's value does not count. */
 const GUESSED_NUMBER = /(?<![\d{-])'?44'?(?![\d}:'-])/u;
 
-/** Postgres cannot type the parameter added to `max(day)`, so this is the one guess a mixed position may hold. */
-const DAY_ADDEND_GUESS = /max\(day\) \+ '?44'?/u;
+/** Postgres cannot type a parameter beside a date, so these are the only guesses a mixed position may hold. */
+const DAY_ADDEND_GUESS = /(?:max\(day\)|current_date) [+-] '?44'?|'?44'? \+ max\(day\)/gu;
 
 /** Conditions with a parameter that Postgres cannot type by itself; `?` marks a parameter. */
 const UNTYPEABLE: readonly string[] = [
@@ -107,20 +108,24 @@ const ADDENDS: readonly string[] = [
   '? + ? > 0',
   '? - ? > 0',
   "max(day) + ? > '2020-01-01'",
+  "? + max(day) > '2020-01-01'",
+  "max(day) - ? > '2020-01-01'",
+  // Postgres refuses a NULL here at the literal, not at the operator.
+  "current_date - ? > '2020-01-01'",
+  'count(*) + ? > 0',
   INTERVAL_ADDEND,
   `count(*) > (SELECT count(*) FROM (SELECT count(*) OVER (ORDER BY age(created) RANGE BETWEEN ? PRECEDING AND CURRENT ROW)
     FROM bind_shapes) AS totals)`,
 ];
 
-/** Pairs and triples of `ADDENDS`, without those that hold both pairs of parameters, which take the same stand-ins. */
+/** Groups of two to four of `ADDENDS`, without those that hold both pairs of parameters, which take the same stand-ins. */
 function addendGroups(): string[][] {
   const groups = ADDENDS.reduce<string[][]>(
     (subsets, addend) => subsets.flatMap((subset) => [subset, [...subset, addend]]),
     [[]]
   );
   return groups.filter(
-    (group) =>
-      (group.length === 2 || group.length === 3) && !(group.includes('? + ? > 0') && group.includes('? - ? > 0'))
+    (group) => group.length >= 2 && group.length <= 4 && !(group.includes('? + ? > 0') && group.includes('? - ? > 0'))
   );
 }
 
@@ -141,8 +146,9 @@ function beside(part: string, companion: string): Position {
 
 function mixedPositions(): Position[] {
   const single = UNTYPEABLE.flatMap((part) => TYPEABLE.map((companion) => beside(part, companion)));
-  const addends = addendGroups().flatMap((group) =>
-    TYPEABLE.map((companion) => ({
+  const addends = addendGroups().flatMap((group, index) =>
+    // Every pair stands beside every companion. The many larger groups take one each, in turn, to keep the test short.
+    (group.length === 2 ? TYPEABLE : TYPEABLE.slice(index % TYPEABLE.length).slice(0, 1)).map((companion) => ({
       ...beside(group.join(' AND '), companion),
       unguessed: true,
     }))
@@ -235,6 +241,43 @@ const DISTINCT_AGGREGATES: readonly string[] = [
   'array_agg(DISTINCT age(created) + ? ORDER BY age(created) + ?)',
 ];
 
+/** FROM items of a subquery that leave it unclear whether a column of the copy is an outer one. */
+const UNCLEAR_ITEMS: readonly string[] = [
+  '(SELECT * FROM bind_types) AS d',
+  'generate_series(1, 2)',
+  'bind_types AS b(x)',
+  '(SELECT CASE WHEN true THEN 1 END) AS d',
+];
+
+/**
+ * A copy of an outer expression in a subquery that reads `item`, which shares its number only if Postgres is asked
+ * whether it can.
+ */
+function unclearCopy(first: string, item: string, copy = first): string {
+  return `SELECT count(*) FROM bind_shapes AS s GROUP BY ${first} HAVING EXISTS (SELECT 1 FROM ${item} WHERE ${copy} IS NOT NULL)`;
+}
+
+function unclearCopies(): string[] {
+  return [
+    ...REPEATED.flatMap((spelled) => [
+      ...UNCLEAR_ITEMS.map((item) => unclearCopy(spelled('', ''), item)),
+      unclearCopy(spelled('', ''), '(bind_shapes AS s JOIN bind_types ON true) AS j', spelled('', 's.')),
+    ]),
+    unclearCopy('length(s::text) + ?', 'bind_types'),
+  ];
+}
+
+/** The same over recursive CTEs with SEARCH and CYCLE, clauses that restricted mode refuses. */
+function recursiveCopies(): Position[] {
+  const rows = 'WITH RECURSIVE r AS (SELECT 1 AS x UNION ALL SELECT x + 1 FROM r WHERE x < 2)';
+  return ['SEARCH DEPTH FIRST BY x SET ordering', 'CYCLE x SET looped USING path'].flatMap((clause) =>
+    REPEATED.map((spelled) => {
+      const query = `${rows} ${clause} ${unclearCopy(spelled('', ''), 'r')}`;
+      return { label: query, query: numbered(query), inferred: true };
+    })
+  );
+}
+
 function repeatedPositions(major: number): Position[] {
   const typeable = [
     ...spelledCopies().flatMap((copies) => [
@@ -242,6 +285,7 @@ function repeatedPositions(major: number): Position[] {
       ...(major >= 19 ? subqueryCopies(copies) : []),
     ]),
     ...(major >= 19 ? [`SELECT (SELECT ${NESTED_COPY}) FROM bind_shapes GROUP BY ${NESTED_COPY}`] : []),
+    ...(major >= 19 ? unclearCopies() : []),
     ...DISTINCT_AGGREGATES.map((aggregate) => `SELECT ${aggregate} FROM bind_shapes`),
   ];
   const mixed = spelledCopies().flatMap((copies) =>
@@ -272,9 +316,9 @@ function readPositions(major: number): Position[] {
   return [...subqueries, ...shapes, ...mixedPositions(), ...repeatedPositions(major)];
 }
 
-/** Functions off the allowlist and writes, which restricted mode refuses. */
-function unrestrictedPositions(): Position[] {
-  return TYPES.flatMap(([name]) => [
+/** Functions off the allowlist, writes and CTE clauses, which restricted mode refuses. */
+function unrestrictedPositions(major: number): Position[] {
+  const writes = TYPES.flatMap(([name]) => [
     { label: `${name} function argument`, query: `SELECT f_${name}($1)` },
     { label: `${name} insert`, query: `INSERT INTO bind_types (c_${name}) VALUES ($1)` },
     { label: `${name} update`, query: `UPDATE bind_types SET c_${name} = $1` },
@@ -282,6 +326,7 @@ function unrestrictedPositions(): Position[] {
       ? []
       : [{ label: `${name} delete`, query: `DELETE FROM bind_types WHERE c_${name} = $1` }]),
   ]);
+  return [...writes, ...(major >= 19 ? recursiveCopies() : [])];
 }
 
 /** A write to `bind_target`, over the text that declares the target and the name the target then has. */
@@ -424,7 +469,7 @@ async function explainFailures(mode: string, driver: SqlExecutor, positions: rea
       // Two copies with guessed values pass EXPLAIN, because the guesses are equal.
       if (
         (inferred && bound.split('::"pg_catalog".').length !== query.split('$').length) ||
-        (unguessed && GUESSED_NUMBER.test(bound.replace(DAY_ADDEND_GUESS, '')))
+        (unguessed && GUESSED_NUMBER.test(bound.replaceAll(DAY_ADDEND_GUESS, '')))
       ) {
         failures.push(`${mode} ${label}: guessed a value in ${bound}`);
       }
@@ -457,6 +502,7 @@ describeWithPostgres('binding parameters', ({ connectionString, major }) => {
 
   beforeAll(async () => {
     sqlDriver = new SqlDriver({ engineUrl: connectionString() });
+    await queryRows(sqlDriver, 'CREATE EXTENSION IF NOT EXISTS hypopg');
     await queryRows(
       sqlDriver,
       `${DROP};
@@ -481,7 +527,7 @@ describeWithPostgres('binding parameters', ({ connectionString, major }) => {
 
   test('EXPLAIN accepts the bound query for every type and position, unrestricted and restricted', async () => {
     const failures = [
-      ...(await explainFailures('unrestricted', sqlDriver, [...readPositions(major), ...unrestrictedPositions()])),
+      ...(await explainFailures('unrestricted', sqlDriver, [...readPositions(major), ...unrestrictedPositions(major)])),
       ...(await explainFailures('restricted', restrictedDriver(sqlDriver), readPositions(major))),
     ];
 
@@ -529,5 +575,207 @@ describeWithPostgres('binding parameters', ({ connectionString, major }) => {
     ];
 
     expect(failures).toEqual([]);
+  });
+
+  test('recommends an index for bound parameters of several column types, unrestricted and restricted', async () => {
+    await queryRows(
+      sqlDriver,
+      `DROP MATERIALIZED VIEW IF EXISTS dta_bind_view;
+       DROP TABLE IF EXISTS dta_bind;
+       DROP TABLE IF EXISTS dta_bind_notes;
+       DROP TYPE IF EXISTS dta_mood;
+       CREATE TYPE dta_mood AS ENUM ('happy', 'sad', 'calm');
+       CREATE TABLE dta_bind (
+         id serial, int_col integer, uuid_col uuid, enum_col dta_mood, note text,
+         created timestamp, day date, span interval, doc jsonb, int_array integer[], moods dta_mood[], ip inet
+       );
+       INSERT INTO dta_bind (int_col, uuid_col, enum_col, note, created, day, span, doc, int_array, moods, ip)
+         SELECT i % 1000, gen_random_uuid(), (ARRAY['happy', 'sad', 'calm'])[1 + i % 3]::dta_mood, 'note ' || i,
+           timestamp '2024-01-01' + i * interval '1 minute', date '2024-01-01' + i % 365, i * interval '1 second', jsonb_build_object('n', i), ARRAY[i % 10], ARRAY['calm']::dta_mood[],
+           '10.0.0.0'::inet + i
+         FROM generate_series(1, 10000) AS i;
+       CREATE TABLE dta_bind_notes (id serial, text_col text, uuid_col uuid) WITH (autovacuum_enabled = false);
+       INSERT INTO dta_bind_notes (text_col, uuid_col)
+         SELECT 'text ' || i, gen_random_uuid() FROM generate_series(1, 1000) AS i;
+       CREATE MATERIALIZED VIEW dta_bind_view AS SELECT id, uuid_col FROM dta_bind;
+       ANALYZE dta_bind`
+    );
+    try {
+      const workload = [
+        'SELECT note FROM dta_bind WHERE int_col IN ($1, $2)',
+        'SELECT note FROM dta_bind WHERE uuid_col = $1',
+        'SELECT note FROM dta_bind WHERE enum_col = $1',
+        'SELECT note FROM dta_bind WHERE enum_col = ANY($1)',
+        'SELECT note FROM dta_bind WHERE int_col = ANY($1)',
+        'SELECT note FROM dta_bind WHERE int_col = ANY(ARRAY[$1, $2])',
+      ];
+      const queries = [
+        ...workload,
+        'SELECT id FROM dta_bind_notes WHERE text_col = $1',
+        'SELECT id FROM dta_bind_notes WHERE uuid_col = $1',
+        'SELECT id FROM dta_bind_view WHERE uuid_col = $1',
+        'SELECT note FROM dta_bind WHERE $1 IN (SELECT int_col FROM dta_bind)',
+        'SELECT sum(CASE WHEN int_col = $1 THEN $2 ELSE $3 END) FROM dta_bind',
+        'SELECT s.created FROM (SELECT created FROM dta_bind) AS s WHERE s.created = $1',
+        "SELECT note FROM dta_bind WHERE span * $1 > interval '1 day'",
+        'SELECT note FROM dta_bind WHERE doc @> $1',
+        'SELECT b.note FROM dta_bind AS b LEFT JOIN LATERAL (SELECT n.id FROM dta_bind_notes AS n WHERE n.id = b.id) AS x ON $1',
+        'SELECT note FROM dta_bind WHERE int_array @> ARRAY[$1]',
+        'SELECT note FROM dta_bind WHERE moods @> ARRAY[$1]',
+        'SELECT note FROM dta_bind WHERE created::date = $1',
+        'SELECT note FROM dta_bind WHERE created >= $1 AND created < $1 + interval $2',
+        'SELECT note FROM dta_bind WHERE created > now() - $1',
+        'SELECT note FROM dta_bind WHERE $1 - created < interval $2',
+        'SELECT note FROM dta_bind WHERE now() - created > $1::interval',
+        "SELECT note FROM dta_bind WHERE $1 - now() < interval '1 day'",
+        'SELECT avg(int_col) OVER (ORDER BY created ROWS BETWEEN $1 PRECEDING AND CURRENT ROW) FROM dta_bind',
+        'SELECT note FROM dta_bind WHERE int_array = ARRAY[$1, $2]',
+        'SELECT note FROM dta_bind WHERE GREATEST(int_col - $1, $2) > 0',
+        'SELECT note FROM dta_bind WHERE int_col IN (VALUES ($1))',
+        'SELECT note FROM dta_bind WHERE created > now() - make_interval(days => $1)',
+        'SELECT note FROM dta_bind WHERE int_array[$1] = 1',
+        'SELECT note FROM dta_bind WHERE (int_col & $1) = 0',
+        'SELECT note FROM dta_bind WHERE created <@ $1::tsrange',
+        'SELECT note FROM dta_bind WHERE created BETWEEN timestamp $1 AND timestamp $2',
+        'SELECT note FROM dta_bind WHERE int_col IN (SELECT id FROM dta_bind_notes UNION SELECT $1)',
+        'SELECT int_col FROM dta_bind GROUP BY int_col HAVING max(created) > $1',
+        "SELECT note FROM dta_bind WHERE date_trunc('day', created) = $1",
+        'SELECT count(*) OVER (ORDER BY day RANGE BETWEEN $1 PRECEDING AND CURRENT ROW) FROM dta_bind',
+        'SELECT count(*) OVER (ORDER BY created::date RANGE BETWEEN $1 PRECEDING AND CURRENT ROW) FROM dta_bind',
+        'SELECT note FROM dta_bind WHERE created <@ tsrange $1',
+        'SELECT id FROM dta_bind WHERE note = greatest($1, $2)',
+        'SELECT id FROM dta_bind WHERE note = CASE WHEN int_col = $1 THEN $2 ELSE $3 END',
+        'SELECT note FROM dta_bind WHERE created AT TIME ZONE $1 > $2',
+        'SELECT note FROM dta_bind WHERE coalesce(created, now()) > $1',
+        "SELECT note FROM dta_bind WHERE created + interval '1 day' > $1",
+        'SELECT id FROM dta_bind WHERE note = $1::int::text',
+        'SELECT 1 FROM (SELECT count(*) AS type_count FROM dta_bind GROUP BY int_col) s WHERE type_count > $1',
+        "SELECT 1 FROM (SELECT created + interval '1 day' AS due_date FROM dta_bind) s WHERE due_date BETWEEN $1 AND $2",
+        'SELECT count(*) OVER (ORDER BY int_col RANGE $1 PRECEDING) FROM dta_bind',
+        'SELECT 1 FROM (SELECT max(created) AS last_seen FROM dta_bind GROUP BY int_col) s WHERE last_seen < $1',
+        'WITH d AS (SELECT date_trunc($1, created) AS bucket FROM dta_bind GROUP BY 1) SELECT 1 FROM d WHERE bucket >= $2',
+        'SELECT note FROM dta_bind WHERE created >= date_trunc($1, now())',
+        'SELECT note FROM dta_bind WHERE date_part($1, created) = $2',
+        'SELECT id FROM dta_bind WHERE note = $1 COLLATE "C"',
+        'SELECT note FROM dta_bind WHERE int_col = ANY($1::bigint[])',
+        'SELECT note FROM dta_bind WHERE int_col = ANY(ARRAY[$1, $2]::bigint[])',
+        'SELECT note FROM dta_bind WHERE created AT TIME ZONE $1 > now()',
+        "SELECT note FROM dta_bind WHERE created - $1 < interval '1 day'",
+        'SELECT note FROM dta_bind WHERE created <@ $1',
+        'SELECT note FROM dta_bind WHERE ip << $1',
+        'SELECT note FROM dta_bind WHERE ip <<= $1',
+        'SELECT note FROM dta_bind WHERE (note IS NULL) = $1',
+        'SELECT note FROM dta_bind WHERE note::varchar = $1',
+        'SELECT note FROM dta_bind WHERE nullif(created, now()::timestamp) > $1',
+        'SELECT note FROM dta_bind WHERE $1 = ANY(moods)',
+        'SELECT j.note FROM (dta_bind JOIN dta_bind_notes ON true) AS j WHERE j.int_col = $1',
+        'SELECT note FROM dta_bind WHERE public.dta_bind.int_col = $1',
+        'SELECT x.id FROM dta_bind JOIN dta_bind_notes USING (id) AS x WHERE x.id = $1',
+      ];
+
+      for (const driver of [sqlDriver, restrictedDriver(sqlDriver)]) {
+        const bind = bindParams(driver);
+        for (const query of queries) {
+          const bound = await bind.replaceParameters(query);
+          // oxlint-disable-next-line vitest/valid-expect -- the message names the failing query
+          await expect(queryRows(driver, `EXPLAIN ${bound}`), query).resolves.not.toHaveLength(0);
+        }
+
+        await queryRows(sqlDriver, 'SELECT hypopg_reset()');
+        const dta = new DatabaseTuningAdvisor(driver, { budgetMb: 100, maxRuntimeSeconds: 120, maxIndexWidth: 3 });
+        const session = await dta.analyzeWorkload({ queryList: workload, minCalls: 1, minAvgTimeMs: 0 });
+
+        expect(session.recommendations.map((rec) => [rec.index.table, rec.index.columns[0]])).toContainEqual([
+          'dta_bind',
+          'int_col',
+        ]);
+      }
+    } finally {
+      await queryRows(
+        sqlDriver,
+        `DROP MATERIALIZED VIEW IF EXISTS dta_bind_view;
+         DROP TABLE IF EXISTS dta_bind;
+         DROP TABLE IF EXISTS dta_bind_notes;
+         DROP TYPE IF EXISTS dta_mood`
+      );
+    }
+  });
+
+  test('binds a value Postgres accepts for a never-analyzed column of each type, unrestricted and restricted', async () => {
+    const types = [
+      'uuid json jsonb tsquery inet cidr money bytea oid macaddr macaddr8 bit varbit',
+      'int4range int8range numrange daterange tsrange tstzrange',
+      'int4multirange int8multirange nummultirange datemultirange tsmultirange tstzmultirange',
+    ].flatMap((line) => line.split(' '));
+    await queryRows(
+      sqlDriver,
+      `DROP TABLE IF EXISTS dta_types;
+       CREATE TABLE dta_types (${types.map((type) => `c_${type} ${type}`).join(', ')}) WITH (autovacuum_enabled = false)`
+    );
+    try {
+      const failures: string[] = [];
+      for (const driver of [sqlDriver, restrictedDriver(sqlDriver)]) {
+        const bind = bindParams(driver);
+        for (const type of types) {
+          // json has no `=` operator, so its text is compared.
+          const column = type === 'json' ? 'c_json::text' : `c_${type}`;
+          try {
+            const bound = await bind.replaceParameters(`SELECT 1 FROM dta_types WHERE ${column} = $1`);
+            await queryRows(driver, `EXPLAIN ${bound}`);
+          } catch (error) {
+            failures.push(`${type}: ${errorMessage(error)}`);
+          }
+        }
+      }
+
+      expect(failures).toEqual([]);
+    } finally {
+      await queryRows(sqlDriver, 'DROP TABLE IF EXISTS dta_types');
+    }
+  });
+
+  test('binds values of the table with the cast of the base type, unrestricted and restricted', async () => {
+    await queryRows(
+      sqlDriver,
+      `DROP TABLE IF EXISTS dta_values;
+       DROP DOMAIN IF EXISTS dta_quantity;
+       DROP DOMAIN IF EXISTS dta_amount;
+       DROP TYPE IF EXISTS dta_color;
+       CREATE DOMAIN dta_amount AS integer CHECK (VALUE >= 0);
+       CREATE DOMAIN dta_quantity AS dta_amount;
+       CREATE TYPE dta_color AS ENUM ('red', 'green', 'blue');
+       CREATE TABLE dta_values (uuid_col uuid UNIQUE, quantity dta_quantity, color dta_color);
+       INSERT INTO dta_values
+         SELECT gen_random_uuid(), i % 5, (ARRAY['red', 'green', 'blue'])[1 + i % 3]::dta_color
+         FROM generate_series(1, 1000) AS i;
+       ANALYZE dta_values`
+    );
+    try {
+      const columns = [
+        ['uuid_col', '::"pg_catalog"."uuid"'],
+        ['quantity', '::"pg_catalog"."int4"'],
+        ['color', ''],
+      ] as const;
+      for (const driver of [sqlDriver, restrictedDriver(sqlDriver)]) {
+        const bind = bindParams(driver);
+        for (const [column, cast] of columns) {
+          const prefix = `SELECT 1 FROM dta_values WHERE ${column} = `;
+          const bound = await bind.replaceParameters(`${prefix}$1`);
+          const value = bound.slice(prefix.length);
+
+          expect(value.endsWith(`'${cast}`)).toBe(true);
+          await expect(queryRows(sqlDriver, `${bound} LIMIT 1`)).resolves.toHaveLength(1);
+          await expect(queryRows(driver, `EXPLAIN ${bound}`)).resolves.not.toHaveLength(0);
+        }
+      }
+    } finally {
+      await queryRows(
+        sqlDriver,
+        `DROP TABLE IF EXISTS dta_values;
+         DROP DOMAIN IF EXISTS dta_quantity;
+         DROP DOMAIN IF EXISTS dta_amount;
+         DROP TYPE IF EXISTS dta_color`
+      );
+    }
   });
 });

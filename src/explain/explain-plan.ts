@@ -1,16 +1,22 @@
 import type { PlanNode } from '../artifacts.ts';
-import { ErrorResult, ExplainPlanArtifact, HypotheticalPlanComparison, RewrittenPlans } from '../artifacts.ts';
+import {
+  ErrorResult,
+  ExplainPlanArtifact,
+  HypotheticalPlanComparison,
+  ReplacedPlan,
+  RewrittenPlans,
+} from '../artifacts.ts';
 import { errorMessage } from '../errors.ts';
 import { SqlBindParams } from '../sql/bind-params.ts';
-import { CatalogColumns, writtenTableName } from '../sql/catalog-columns.ts';
+import { CatalogColumns } from '../sql/catalog-columns.ts';
 import * as cell from '../sql/cells.ts';
 import { getPostgresVersion } from '../sql/extension-utils.ts';
 import type { IndexDefinition } from '../sql/index-definition.ts';
 import { requireOneStatement } from '../sql/one-statement.ts';
-import { AstNode, parseSql } from '../sql/pg-ast.ts';
 import type { SqlExecutor } from '../sql/safe-sql.ts';
 import { SafeSqlDriver, queryRows } from '../sql/safe-sql.ts';
 import type { Row } from '../sql/sql-driver.ts';
+import { replacedParts } from './replacing-rules.ts';
 
 const BIND_VARIABLE_PATTERN = /\$\d+/u;
 const LIKE_PATTERN = /\bLIKE\b/iu;
@@ -37,28 +43,6 @@ function queryPlan(rows: readonly Row[]): unknown {
   const [row] = rows;
   return row ? parsePlanColumn(cell.value(row, 'QUERY PLAN')) : undefined;
 }
-
-/** `pg_rewrite.ev_type` of the writes a rule can replace. Postgres refuses MERGE on a table with rules. */
-const RULE_EVENTS: ReadonlyMap<string, string> = new Map([
-  ['UpdateStmt', '2'],
-  ['InsertStmt', '3'],
-  ['DeleteStmt', '4'],
-]);
-
-/**
- * The rules that replace every statement of an event on a table. With a condition (`ev_qual` other than `<>`), Postgres
- * keeps the original statement for the other rows. `ev_enabled` is `D` for a disabled rule and `R` for one that fires
- * only on a replica.
- */
-const REPLACING_RULES_QUERY = `
-  SELECT r.rulename
-  FROM pg_catalog.pg_rewrite r
-  WHERE r.ev_class = {}::pg_catalog.regclass
-    AND r.ev_type = {}
-    AND r.is_instead
-    AND r.ev_enabled IN ('O', 'A')
-    AND r.ev_qual::pg_catalog.text = '<>'
-`;
 
 /** EXPLAIN (GENERIC_PLAN) needs PostgreSQL 16. */
 const GENERIC_PLAN_MIN_VERSION = 16;
@@ -124,6 +108,10 @@ function compare(current: Explained, hypothetical: Explained): Compared | null {
   return new RewrittenPlans(statements);
 }
 
+function executionError(error: unknown): ErrorResult {
+  return new ErrorResult(`Error executing explain plan: ${errorMessage(error)}`, { cause: error });
+}
+
 /** Tool for generating and analyzing PostgreSQL explain plans. */
 export class ExplainPlanTool {
   readonly sqlDriver: SqlExecutor;
@@ -154,13 +142,14 @@ export class ExplainPlanTool {
   }
 
   /** Generate an EXPLAIN plan for a SQL query. */
-  async explain(sqlQuery: string, doAnalyze = false): Promise<Explained | ErrorResult> {
+  async explain(sqlQuery: string, doAnalyze = false): Promise<Explained | ReplacedPlan | ErrorResult> {
     const { query, useGenericPlan } = await this.replaceQueryParametersIfNeeded(sqlQuery);
-    return await this.runExplainQuery(query, { analyze: doAnalyze, genericPlan: useGenericPlan });
+    const result = await this.runExplainQuery(query, { analyze: doAnalyze, genericPlan: useGenericPlan });
+    return result instanceof ErrorResult ? result : await this.noteReplacedParts(query, result);
   }
 
   /** Generate an EXPLAIN ANALYZE plan for a SQL query. */
-  explainAnalyze(sqlQuery: string): Promise<Explained | ErrorResult> {
+  explainAnalyze(sqlQuery: string): Promise<Explained | ReplacedPlan | ErrorResult> {
     return this.explain(sqlQuery, true);
   }
 
@@ -168,7 +157,7 @@ export class ExplainPlanTool {
   async explainWithHypotheticalIndexes(
     sqlQuery: string,
     hypotheticalIndexes: readonly IndexDefinition[]
-  ): Promise<Compared | ErrorResult> {
+  ): Promise<Compared | ReplacedPlan | ErrorResult> {
     // Replaced once: sampled parameter values can differ between runs, and both plans must see the same query.
     const { query, useGenericPlan } = await this.replaceQueryParametersIfNeeded(sqlQuery);
 
@@ -180,10 +169,13 @@ export class ExplainPlanTool {
     if (hypothetical instanceof ErrorResult) {
       return new ErrorResult(`Plan with hypothetical indexes: ${hypothetical.value}`, { cause: hypothetical.cause });
     }
-    return (
-      compare(current, hypothetical) ??
-      new ErrorResult('The rules of the table changed between the two plans, so they cannot be compared; try again')
-    );
+    const compared = compare(current, hypothetical);
+    if (compared === null) {
+      return new ErrorResult(
+        'The rules of the table changed between the two plans, so they cannot be compared; try again'
+      );
+    }
+    return await this.noteReplacedParts(query, compared);
   }
 
   /** Check if a query contains bind variables ($1, $2, etc). */
@@ -203,7 +195,23 @@ export class ExplainPlanTool {
       if (error instanceof UnreadablePlanError) {
         return new ErrorResult(error.message);
       }
-      return new ErrorResult(`Error executing explain plan: ${errorMessage(error)}`, { cause: error });
+      return executionError(error);
+    }
+  }
+
+  /** Says which parts of the statement rules replace, when it has one plan. */
+  private async noteReplacedParts<T extends Explained | Compared>(
+    query: string,
+    result: T
+  ): Promise<T | ReplacedPlan | ErrorResult> {
+    if (!(result instanceof ExplainPlanArtifact || result instanceof HypotheticalPlanComparison)) {
+      return result;
+    }
+    try {
+      const parts = await replacedParts(this.sqlDriver, query);
+      return parts.length > 0 ? new ReplacedPlan(result, parts) : result;
+    } catch (error) {
+      return executionError(error);
     }
   }
 
@@ -237,26 +245,7 @@ export class ExplainPlanTool {
     if (typeof plan === 'string') {
       throw new UnreadablePlanError(`EXPLAIN gives no plan for this statement, only its name: ${plan}`);
     }
-    const artifact = this.readPlan(plan);
-    return (await this.isReplacedByRule(query)) ? new RewrittenPlans([artifact]) : artifact;
-  }
-
-  /**
-   * Whether a rule on the table or view that `query` writes replaces it, so its one plan is that of another statement.
-   * Only for a query EXPLAIN accepted: the `regclass` cast raises for a table the role cannot reach.
-   */
-  private async isReplacedByRule(query: string): Promise<boolean> {
-    const { stmts } = await parseSql(query);
-    const stmt = AstNode.from(stmts[0]?.stmt);
-    const event = stmt && RULE_EVENTS.get(stmt.type);
-    const target = stmt?.node('relation');
-    const relname = target?.string('relname');
-    if (event === undefined || relname === undefined) {
-      return false;
-    }
-    const table = writtenTableName(target?.string('schemaname'), relname);
-    const rules = await SafeSqlDriver.executeParamQuery(this.sqlDriver, REPLACING_RULES_QUERY, [table, event]);
-    return rules.length > 0;
+    return this.readPlan(plan);
   }
 
   /** The plans of the statement, one for each statement the rules of its table rewrite it to. */

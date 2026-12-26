@@ -186,30 +186,44 @@ function clausesOf(select: AstNode): AstNode[] {
 /** Keys by shape, then by columns, to the locations of their parameters. */
 type Keys = Map<number, Map<string, readonly number[]>>;
 
+/** From the location of a parameter to the location of its first copy. A first copy, or one without a copy, is absent. */
+export interface RepeatedParameters {
+  /** The copies whose columns are placed alike. */
+  readonly sure: ReadonlyMap<number, number>;
+  /** Every expression of a key's shape, whatever its columns are. Includes `sure`. */
+  readonly possible: ReadonlyMap<number, number>;
+}
+
 /**
- * From the location of a parameter to the location of its first copy, for the parameters of the expressions a query
- * level repeats in GROUP BY, DISTINCT ON, or the ORDER BY of a DISTINCT, subqueries included, and of the arguments an
- * aggregate with DISTINCT repeats in its ORDER BY. Postgres compares such expressions by parameter number, so the
- * copies need one number. A parameter that is a first copy, or that has no copy, is absent.
+ * The parameters of the expressions a query level repeats in GROUP BY, DISTINCT ON, or the ORDER BY of a DISTINCT,
+ * subqueries included, and of the arguments an aggregate with DISTINCT repeats in its ORDER BY. Postgres compares such
+ * expressions by parameter number, so the copies need one number.
  */
-export async function repeatedParameters(stmt: AstNode, catalog: CatalogColumns): Promise<ReadonlyMap<number, number>> {
+export async function repeatedParameters(stmt: AstNode, catalog: CatalogColumns): Promise<RepeatedParameters> {
   const { columns, depths } = await placeNodes(stmt, catalog);
   const shapes = new Shapes(columns);
-  const links = new Links();
-  /** Links the parameters of `node`, one by one, with those of the key it repeats; false when it repeats none. */
+  const sure = new Links();
+  const possible = new Links();
+  /** Links the parameters of `node`, one by one, with those of the key it repeats; false when it surely repeats none. */
   const linkRepeat = (keys: Keys, node: AstNode): boolean => {
     const sameShape = keys.get(shapes.of(node));
     if (!sameShape) {
       return false;
     }
     const leaves = leavesOf(node, columns);
+    const link = (links: Links, locations: readonly number[]): void => {
+      for (const [index, location] of leaves.locations.entries()) {
+        links.add(locations[index] ?? location, location);
+      }
+    };
+    // The first key of the shape only, so that the work stays linear in the number of expressions.
+    const [first = []] = sameShape.values();
+    link(possible, first);
     const locations = sameShape.get(columnsKey(leaves, depths.get(node.fields)));
     if (!locations) {
       return false;
     }
-    for (const [index, location] of leaves.locations.entries()) {
-      links.add(locations[index] ?? location, location);
-    }
+    link(sure, locations);
     return true;
   };
   /** Adds `keys` to `found`, linking each one that equals a key already there. */
@@ -253,5 +267,5 @@ export async function repeatedParameters(stmt: AstNode, catalog: CatalogColumns)
     }
   };
   visit(stmt, new Map());
-  return links.firstCopies();
+  return { sure: sure.firstCopies(), possible: possible.firstCopies() };
 }

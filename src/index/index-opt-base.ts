@@ -17,7 +17,7 @@ import { QueryValidationError } from '../sql/query-validator.ts';
 import type { SqlExecutor } from '../sql/safe-sql.ts';
 import { SafeSqlDriver, queryRows } from '../sql/safe-sql.ts';
 import type { Row } from '../sql/sql-driver.ts';
-import { isStatementRejection } from '../sql/sql-driver.ts';
+import { isStatementRejection } from '../sql/statement-errors.ts';
 
 export const MAX_NUM_INDEX_TUNING_QUERIES = 10;
 

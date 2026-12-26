@@ -82,11 +82,8 @@ async function baseRelation(definition: string): Promise<AstNode | undefined> {
 }
 
 /** Whether a rule replaces a write: one on its target or, through views Postgres rewrites itself, on the relation underneath. */
-async function isReplacedByRule(driver: SqlExecutor, write: AstNode): Promise<boolean> {
-  const event = RULE_EVENTS.get(write.type);
-  if (!event) {
-    return false;
-  }
+async function isReplacedByRule(driver: SqlExecutor, write: AstNode, event: RuleEvent): Promise<boolean> {
+  // Views can be replaced after the EXPLAIN so that they read each other.
   const seen = new Set<number>();
   let relation = write.node('relation');
   while (relation) {
@@ -102,10 +99,14 @@ async function isReplacedByRule(driver: SqlExecutor, write: AstNode): Promise<bo
       schema,
       schema,
     ]);
-    if (!row || seen.has(cell.integer(row, 'oid'))) {
+    if (!row) {
       return false;
     }
-    seen.add(cell.integer(row, 'oid'));
+    const oid = cell.integer(row, 'oid');
+    if (seen.has(oid)) {
+      return false;
+    }
+    seen.add(oid);
     if (cell.boolean(row, 'replaced')) {
       return true;
     }
@@ -125,15 +126,16 @@ export async function replacedParts(driver: SqlExecutor, query: string): Promise
   if (!stmt) {
     return [];
   }
-  const writes: AstNode[] = [];
-  visitNodes(stmt, (node) => {
-    if (RULE_EVENTS.has(node.type)) {
-      writes.push(node);
+  const writes: { readonly write: AstNode; readonly event: RuleEvent }[] = [];
+  visitNodes(stmt, (write) => {
+    const event = RULE_EVENTS.get(write.type);
+    if (event) {
+      writes.push({ write, event });
     }
   });
   const found = new Set<ReplacedPart>();
-  for (const write of writes) {
-    if (await isReplacedByRule(driver, write)) {
+  for (const { write, event } of writes) {
+    if (await isReplacedByRule(driver, write, event)) {
       found.add(write.fields === stmt.fields ? 'statement' : 'with');
     }
   }

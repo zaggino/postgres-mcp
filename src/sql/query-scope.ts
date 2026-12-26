@@ -40,12 +40,14 @@ interface Source {
 
 /** A source that a qualifier can name. */
 interface SourceItem extends Source {
+  readonly kind: 'source';
   /** Its number among the items of its query level. */
   readonly item: number;
 }
 
 /** The alias of a join, or that of its USING clause, which names only the USING columns and hides nothing. */
 interface JoinAlias {
+  readonly kind: 'join';
   readonly name: string;
   /** Negative, so that it is the number of no source. */
   readonly item: number;
@@ -225,10 +227,8 @@ function candidatesOf(sources: readonly Source[]): CandidateScope {
   return { tables: tablesOf(sources), opaque: sources.some((source) => source.opaque) };
 }
 
-/** The scope of `namespace`. A `setOperation` scope is opaque: its names are the output columns of its arms. */
-function scopeWith({ named, sources }: Namespace, token: object, setOperation = false): Scope {
-  const { tables, opaque } = candidatesOf(sources);
-  return { named, sources, candidates: { tables, opaque: setOperation || opaque }, token };
+function scopeWith({ named, sources }: Namespace, token: object): Scope {
+  return { named, sources, candidates: candidatesOf(sources), token };
 }
 
 /** A new namespace with what `first` and then `second` hold. */
@@ -244,7 +244,7 @@ interface FromScope {
 }
 
 /** Joins and TABLESAMPLE are entered for the scope. `beside` is the level the items are written in. */
-function scopeOf(fromItems: readonly AstNode[], beside: Level, setOperation: boolean): FromScope {
+function scopeOf(fromItems: readonly AstNode[], beside: Level): FromScope {
   const from: FromStep[] = [];
   const token = {};
   let nextItem = 0;
@@ -252,7 +252,7 @@ function scopeOf(fromItems: readonly AstNode[], beside: Level, setOperation: boo
   const aliasNamed = (name: string, renamed: readonly string[], sources: readonly Source[]): JoinAlias => {
     const item = nextAlias;
     nextAlias -= 1;
-    return { name, item, renamed, sources };
+    return { kind: 'join', name, item, renamed, sources };
   };
   const levelOf = (scope: Scope): Level => ({ scopes: [...beside.scopes, scope], ctes: beside.ctes });
   // `before` gives what the FROM items before `item` hold. It copies them, so only what needs them calls it.
@@ -269,7 +269,7 @@ function scopeOf(fromItems: readonly AstNode[], beside: Level, setOperation: boo
       const usingName = item.node('join_using_alias')?.string('aliasname');
       const using = usingName === undefined ? [] : [aliasNamed(usingName, [], sides.sources)];
       const inner: Namespace = { named: [...sides.named, ...using], sources: sides.sources };
-      from.push({ node: item, level: levelOf(scopeWith(inner, token, setOperation)) });
+      from.push({ node: item, level: levelOf(scopeWith(inner, token)) });
       const alias = item.node('alias');
       const name = alias?.string('aliasname');
       if (name === undefined) {
@@ -277,19 +277,19 @@ function scopeOf(fromItems: readonly AstNode[], beside: Level, setOperation: boo
       }
       const renamed = alias?.strings('colnames') ?? [];
       // A source that stands for the new names, added after the ON condition, which does not see them.
-      const sources: readonly Source[] =
+      const covered: readonly Source[] =
         renamed.length > 0
           ? [...inner.sources, { name: undefined, schema: undefined, origin: undefined, opaque: true }]
           : inner.sources;
-      return { named: [aliasNamed(name, renamed, sources)], sources };
+      return { named: [aliasNamed(name, renamed, covered)], sources: covered };
     }
-    const level = fromItemLevel(item, beside, () => scopeWith(before(), token, setOperation));
+    const level = fromItemLevel(item, beside, () => scopeWith(before(), token));
     from.push({ node: item, level });
     const relation = item.is('RangeTableSample') ? item.node('relation') : item;
     if (!relation) {
       return { named: [], sources: [] };
     }
-    const source: SourceItem = { ...sourceOf(relation, level, beside.ctes), item: nextItem };
+    const source: SourceItem = { ...sourceOf(relation, level, beside.ctes), kind: 'source', item: nextItem };
     nextItem += 1;
     return { named: [source], sources: [source] };
   };
@@ -304,7 +304,7 @@ function scopeOf(fromItems: readonly AstNode[], beside: Level, setOperation: boo
       sources.push(source);
     }
   }
-  return { scope: scopeWith({ named, sources }, token, setOperation), from, nextItem };
+  return { scope: scopeWith({ named, sources }, token), from, nextItem };
 }
 
 /**
@@ -314,9 +314,11 @@ function scopeOf(fromItems: readonly AstNode[], beside: Level, setOperation: boo
 export function levelsOf(select: AstNode, outer: Level): StatementLevels {
   const { ctes, bodies } = withScope(select.node('withClause'), outer);
   const beside: Level = { scopes: outer.scopes, ctes };
+  const { scope, from } = scopeOf(select.nodes('fromClause'), beside);
+  // A set operation has no FROM: the names in it are the output columns of its arms.
   const setOperation = (select.string('op') ?? 'SETOP_NONE') !== 'SETOP_NONE';
-  const { scope, from } = scopeOf(select.nodes('fromClause'), beside, setOperation);
-  return { level: { scopes: [...outer.scopes, scope], ctes }, beside, bodies, from };
+  const own: Scope = setOperation ? { ...scope, candidates: { ...scope.candidates, opaque: true } } : scope;
+  return { level: { scopes: [...outer.scopes, own], ctes }, beside, bodies, from };
 }
 
 const WRITES: ReadonlySet<string> = new Set(['InsertStmt', 'UpdateStmt', 'DeleteStmt', 'MergeStmt']);
@@ -343,67 +345,77 @@ export function levelsOfWrite(stmt: AstNode, outer: Level): WriteLevels {
   const beside: Level = { scopes: outer.scopes, ctes };
   const merged = stmt.node('sourceRelation');
   const items = merged ? [merged] : [...stmt.nodes('fromClause'), ...stmt.nodes('usingClause')];
-  const { scope, from, nextItem } = scopeOf(items, beside, false);
+  const { scope, from, nextItem } = scopeOf(items, beside);
   const relation = stmt.node('relation');
   // The target is a table even when a CTE has its name.
-  const target = relation && sourceOf(relation, beside, OUTSIDE.ctes);
-  const targetsFrom = (first: number): readonly SourceItem[] => (target ? [{ ...target, item: first }] : []);
-  const levelReading = (namespace: Namespace, token: object): Level => ({
-    scopes: [...outer.scopes, scopeWith(namespace, token)],
+  const targets: readonly SourceItem[] = relation
+    ? [{ ...sourceOf(relation, beside, OUTSIDE.ctes), kind: 'source', item: nextItem }]
+    : [];
+  const excluded = targets.map((target) => ({
+    ...target,
+    name: 'excluded',
+    schema: undefined,
+    item: target.item + 1,
+  }));
+  const levelReading = (namespace: Namespace): Level => ({
+    scopes: [...outer.scopes, scopeWith(namespace, scope.token)],
     ctes,
   });
   const reading = (sources: readonly SourceItem[]): Namespace => ({ named: sources, sources });
-  // The token of the levels that read the target without the FROM items, where its number starts at 0.
-  const alone = {};
-  const targets = targetsFrom(0);
-  const excluded = targets.map((source) => ({ ...source, name: 'excluded', schema: undefined, item: 1 }));
-  const level = levelReading(joined(scope, reading(targetsFrom(nextItem))), items.length > 0 ? scope.token : alone);
+  const level = levelReading(joined(scope, reading(targets)));
   const whenLevels = new Map([
-    ['MERGE_WHEN_NOT_MATCHED_BY_SOURCE', levelReading(reading(targets), alone)],
-    ['MERGE_WHEN_NOT_MATCHED_BY_TARGET', levelReading(scope, scope.token)],
+    ['MERGE_WHEN_NOT_MATCHED_BY_SOURCE', levelReading(reading(targets))],
+    ['MERGE_WHEN_NOT_MATCHED_BY_TARGET', levelReading(scope)],
   ]);
   return {
     level,
     whenLevel: (when) => whenLevels.get(when.string('matchKind') ?? '') ?? level,
-    conflict: levelReading(reading([...targets, ...excluded]), alone),
+    conflict: levelReading(reading([...targets, ...excluded])),
     beside,
     bodies,
     from,
   };
 }
 
-/** The innermost of `scopes` (innermost last) in which `itemIn` finds an item: that item, and the index of the scope. */
-function innermost(
-  scopes: readonly Scope[],
-  itemIn: (scope: Scope) => number | undefined
-): { readonly item: number; readonly depth: number } | undefined {
+/** What a qualifier names, the scope that has it and the index of that scope. */
+interface Found {
+  readonly entry: Named;
+  readonly scope: Scope;
+  readonly depth: number;
+}
+
+/** The first entry that `matches` in the innermost of `scopes` (innermost last) that has one. */
+function innermost(scopes: readonly Scope[], matches: (entry: Named) => boolean): Found | undefined {
   for (const [depth, scope] of [...scopes.entries()].toReversed()) {
-    const item = itemIn(scope);
-    if (item !== undefined) {
-      return { item, depth };
+    const entry = scope.named.find(matches);
+    if (entry) {
+      return { entry, scope, depth };
     }
   }
   return undefined;
 }
 
-/** The number of the first source of `scope` that `matches` and that a qualifier can reach. */
-function sourceNamed({ named }: Scope, matches: (source: Source) => boolean): number | undefined {
-  return named.find((entry) => !('renamed' in entry) && matches(entry))?.item;
-}
-
 /**
- * The number of the source a column qualifier names in `scope` (`t` for `t.col`, `s` and `t` for `s.t.col`). `t` is an
- * alias, else an unaliased table or CTE of the level by its name, whether or not a table's FROM item names a schema
- * (Postgres accepts `orders.col` for `FROM public.orders`, and hides an aliased item's own name behind its alias).
- * `s.t` is an unaliased table written with exactly that schema and relname.
+ * The FROM item or join alias a column qualifier names (`t` for `t.col`, `s` and `t` for `s.t.col`). The innermost scope
+ * that has it decides, so a correlated reference reaches the enclosing query's table. `t` is an alias, else an unaliased
+ * table or CTE by its name, whether or not its FROM item names a schema (Postgres accepts `orders.col` for
+ * `FROM public.orders`, and hides an aliased item's own name behind its alias). `s.t` is an unaliased table written with
+ * exactly that schema and relname. When no FROM item is written `s.t`, that qualifier names an item `t` that writes no
+ * schema, which Postgres refuses unless `t` resolves into `s`. Undefined for a qualifier no scope knows.
  */
-function positionNamed(scope: Scope, qualifier: readonly string[]): number | undefined {
-  if (qualifier.length === 0 || qualifier.length > 2) {
+function entryNamed(scopes: readonly Scope[], qualifier: readonly string[]): Found | undefined {
+  const [first, second] = qualifier;
+  if (qualifier.length === 1) {
+    return innermost(scopes, ({ name }) => name === first);
+  }
+  if (qualifier.length !== 2 || second === undefined) {
     return undefined;
   }
-  const name = qualifier.at(-1);
-  const schema = qualifier.length === 2 ? qualifier[0] : undefined;
-  return sourceNamed(scope, (source) => source.name === name && (schema === undefined || source.schema === schema));
+  const table = writtenTableName(undefined, second);
+  return (
+    innermost(scopes, (entry) => entry.kind === 'source' && entry.name === second && entry.schema === first) ??
+    innermost(scopes, (entry) => entry.kind === 'source' && entry.name === second && entry.origin === table)
+  );
 }
 
 /** The queries behind the derived tables and CTEs among `sources`. */
@@ -431,9 +443,8 @@ function lookup(
     };
   }
   // Qualified column (u.name, or s.t.name), possibly of an enclosing query (a correlated reference).
-  const found = itemNamed(level.scopes, qualifier);
-  const entry = found && level.scopes[found.depth]?.named.find(({ item }) => item === found.item);
-  if (entry && 'renamed' in entry) {
+  const entry = entryNamed(level.scopes, qualifier)?.entry;
+  if (entry?.kind === 'join') {
     // The syntax does not say which column a column alias of the join renames.
     if (entry.renamed.includes(column)) {
       return { reference: undefined, sources: [] };
@@ -673,28 +684,6 @@ function placeIn(scope: Scope, depth: number, name: string, item: number | undef
 }
 
 /**
- * The FROM item or join alias a column qualifier names. The innermost scope that has it decides, so a correlated
- * reference reaches the enclosing query's table. When no FROM item is written `s.t`, that qualifier names an item `t`
- * that writes no schema, which Postgres refuses unless `t` resolves into `s`. Undefined for a qualifier no scope knows.
- */
-function itemNamed(
-  scopes: readonly Scope[],
-  qualifier: readonly string[]
-): { readonly item: number; readonly depth: number } | undefined {
-  const [first, name] = qualifier;
-  const named = innermost(scopes, (scope) => {
-    const join =
-      qualifier.length === 1 ? scope.named.findLast((entry) => 'renamed' in entry && entry.name === first) : undefined;
-    return join?.item ?? positionNamed(scope, qualifier);
-  });
-  if (named || qualifier.length !== 2 || name === undefined) {
-    return named;
-  }
-  const table = writtenTableName(undefined, name);
-  return innermost(scopes, (scope) => sourceNamed(scope, (source) => source.name === name && source.origin === table));
-}
-
-/**
  * The places a ColumnRef can read, by its syntax: the one its qualifier names, or for a column without a qualifier one
  * in each level with a FROM, innermost first. None for a star, and for a column no level can have.
  */
@@ -705,9 +694,8 @@ export function placesAt(node: AstNode, { scopes }: Level): readonly Place[] {
   }
   const { name, qualifier } = column;
   if (qualifier.length > 0) {
-    const named = itemNamed(scopes, qualifier);
-    const scope = named && scopes[named.depth];
-    return scope ? [placeIn(scope, named.depth, name, named.item)] : [];
+    const found = entryNamed(scopes, qualifier);
+    return found ? [placeIn(found.scope, found.depth, name, found.entry.item)] : [];
   }
   const places: Place[] = [];
   for (const [depth, scope] of [...scopes.entries()].toReversed()) {

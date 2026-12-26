@@ -60,32 +60,25 @@ export function offsetOf(
   replacement: Replacement,
   fromEnd: number
 ): number | undefined {
-  const characters = codePoints(splice(query, occurrences, replacement));
-  if (fromEnd > characters.length) {
-    return undefined;
-  }
-  /** Bytes between the place and the point in the spliced text the walk has reached. */
-  let left = Buffer.byteLength(characters.slice(0, characters.length - fromEnd).join(''));
   const { head, pieces } = cut(query, occurrences);
-  const headLength = Buffer.byteLength(head);
-  if (left < headLength) {
-    return left;
-  }
-  left -= headLength;
-  for (const { occurrence, parameter, rest } of pieces) {
+  /** The bytes before the last `count` code points of `characters`. */
+  const bytesBefore = (characters: readonly string[], count: number): number =>
+    Buffer.byteLength(characters.slice(0, characters.length - count).join(''));
+  /** Code points between the place and the point the walk back from the end has reached. */
+  let left = fromEnd;
+  for (const { occurrence, parameter, rest } of pieces.toReversed()) {
     const { location } = occurrence.parameter;
-    if (left === 0) {
-      return location;
+    const after = codePoints(rest);
+    if (left <= after.length) {
+      return location + parameter.length + bytesBefore(after, left);
     }
-    left -= Buffer.byteLength(replacement(occurrence));
-    if (left < 0) {
-      return undefined;
+    left -= after.length;
+    const { length } = codePoints(replacement(occurrence));
+    if (left <= length) {
+      return left === length ? location : undefined;
     }
-    const restLength = Buffer.byteLength(rest);
-    if (left < restLength) {
-      return location + parameter.length + left;
-    }
-    left -= restLength;
+    left -= length;
   }
-  return Buffer.byteLength(query);
+  const before = codePoints(head);
+  return left <= before.length ? bytesBefore(before, left) : undefined;
 }

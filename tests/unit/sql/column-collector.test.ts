@@ -437,6 +437,36 @@ test.each<[string, string, Roles]>([
     'SELECT 1 FROM orders AS u WHERE EXISTS (SELECT 1 FROM a JOIN b USING (id) AS u WHERE u.id = 1)',
     { a: { id: 'equality' }, b: { id: 'equality' } },
   ],
+  [
+    'a join alias hides the tables of the join, so their names reach the enclosing query',
+    'SELECT 1 FROM orders AS s WHERE EXISTS (SELECT 1 FROM (a AS s JOIN b ON true) AS j WHERE s.total = 1)',
+    { orders: { total: 'equality' } },
+  ],
+  [
+    'the ON condition inside an aliased join names the tables of the join',
+    'SELECT 1 FROM orders AS s WHERE EXISTS (SELECT 1 FROM (a AS s JOIN b ON s.x = 1) AS j)',
+    { a: { x: 'equality' } },
+  ],
+  [
+    'a join alias hides an alias nested in it',
+    'SELECT 1 FROM orders AS x WHERE EXISTS (SELECT 1 FROM ((a JOIN b ON true) AS x JOIN c ON true) AS j WHERE x.total = 1)',
+    { orders: { total: 'equality' } },
+  ],
+  [
+    'an outer ON condition of an aliased join names the alias nested in it',
+    'SELECT 1 FROM orders AS x WHERE EXISTS (SELECT 1 FROM ((a JOIN b ON true) AS x JOIN c ON x.x = 1) AS j)',
+    { a: { x: 'equality' } },
+  ],
+  [
+    'a table of a join that has only a USING alias keeps its name',
+    'SELECT 1 FROM orders AS s WHERE EXISTS (SELECT 1 FROM a AS s JOIN b USING (id) AS u WHERE s.x = 1)',
+    { a: { x: 'equality' } },
+  ],
+  [
+    'an UPDATE reads an aliased join by its alias and its ON condition by the table aliases',
+    'UPDATE orders SET total = 1 FROM (a AS s JOIN b ON s.id = b.id) AS j WHERE j.x = 1',
+    { a: { id: 'equality', x: 'equality' }, b: { id: 'equality' } },
+  ],
 ])('a qualified column: %s', async (_behaviour, sql, expected) => {
   const catalog = {
     a: ['id', 'x'],

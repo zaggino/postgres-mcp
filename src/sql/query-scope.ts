@@ -39,8 +39,8 @@ interface Source {
 }
 
 /**
- * An alias of the join of the sources from `start` up to `end`: the alias of the whole join, which hides their names, or
- * that of its USING clause (`using`), which names only the USING columns and hides nothing.
+ * An alias of the join of the sources from `start` up to `end`: the alias of the whole join, which hides their names and
+ * the aliases inside it, or that of its USING clause (`using`), which names only the USING columns and hides nothing.
  */
 interface JoinAlias {
   readonly name: string;
@@ -61,10 +61,12 @@ interface Scope {
 }
 
 /**
- * A step of walking a FROM clause: an item that is no join, with the level it is walked at, or a join, which comes after
- * its two sides.
+ * A step of walking a FROM clause: an item that is no join, or a join, which comes after its two sides. Each has the
+ * level it is walked at; a join's is that of its ON condition, where the alias of the join does not yet hide its sides.
  */
-export type FromStep = { readonly item: AstNode; readonly level: Level } | { readonly join: AstNode };
+export type FromStep =
+  | { readonly item: AstNode; readonly level: Level }
+  | { readonly join: AstNode; readonly level: Level };
 
 /** A CTE and the level its body is walked at. */
 interface CteBody {
@@ -240,6 +242,7 @@ function scopeOf(
         }
       };
       addAlias(item.node('join_using_alias')?.string('aliasname'), true, []);
+      const condition: Level = { scopes: [...beside.scopes, scopeSoFar()], ctes: beside.ctes };
       const alias = item.node('alias');
       const renamed = alias?.strings('colnames') ?? [];
       // Added after the joined items, whose levels the column aliases of their join do not change.
@@ -247,7 +250,7 @@ function scopeOf(
         sources.push({ name: undefined, schema: undefined, origin: undefined, opaque: true });
       }
       addAlias(alias?.string('aliasname'), false, renamed);
-      from.push({ join: item });
+      from.push({ join: item, level: condition });
       return;
     }
     const level = fromItemLevel(item, beside, scopeSoFar);
@@ -338,9 +341,14 @@ function innermost(
   return undefined;
 }
 
-/** The position of the first source of `scope` that `matches`. */
-function positionOf({ sources }: Scope, matches: (source: Source) => boolean): number | undefined {
-  const found = sources.findIndex(matches);
+/** Whether the alias of a join around the sources from `start` up to `end` hides the names in them. */
+function isHidden(joins: readonly JoinAlias[], start: number, end: number): boolean {
+  return joins.some((join) => !join.using && join.start <= start && end <= join.end);
+}
+
+/** The position of the first source of `scope` that `matches` and that a qualifier can reach. */
+function positionOf({ sources, joins }: Scope, matches: (source: Source) => boolean): number | undefined {
+  const found = sources.findIndex((source, index) => matches(source) && !isHidden(joins, index, index + 1));
   return found === -1 ? undefined : found;
 }
 
@@ -637,7 +645,13 @@ function itemNamed(
 ): { readonly item: number; readonly depth: number } | undefined {
   const [first, name] = qualifier;
   const named = innermost(scopes, (scope) => {
-    const join = qualifier.length === 1 ? scope.joins.findLast((alias) => alias.name === first) : undefined;
+    // A join comes after the joins inside it, so only a later one can hide its alias.
+    const join =
+      qualifier.length === 1
+        ? scope.joins.findLast(
+            (alias, index) => alias.name === first && !isHidden(scope.joins.slice(index + 1), alias.start, alias.end)
+          )
+        : undefined;
     return join?.item ?? positionNamed(scope, qualifier);
   });
   if (named || qualifier.length !== 2 || name === undefined) {

@@ -191,6 +191,11 @@ test.each([
     'SELECT to_char(s.created, $1) FROM (u JOIN u AS v ON true) AS j, s GROUP BY to_char(created, $2)',
     'SELECT to_char(s.created, $1) FROM (u JOIN u AS v ON true) AS j, s GROUP BY to_char(created, $1)',
   ],
+  [
+    'a name that a join alias hides in a subquery is that of the outer table',
+    'SELECT count(*) FROM s GROUP BY to_char(s.created, $1) HAVING EXISTS (SELECT 1 FROM (u AS s JOIN u AS v ON true) AS j WHERE to_char(s.created, $2) IS NOT NULL)',
+    'SELECT count(*) FROM s GROUP BY to_char(s.created, $1) HAVING EXISTS (SELECT 1 FROM (u AS s JOIN u AS v ON true) AS j WHERE to_char(s.created, $1) IS NOT NULL)',
+  ],
 ])('%s', async (_what, sql, asked) => {
   await expect(askedText(sql, { s: ['created', 'n', 'k'], u: ['k'] })).resolves.toBe(asked);
 });

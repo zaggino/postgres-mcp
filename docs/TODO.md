@@ -89,3 +89,7 @@ _BREAKING CHANGE REQUIRED_
 ## 2026-12-25 · Minor · Feature · The advisor's costs leave out index upkeep on writes
 
 EXPLAIN of a write does not cost the maintenance of its indexes, so the advisor can recommend an index whose upkeep on a write-heavy table costs more than it saves (`evaluateConfigurationCost` in `src/index/index-opt-base.ts`).
+
+## 2026-12-26 · Minor · Bug · The index advisor ignores the columns of `USING` and `NATURAL JOIN`
+
+`ColumnWalk.walkFrom` in `src/sql/column-collector.ts` walks only the ON condition of a join. The columns that a USING clause names, or that a NATURAL JOIN shares, get no role unless the query names them elsewhere, so the advisor proposes no index on them, although it does for the same join written with ON. A USING column is an equality on both sides of the join.

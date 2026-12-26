@@ -64,10 +64,6 @@ Since domain CHECKs moved to a name-independent arm, `typeArm` in `src/sql/shado
 
 The parse-tree side describes a type as `SqlType` (`src/sql/expressions.ts`: a name and `isArray`), and `ColumnProfile` (`src/sql/column-profile.ts`) as `typeName` (`_int4` for an array) with a nullable `elementType`. `catalogTypeName` in `src/sql/pg-types.ts` only converts between them for `accepts` in `src/sql/param-values.ts`, which also derives "is an array" from `elementType` in several places. Give the profile one `type: SqlType` and delete the conversion.
 
-## 2026-12-22 · Minor · Tests · The parameter binder's integration tests sit in the advisor's file
-
-Three tests in `tests/integration/dta-calc.test.ts` are about `SqlBindParams` (`src/sql/bind-params.ts`), and the file has more than 1,500 lines. Move them into `tests/integration/bind-params.test.ts`.
-
 ## 2026-12-22 · Minor · Refactor · A type on its own is read as a column with no statistics
 
 `PROFILE_QUERY` in `src/sql/column-profile.ts` takes either a type oid or a column, by which of its placeholders are NULL, and `ColumnProfiles.ofType` returns a `ColumnProfile` whose statistics are always null. Split it: add `atttypid` to the columns `src/sql/catalog-columns.ts` reads, look a type up by oid alone as a `TypeProfile`, and make `ColumnProfile` that plus the `pg_stats` row. The compiler then shows that no statistics reach the value of an inferred type. It costs one more cached query per distinct type.

@@ -1,5 +1,5 @@
 import type { Occurrence, PossibleCopies, Replacement } from './occurrences.ts';
-import type { Attempts } from './type-inference.ts';
+import type { Attempts } from './type-attempts.ts';
 
 const INTERVAL = "'1 day'::interval";
 
@@ -14,17 +14,14 @@ function isAddend({ parameter: { use } }: Occurrence): boolean {
   return use === 'shift' || use === 'pairedShift' || use === 'distance';
 }
 
-function write({ value }: Occurrence, written: Written): string {
-  return written === 'value' ? value : written;
-}
-
 /** Writes an addend beside another parameter as `paired`, any other addend as `other` and the rest as NULL. */
 function standInWriting([paired, other]: readonly [Written, Written]): Replacement {
   return (occurrence) => {
     if (!isAddend(occurrence)) {
       return 'NULL';
     }
-    return write(occurrence, occurrence.parameter.use === 'pairedShift' ? paired : other);
+    const written = occurrence.parameter.use === 'pairedShift' ? paired : other;
+    return written === 'value' ? occurrence.value : written;
   };
 }
 
@@ -51,13 +48,8 @@ async function chooseStandIn(
     }
   }
   const chosen = new Map<Occurrence, number>();
-  const standIn: Replacement = (occurrence) => {
-    if (!isAddend(occurrence)) {
-      return 'NULL';
-    }
-    const choice = occurrence.parameter.use === 'pairedShift' ? 'value' : ADDEND_CHOICES[chosen.get(occurrence) ?? 0];
-    return write(occurrence, choice ?? 'NULL');
-  };
+  const standIn: Replacement = (occurrence) =>
+    standInWriting(['value', ADDEND_CHOICES[chosen.get(occurrence) ?? 0] ?? 'NULL'])(occurrence);
 
   let place = fromEnd;
   while (place !== undefined) {
@@ -94,7 +86,8 @@ export async function findStandIn(
         ['value', INTERVAL],
       ]
     : [['NULL', 'NULL']];
-  if (unasked.some(isAddend)) {
+  const hasAddend = unasked.some(isAddend);
+  if (hasAddend) {
     // A NULL leaves `date + NULL` ambiguous and a guessed number cannot be added to an interval.
     written.push(['value', 'value'], [INTERVAL, INTERVAL]);
   }
@@ -111,5 +104,5 @@ export async function findStandIn(
       first = answer.refusedAt;
     }
   }
-  return unasked.some(isAddend) ? await chooseStandIn(attempts, groups, first) : undefined;
+  return hasAddend ? await chooseStandIn(attempts, groups, first) : undefined;
 }

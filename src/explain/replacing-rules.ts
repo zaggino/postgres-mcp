@@ -1,3 +1,4 @@
+import type { ReplacedPart } from '../artifacts.ts';
 import * as cell from '../sql/cells.ts';
 import { visitNodes } from '../sql/column-collector.ts';
 import { AstNode, parseSql, SqlParseError } from '../sql/pg-ast.ts';
@@ -5,9 +6,6 @@ import type { SqlExecutor } from '../sql/safe-sql.ts';
 import { SafeSqlDriver } from '../sql/safe-sql.ts';
 
 // oxlint-disable no-await-in-loop -- a statement has few writes, and each view names the next relation to read
-
-/** A part of a statement a rule can replace: the statement itself, or a write in its WITH clause. */
-export type ReplacedPart = 'statement' | 'with';
 
 interface RuleEvent {
   /** `pg_rewrite.ev_type` */

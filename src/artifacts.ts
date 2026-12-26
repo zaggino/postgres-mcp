@@ -2,7 +2,6 @@
 
 import { structuredPatch } from 'diff';
 
-import type { ReplacedPart } from './explain/replacing-rules.ts';
 import type { JsonObject } from './json.ts';
 import { isJsonObject } from './json.ts';
 
@@ -343,6 +342,9 @@ export class HypotheticalPlanComparison {
     ].join('\n');
   }
 }
+
+/** A part of a statement a rule can replace: the statement itself, or a write in its WITH clause. */
+export type ReplacedPart = 'statement' | 'with';
 
 const REPLACED_NOTES: Readonly<Record<ReplacedPart, string>> = {
   statement:

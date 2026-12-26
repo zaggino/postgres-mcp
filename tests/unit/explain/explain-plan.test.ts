@@ -210,6 +210,21 @@ describe(ExplainPlanTool, () => {
     expect(result).toHaveProperty('value', 'Error executing explain plan: Connection lost');
   });
 
+  it('shows the plan of a write on a view whose definition the parser cannot read', async () => {
+    const { driver, executeResultSet } = createDriver();
+    executeResultSet.mockImplementation((query) =>
+      Promise.resolve(
+        query.includes('pg_rewrite')
+          ? cell({ oid: 1, replaced: false, definition: 'SELECT id FROM users NEW SYNTAX (' })
+          : cell({ 'QUERY PLAN': [seqScanPlan] })
+      )
+    );
+
+    const result = await new ExplainPlanTool(driver).explain('DELETE FROM shown');
+
+    expect(result).toBeInstanceOf(ExplainPlanArtifact);
+  });
+
   it('rejects a QUERY PLAN that is not a list', async () => {
     const { driver, executeResultSet } = createDriver();
     executeResultSet.mockResolvedValue(cell({ 'QUERY PLAN': 'invalid' }));

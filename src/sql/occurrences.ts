@@ -23,19 +23,31 @@ export function codePoints(text: string): string[] {
   return text.match(/[^]/gu) ?? [];
 }
 
+/** A `$n` of the query and the text after it, up to the next one. */
+interface Piece {
+  readonly occurrence: Occurrence;
+  readonly parameter: string;
+  readonly rest: string;
+}
+
+/** The query cut at each `$n`. `ParamRef.location` counts UTF-8 bytes, so the text is cut as bytes. */
+function cut(query: string, occurrences: readonly Occurrence[]): { readonly head: string; readonly pieces: Piece[] } {
+  const bytes = Buffer.from(query);
+  return {
+    head: bytes.subarray(0, occurrences[0]?.parameter.location).toString(),
+    pieces: occurrences.map((occurrence, index) => {
+      const end = occurrences[index + 1]?.parameter.location;
+      const text = bytes.subarray(occurrence.parameter.location, end).toString();
+      const parameter = PARAM_AT_START_PATTERN.exec(text)?.[0] ?? '';
+      return { occurrence, parameter, rest: text.slice(parameter.length) };
+    }),
+  };
+}
+
 /** The query with each `$n` written as `replacement` says, in the order of `occurrences`. */
 export function splice(query: string, occurrences: readonly Occurrence[], replacement: Replacement): string {
-  // `ParamRef.location` counts UTF-8 bytes, so the text is cut as bytes.
-  const bytes = Buffer.from(query);
-  let text = bytes.subarray(0, occurrences[0]?.parameter.location).toString();
-  for (const [index, occurrence] of occurrences.entries()) {
-    const end = occurrences[index + 1]?.parameter.location;
-    const piece = bytes.subarray(occurrence.parameter.location, end).toString();
-    const value = replacement(occurrence);
-    // A function, since `$` in a replacement string is special and a value may contain it.
-    text += piece.replace(PARAM_AT_START_PATTERN, () => value);
-  }
-  return text;
+  const { head, pieces } = cut(query, occurrences);
+  return head + pieces.map(({ occurrence, rest }) => replacement(occurrence) + rest).join('');
 }
 
 /**
@@ -52,25 +64,28 @@ export function offsetOf(
   if (fromEnd > characters.length) {
     return undefined;
   }
-  const place = Buffer.byteLength(characters.slice(0, characters.length - fromEnd).join(''));
-  const bytes = Buffer.from(query);
-  // How many bytes longer the spliced text is than the query, up to the place.
-  let shift = 0;
-  for (const [index, occurrence] of occurrences.entries()) {
+  /** Bytes between the place and the point in the spliced text the walk has reached. */
+  let left = Buffer.byteLength(characters.slice(0, characters.length - fromEnd).join(''));
+  const { head, pieces } = cut(query, occurrences);
+  const headLength = Buffer.byteLength(head);
+  if (left < headLength) {
+    return left;
+  }
+  left -= headLength;
+  for (const { occurrence, parameter, rest } of pieces) {
     const { location } = occurrence.parameter;
-    const start = location + shift;
-    if (place < start) {
-      break;
-    }
-    if (place === start) {
+    if (left === 0) {
       return location;
     }
-    const written = Buffer.byteLength(replacement(occurrence));
-    if (place < start + written) {
+    left -= Buffer.byteLength(replacement(occurrence));
+    if (left < 0) {
       return undefined;
     }
-    const piece = bytes.subarray(location, occurrences[index + 1]?.parameter.location).toString();
-    shift += written - (PARAM_AT_START_PATTERN.exec(piece)?.[0].length ?? 0);
+    const restLength = Buffer.byteLength(rest);
+    if (left < restLength) {
+      return location + parameter.length + left;
+    }
+    left -= restLength;
   }
-  return place - shift;
+  return Buffer.byteLength(query);
 }

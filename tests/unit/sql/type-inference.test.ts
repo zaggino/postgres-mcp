@@ -488,6 +488,28 @@ test('the possible copies of an addend take its stand-in together', async () => 
   );
 });
 
+test('a lock timeout that Postgres places at a table fails the binding at once', async () => {
+  const failure = databaseError('canceling statement due to lock timeout', '55P03');
+  failure.position = '60';
+  const executor = catalogExecutor({}, () => [], {
+    parameterTypes: (text) =>
+      inferParameterTypes(
+        {
+          transaction: (body) =>
+            body({
+              executeResultSet: () => Promise.reject(failure),
+              executeTable: () => Promise.reject(new Error('not used')),
+            }),
+        },
+        text,
+        {}
+      ),
+  });
+
+  await expect(bindParams(executor).replaceParameters('SELECT lower($1), upper($2) FROM t')).rejects.toBe(failure);
+  expect(executor.parameterTypes).toHaveBeenCalledOnce();
+});
+
 test('a refusal without a position leaves the addends to the stand-ins for all of them', async () => {
   const executor = placingExecutor(ADDEND_REFUSALS, { placed: false });
 

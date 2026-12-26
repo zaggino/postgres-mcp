@@ -4,6 +4,7 @@ import * as cell from './cells.ts';
 import { codePoints } from './occurrences.ts';
 import { requireOneStatement } from './one-statement.ts';
 import type { ParameterTypesOptions, SqlDriver } from './sql-driver.ts';
+import { isStatementRejection } from './statement-errors.ts';
 
 /** A statement `parameterTypes` was refused at a place Postgres names, which is `fromEnd` code points before its end. */
 export class StatementRefusedError extends Error {
@@ -17,7 +18,7 @@ export class StatementRefusedError extends Error {
 }
 
 /**
- * The OIDs of the types Postgres infers for `$1`, `$2` and so on of one statement, read by preparing it. A refusal that
+ * The OIDs of the types Postgres infers for `$1`, `$2` and so on of one statement, read by preparing it. A rejection that
  * Postgres places in the statement is thrown as a `StatementRefusedError`.
  */
 export async function inferParameterTypes(
@@ -36,7 +37,7 @@ export async function inferParameterTypes(
       try {
         await tx.executeResultSet(prepare);
       } catch (error) {
-        // `position` counts code points from 1 in the text sent. Only an error about that text has one.
+        // `position` counts code points from 1 in the text sent.
         if (error instanceof pg.DatabaseError && error.position !== undefined) {
           fromEnd = codePoints(prepare).length - Number(error.position) + 1;
         }
@@ -54,8 +55,9 @@ export async function inferParameterTypes(
   try {
     rows = await transaction;
   } catch (error) {
-    // Only now, so that the driver has judged the connection by the error Postgres sent.
-    if (fromEnd !== undefined && error instanceof pg.DatabaseError) {
+    // Only now, so that the driver has judged the connection by the error Postgres sent. A lock timeout has a place too,
+    // that of the table waited for, but says nothing about the statement.
+    if (fromEnd !== undefined && isStatementRejection(error)) {
       throw new StatementRefusedError(error, fromEnd);
     }
     throw error;

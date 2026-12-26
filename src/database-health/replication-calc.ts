@@ -2,7 +2,7 @@ import * as cell from '../sql/cells.ts';
 import type { SqlExecutor } from '../sql/safe-sql.ts';
 import { queryRows } from '../sql/safe-sql.ts';
 import type { Row } from '../sql/sql-driver.ts';
-import { isStatementError } from '../sql/sql-driver.ts';
+import { isStatementError } from '../sql/statement-errors.ts';
 
 interface ReplicationSlot {
   active: boolean;

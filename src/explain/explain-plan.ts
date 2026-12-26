@@ -1,17 +1,22 @@
-import type { PlanNode, ReplacedPart } from '../artifacts.ts';
-import { ErrorResult, ExplainPlanArtifact, HypotheticalPlanComparison, RewrittenPlans } from '../artifacts.ts';
+import type { PlanNode } from '../artifacts.ts';
+import {
+  ErrorResult,
+  ExplainPlanArtifact,
+  HypotheticalPlanComparison,
+  ReplacedPlan,
+  RewrittenPlans,
+} from '../artifacts.ts';
 import { errorMessage } from '../errors.ts';
 import { SqlBindParams } from '../sql/bind-params.ts';
-import { CatalogColumns, writtenTableName } from '../sql/catalog-columns.ts';
+import { CatalogColumns } from '../sql/catalog-columns.ts';
 import * as cell from '../sql/cells.ts';
-import { visitNodes } from '../sql/column-collector.ts';
 import { getPostgresVersion } from '../sql/extension-utils.ts';
 import type { IndexDefinition } from '../sql/index-definition.ts';
 import { requireOneStatement } from '../sql/one-statement.ts';
-import { AstNode, parseSql, SqlParseError } from '../sql/pg-ast.ts';
 import type { SqlExecutor } from '../sql/safe-sql.ts';
 import { SafeSqlDriver, queryRows } from '../sql/safe-sql.ts';
 import type { Row } from '../sql/sql-driver.ts';
+import { replacedParts } from './replacing-rules.ts';
 
 const BIND_VARIABLE_PATTERN = /\$\d+/u;
 const LIKE_PATTERN = /\bLIKE\b/iu;
@@ -37,68 +42,6 @@ function parsePlanColumn(value: unknown): unknown {
 function queryPlan(rows: readonly Row[]): unknown {
   const [row] = rows;
   return row ? parsePlanColumn(cell.value(row, 'QUERY PLAN')) : undefined;
-}
-
-interface RuleEvent {
-  /** `pg_rewrite.ev_type` */
-  readonly ruleType: string;
-  /** The bit of the event in `pg_trigger.tgtype`. */
-  readonly triggerBit: number;
-}
-
-/** The writes a rule can replace. Postgres refuses MERGE on a table with rules. */
-const RULE_EVENTS: ReadonlyMap<string, RuleEvent> = new Map([
-  ['UpdateStmt', { ruleType: '2', triggerBit: 16 }],
-  ['InsertStmt', { ruleType: '3', triggerBit: 4 }],
-  ['DeleteStmt', { ruleType: '4', triggerBit: 8 }],
-]);
-
-/**
- * For one relation and event: whether a rule replaces every such statement, and the definition of a view Postgres
- * rewrites the statement through. A rule with a condition (`ev_qual` other than `<>`) keeps the original statement for
- * the other rows. `ev_enabled` says in which `session_replication_role` a rule fires: `A` always, `O` unless it is
- * `replica`, `R` only when it is, `D` never. A view with an INSTEAD OF trigger (`tgtype` bit 64) for the event, enabled or
- * not, is not rewritten to its base relation.
- */
-export const REPLACEMENT_QUERY = `
-  SELECT EXISTS (
-           SELECT 1
-           FROM pg_catalog.pg_rewrite r
-           WHERE r.ev_class = c.oid
-             AND r.ev_type::pg_catalog.text = {}
-             AND r.is_instead
-             AND r.ev_enabled::pg_catalog.text IN (
-               'A',
-               CASE pg_catalog.current_setting('session_replication_role') WHEN 'replica' THEN 'R' ELSE 'O' END
-             )
-             AND r.ev_qual::pg_catalog.text = '<>'
-         ) AS replaced,
-         CASE
-           WHEN c.relkind = 'v' AND NOT EXISTS (
-             SELECT 1
-             FROM pg_catalog.pg_trigger t
-             WHERE t.tgrelid = c.oid AND (t.tgtype & 64) <> 0 AND (t.tgtype & {}) <> 0
-           ) THEN pg_catalog.pg_get_viewdef(c.oid)
-         END AS definition
-  FROM pg_catalog.pg_class c
-  WHERE c.oid = {}
-`;
-
-/**
- * The one table or view a view definition reads in FROM, which is what Postgres writes when the view is written.
- * Undefined for any other FROM clause, or a definition the parser cannot read.
- */
-async function baseRelation(definition: string): Promise<AstNode | undefined> {
-  try {
-    const { stmts } = await parseSql(definition);
-    const [item, ...others] = AstNode.from(stmts[0]?.stmt)?.nodes('fromClause') ?? [];
-    return item?.is('RangeVar') && others.length === 0 ? item : undefined;
-  } catch (error) {
-    if (error instanceof SqlParseError) {
-      return undefined;
-    }
-    throw error;
-  }
 }
 
 /** EXPLAIN (GENERIC_PLAN) needs PostgreSQL 16. */
@@ -147,7 +90,6 @@ function compare(current: Explained, hypothetical: Explained): Compared | null {
   }
   if (
     !(current instanceof RewrittenPlans && hypothetical instanceof RewrittenPlans) ||
-    current.replaced !== hypothetical.replaced ||
     current.statements.length !== hypothetical.statements.length
   ) {
     return null;
@@ -163,7 +105,11 @@ function compare(current: Explained, hypothetical: Explained): Compared | null {
       return null;
     }
   }
-  return current.withStatements(statements);
+  return new RewrittenPlans(statements);
+}
+
+function executionError(error: unknown): ErrorResult {
+  return new ErrorResult(`Error executing explain plan: ${errorMessage(error)}`, { cause: error });
 }
 
 /** Tool for generating and analyzing PostgreSQL explain plans. */
@@ -196,13 +142,14 @@ export class ExplainPlanTool {
   }
 
   /** Generate an EXPLAIN plan for a SQL query. */
-  async explain(sqlQuery: string, doAnalyze = false): Promise<Explained | ErrorResult> {
+  async explain(sqlQuery: string, doAnalyze = false): Promise<Explained | ReplacedPlan | ErrorResult> {
     const { query, useGenericPlan } = await this.replaceQueryParametersIfNeeded(sqlQuery);
-    return await this.runExplainQuery(query, { analyze: doAnalyze, genericPlan: useGenericPlan });
+    const result = await this.runExplainQuery(query, { analyze: doAnalyze, genericPlan: useGenericPlan });
+    return result instanceof ErrorResult ? result : await this.noteReplacedParts(query, result);
   }
 
   /** Generate an EXPLAIN ANALYZE plan for a SQL query. */
-  explainAnalyze(sqlQuery: string): Promise<Explained | ErrorResult> {
+  explainAnalyze(sqlQuery: string): Promise<Explained | ReplacedPlan | ErrorResult> {
     return this.explain(sqlQuery, true);
   }
 
@@ -210,7 +157,7 @@ export class ExplainPlanTool {
   async explainWithHypotheticalIndexes(
     sqlQuery: string,
     hypotheticalIndexes: readonly IndexDefinition[]
-  ): Promise<Compared | ErrorResult> {
+  ): Promise<Compared | ReplacedPlan | ErrorResult> {
     // Replaced once: sampled parameter values can differ between runs, and both plans must see the same query.
     const { query, useGenericPlan } = await this.replaceQueryParametersIfNeeded(sqlQuery);
 
@@ -222,10 +169,13 @@ export class ExplainPlanTool {
     if (hypothetical instanceof ErrorResult) {
       return new ErrorResult(`Plan with hypothetical indexes: ${hypothetical.value}`, { cause: hypothetical.cause });
     }
-    return (
-      compare(current, hypothetical) ??
-      new ErrorResult('The rules of the table changed between the two plans, so they cannot be compared; try again')
-    );
+    const compared = compare(current, hypothetical);
+    if (compared === null) {
+      return new ErrorResult(
+        'The rules of the table changed between the two plans, so they cannot be compared; try again'
+      );
+    }
+    return await this.noteReplacedParts(query, compared);
   }
 
   /** Check if a query contains bind variables ($1, $2, etc). */
@@ -245,7 +195,23 @@ export class ExplainPlanTool {
       if (error instanceof UnreadablePlanError) {
         return new ErrorResult(error.message);
       }
-      return new ErrorResult(`Error executing explain plan: ${errorMessage(error)}`, { cause: error });
+      return executionError(error);
+    }
+  }
+
+  /** Says which parts of the statement rules replace, when it has one plan. */
+  private async noteReplacedParts<T extends Explained | Compared>(
+    query: string,
+    result: T
+  ): Promise<T | ReplacedPlan | ErrorResult> {
+    if (!(result instanceof ExplainPlanArtifact || result instanceof HypotheticalPlanComparison)) {
+      return result;
+    }
+    try {
+      const parts = await replacedParts(this.sqlDriver, query);
+      return parts.length > 0 ? new ReplacedPlan(result, parts) : result;
+    } catch (error) {
+      return executionError(error);
     }
   }
 
@@ -269,7 +235,7 @@ export class ExplainPlanTool {
       throw new UnreadablePlanError('A rule rewrites this statement to nothing, so it has no plan');
     }
     if (others.length > 0) {
-      return RewrittenPlans.several(plans.map((each) => (typeof each === 'string' ? each : this.readPlan(each))));
+      return new RewrittenPlans(plans.map((each) => (typeof each === 'string' ? each : this.readPlan(each))));
     }
     // EXPLAIN takes no NOTIFY, so only a rule can lead to one.
     if (plan === 'Notify') {
@@ -279,86 +245,7 @@ export class ExplainPlanTool {
     if (typeof plan === 'string') {
       throw new UnreadablePlanError(`EXPLAIN gives no plan for this statement, only its name: ${plan}`);
     }
-    const artifact = this.readPlan(plan);
-    const replaced = await this.replacedPart(query);
-    return replaced === undefined ? artifact : RewrittenPlans.replacedBy(artifact, replaced);
-  }
-
-  /**
-   * Which part of `query` rules replace, so that its one plan is, there, that of another statement. The writes are the
-   * statement itself and those in its WITH clause.
-   */
-  private async replacedPart(query: string): Promise<ReplacedPart | undefined> {
-    const { stmts } = await parseSql(query);
-    const stmt = AstNode.from(stmts[0]?.stmt);
-    if (!stmt) {
-      return undefined;
-    }
-    const writes: AstNode[] = [];
-    visitNodes(stmt, (node) => {
-      if (RULE_EVENTS.has(node.type)) {
-        writes.push(node);
-      }
-    });
-    const catalog = new CatalogColumns(this.sqlDriver);
-    let statement = false;
-    let withClause = false;
-    for (const write of writes) {
-      // oxlint-disable-next-line no-await-in-loop -- one catalog cache, and a statement has few writes
-      if (await this.isReplacedByRule(write, catalog)) {
-        if (write.fields === stmt.fields) {
-          statement = true;
-        } else {
-          withClause = true;
-        }
-      }
-    }
-    if (statement) {
-      return withClause ? 'both' : 'statement';
-    }
-    return withClause ? 'with' : undefined;
-  }
-
-  /**
-   * Whether a rule replaces a write: one on its target or, through views Postgres rewrites itself, on the relation
-   * underneath. Names are resolved by reading the catalog, not by a `regclass` cast, which raises for a schema the role
-   * cannot use, such as that of a table behind a view.
-   */
-  private async isReplacedByRule(write: AstNode, catalog: CatalogColumns): Promise<boolean> {
-    const event = RULE_EVENTS.get(write.type);
-    const seen = new Set<number>();
-    if (!event) {
-      return false;
-    }
-    let relation = write.node('relation');
-    while (relation) {
-      const relname = relation.string('relname');
-      if (relname === undefined) {
-        return false;
-      }
-      // oxlint-disable-next-line no-await-in-loop -- each view names the next relation
-      const table = await catalog.table(writtenTableName(relation.string('schemaname'), relname));
-      if (!table || seen.has(table.oid)) {
-        return false;
-      }
-      seen.add(table.oid);
-      // oxlint-disable-next-line no-await-in-loop -- each view names the next relation
-      const [row] = await SafeSqlDriver.executeParamQuery(this.sqlDriver, REPLACEMENT_QUERY, [
-        event.ruleType,
-        event.triggerBit,
-        table.oid,
-      ]);
-      if (!row) {
-        return false;
-      }
-      if (cell.boolean(row, 'replaced')) {
-        return true;
-      }
-      const definition = cell.nullableText(row, 'definition');
-      // oxlint-disable-next-line no-await-in-loop -- each view names the next relation
-      relation = definition === null ? undefined : await baseRelation(definition);
-    }
-    return false;
+    return this.readPlan(plan);
   }
 
   /** The plans of the statement, one for each statement the rules of its table rewrite it to. */

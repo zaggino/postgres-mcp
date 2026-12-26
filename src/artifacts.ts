@@ -2,6 +2,7 @@
 
 import { structuredPatch } from 'diff';
 
+import type { ReplacedPart } from './explain/replacing-rules.ts';
 import type { JsonObject } from './json.ts';
 import { isJsonObject } from './json.ts';
 
@@ -343,53 +344,36 @@ export class HypotheticalPlanComparison {
   }
 }
 
-/** Which part of a statement a rule replaced: the statement itself, a write in its WITH clause, or both. */
-export type ReplacedPart = 'statement' | 'with' | 'both';
-
-const STATEMENT_REPLACED =
-  'A rule replaces this statement with another one, which Postgres runs instead. This is the plan of that other statement.';
-const WITH_REPLACED =
-  'A rule replaces a statement in the WITH clause with another one, which Postgres runs instead. That part of this plan is of the other statement.';
-
-const REPLACED_NOTES: Readonly<Record<ReplacedPart, readonly string[]>> = {
-  statement: [STATEMENT_REPLACED],
-  with: [WITH_REPLACED],
-  both: [STATEMENT_REPLACED, WITH_REPLACED],
+const REPLACED_NOTES: Readonly<Record<ReplacedPart, string>> = {
+  statement:
+    'A rule replaces this statement with another one, which Postgres runs instead. This is the plan of that other statement.',
+  with: 'A rule replaces a statement in the WITH clause with another one, which Postgres runs instead. That part of this plan is of the other statement.',
 };
 
+/** One plan, or a comparison of two, of a statement in which rules replace parts. */
+export class ReplacedPlan {
+  readonly plan: ExplainPlanArtifact | HypotheticalPlanComparison;
+  readonly parts: readonly ReplacedPart[];
+
+  constructor(plan: ExplainPlanArtifact | HypotheticalPlanComparison, parts: readonly ReplacedPart[]) {
+    this.plan = plan;
+    this.parts = parts;
+  }
+
+  toText(): string {
+    return [...this.parts.map((part) => REPLACED_NOTES[part]), this.plan.toText()].join('\n\n');
+  }
+}
+
 /**
- * The plans of a statement that rules changed: either one for each of the several statements they rewrite it to, or the
- * one plan in which they replaced a part. A string is the name of a statement that has no plan, such as "Notify".
+ * The plans of the several statements that rules rewrite a statement to. A string is the name of a statement that has no
+ * plan, such as "Notify".
  */
 export class RewrittenPlans<T extends ExplainPlanArtifact | HypotheticalPlanComparison> {
   readonly statements: readonly (T | string)[];
 
-  /** Set when there is one plan and a rule replaced a part of the statement it was asked for. */
-  readonly replaced: ReplacedPart | undefined;
-
-  private constructor(statements: readonly (T | string)[], replaced: ReplacedPart | undefined) {
+  constructor(statements: readonly (T | string)[]) {
     this.statements = statements;
-    this.replaced = replaced;
-  }
-
-  static several<T extends ExplainPlanArtifact | HypotheticalPlanComparison>(
-    statements: readonly (T | string)[]
-  ): RewrittenPlans<T> {
-    return new RewrittenPlans(statements, undefined);
-  }
-
-  static replacedBy<T extends ExplainPlanArtifact | HypotheticalPlanComparison>(
-    plan: T,
-    replaced: ReplacedPart
-  ): RewrittenPlans<T> {
-    return new RewrittenPlans([plan], replaced);
-  }
-
-  /** The same rewrite with other contents for its statements. */
-  withStatements<U extends ExplainPlanArtifact | HypotheticalPlanComparison>(
-    statements: readonly (U | string)[]
-  ): RewrittenPlans<U> {
-    return new RewrittenPlans(statements, this.replaced);
   }
 
   toText(): string {
@@ -397,9 +381,6 @@ export class RewrittenPlans<T extends ExplainPlanArtifact | HypotheticalPlanComp
     const texts = this.statements.map((statement) =>
       typeof statement === 'string' ? `${statement} (no plan)` : statement.toText()
     );
-    if (this.replaced !== undefined) {
-      return [...REPLACED_NOTES[this.replaced], ...texts].join('\n\n');
-    }
     return [
       `A rule rewrites this statement to ${total} statements. EXPLAIN does not say which one, if any, is the original.`,
       ...texts.map((text, index) => `Plan ${index + 1} of ${total}:\n${text}`),

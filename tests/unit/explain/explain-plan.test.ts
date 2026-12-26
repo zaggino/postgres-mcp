@@ -196,6 +196,20 @@ describe(ExplainPlanTool, () => {
     expect(result).toHaveProperty('value', expect.stringContaining('Database error'));
   });
 
+  it('returns an error, not a plan without a note, when the lookup for replacing rules fails', async () => {
+    const { driver, executeResultSet } = createDriver();
+    executeResultSet.mockImplementation((query) =>
+      query.includes('pg_rewrite')
+        ? Promise.reject(new Error('Connection lost'))
+        : Promise.resolve(cell({ 'QUERY PLAN': [seqScanPlan] }))
+    );
+
+    const result = await new ExplainPlanTool(driver).explain('DELETE FROM users');
+
+    expect(result).toBeInstanceOf(ErrorResult);
+    expect(result).toHaveProperty('value', 'Error executing explain plan: Connection lost');
+  });
+
   it('rejects a QUERY PLAN that is not a list', async () => {
     const { driver, executeResultSet } = createDriver();
     executeResultSet.mockResolvedValue(cell({ 'QUERY PLAN': 'invalid' }));
@@ -277,19 +291,7 @@ describe(ExplainPlanTool, () => {
     const { driver, executeResultSet } = createDriver();
     executeResultSet.mockImplementation((query) => {
       if (query.includes('pg_rewrite')) {
-        return Promise.resolve(cell({ replaced: true, definition: null }));
-      }
-      if (query.includes('parse_ident')) {
-        return Promise.resolve(
-          cell({
-            table_name: 'users',
-            oid: 1,
-            canonical: 'users',
-            schema_name: 'public',
-            relname: 'users',
-            column_name: 'id',
-          })
-        );
+        return Promise.resolve(cell({ oid: 1, replaced: true, definition: null }));
       }
       const cost = query.includes('hypopg_create_index') ? 2 : 10;
       return Promise.resolve(cell({ 'QUERY PLAN': [{ Plan: { ...seqScanPlan.Plan, 'Total Cost': cost } }] }));

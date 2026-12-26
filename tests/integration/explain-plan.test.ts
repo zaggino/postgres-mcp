@@ -1,12 +1,13 @@
 import { afterEach, beforeEach, expect, test } from 'vitest';
 
 import { ErrorResult, ExplainPlanArtifact, HypotheticalPlanComparison } from '../../src/artifacts.ts';
-import { ExplainPlanTool, REPLACEMENT_QUERY } from '../../src/explain/explain-plan.ts';
+import { ExplainPlanTool } from '../../src/explain/explain-plan.ts';
+import { replacedParts } from '../../src/explain/replacing-rules.ts';
 import * as cell from '../../src/sql/cells.ts';
 import { AccessMode, getSqlDriver } from '../../src/sql/driver-factory.ts';
 import { IndexDefinition } from '../../src/sql/index-definition.ts';
 import { MultipleStatementsError } from '../../src/sql/one-statement.ts';
-import { queryRows, SafeSqlDriver } from '../../src/sql/safe-sql.ts';
+import { queryRows } from '../../src/sql/safe-sql.ts';
 import { SqlDriver } from '../../src/sql/sql-driver.ts';
 import { executeSql } from '../../src/tools/sql.ts';
 import { describeWithPostgres } from '../support/postgres.ts';
@@ -336,17 +337,24 @@ describeWithPostgres('explain plan with a real database', (postgres) => {
         'CREATE VIEW with_trigger AS SELECT id, name FROM triggered',
         'CREATE FUNCTION keep_row() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$',
         'CREATE TRIGGER instead INSTEAD OF INSERT OR UPDATE OR DELETE ON with_trigger FOR EACH ROW EXECUTE FUNCTION keep_row()',
+        'CREATE VIEW insert_trigger AS SELECT id, name FROM triggered',
+        'CREATE TRIGGER instead INSTEAD OF INSERT ON insert_trigger FOR EACH ROW EXECUTE FUNCTION keep_row()',
+        'CREATE VIEW update_trigger AS SELECT id, name FROM triggered',
+        'CREATE TRIGGER instead INSTEAD OF UPDATE ON update_trigger FOR EACH ROW EXECUTE FUNCTION keep_row()',
       ]) {
         await queryRows(driver, ddl);
       }
+      const all = ['INSERT', 'UPDATE', 'DELETE'];
       const targets = [
-        { written: 'plain', ruleOn: 'plain', noted: true },
-        { written: 'hidden.apart', ruleOn: 'hidden.apart', noted: true },
-        { written: '"Mixed Case"', ruleOn: '"Mixed Case"', noted: true },
-        { written: 'over_table', ruleOn: 'viewed', noted: true },
-        { written: 'outer_view', ruleOn: 'nested', noted: true },
-        { written: 'with_subquery', ruleOn: 'listed', noted: false },
-        { written: 'with_trigger', ruleOn: 'triggered', noted: false },
+        { written: 'plain', ruleOn: 'plain', noted: all },
+        { written: 'hidden.apart', ruleOn: 'hidden.apart', noted: all },
+        { written: '"Mixed Case"', ruleOn: '"Mixed Case"', noted: all },
+        { written: 'over_table', ruleOn: 'viewed', noted: all },
+        { written: 'outer_view', ruleOn: 'nested', noted: all },
+        { written: 'with_subquery', ruleOn: 'listed', noted: [] },
+        { written: 'with_trigger', ruleOn: 'triggered', noted: [] },
+        { written: 'insert_trigger', ruleOn: 'triggered', noted: ['UPDATE', 'DELETE'] },
+        { written: 'update_trigger', ruleOn: 'triggered', noted: ['INSERT', 'DELETE'] },
       ];
       const events = [
         { event: 'INSERT', sql: (target: string) => `INSERT INTO ${target} VALUES (1, 'x')` },
@@ -362,8 +370,8 @@ describeWithPostgres('explain plan with a real database', (postgres) => {
             driver,
             `CREATE RULE replace AS ON ${event} TO ${ruleOn} DO INSTEAD INSERT INTO sink VALUES (1)`
           );
-          await expectExplain(driver, statement, noted ? STATEMENT_NOTE : PLAN_ONLY);
-          await expectExplain(driver, inWith, noted ? WITH_NOTE : PLAN_ONLY);
+          await expectExplain(driver, statement, noted.includes(event) ? STATEMENT_NOTE : PLAN_ONLY);
+          await expectExplain(driver, inWith, noted.includes(event) ? WITH_NOTE : PLAN_ONLY);
 
           await queryRows(driver, `DROP RULE replace ON ${ruleOn}`);
           await expectExplain(driver, statement, PLAN_ONLY);
@@ -372,13 +380,8 @@ describeWithPostgres('explain plan with a real database', (postgres) => {
       }
 
       // explain_query refuses a write in restricted mode, so the lookup is run there by itself.
-      const [view] = await queryRows(driver, "SELECT 'over_table'::regclass::oid AS oid");
-      const rows = await SafeSqlDriver.executeParamQuery(restrictedDriver(driver), REPLACEMENT_QUERY, [
-        '4',
-        8,
-        view?.oid,
-      ]);
-      expect(cell.text(cell.single(rows), 'definition')).toContain('FROM viewed');
+      await queryRows(driver, 'CREATE RULE replace AS ON DELETE TO viewed DO INSTEAD INSERT INTO sink VALUES (1)');
+      await expect(replacedParts(restrictedDriver(driver), 'DELETE FROM over_table')).resolves.toEqual(['statement']);
     });
   });
 
@@ -435,11 +438,7 @@ describeWithPostgres('explain plan with a real database', (postgres) => {
   test.skipIf(postgres.major >= 19)(
     'does not run a second statement hidden in a literal the database reads with backslash escapes',
     async () => {
-      const uri = new URL(postgres.connectionString());
-      uri.pathname = '/explain_escapes';
-      await sqlDriver.executeTable('CREATE DATABASE explain_escapes', { autocommit: true });
-      const escapes = new SqlDriver({ engineUrl: uri.toString() });
-      try {
+      await inDatabase('explain_escapes', async (escapes) => {
         await queryRows(sqlDriver, 'ALTER DATABASE explain_escapes SET standard_conforming_strings = off');
         await queryRows(escapes, 'CREATE TABLE kept AS SELECT 1 AS id');
 
@@ -447,10 +446,7 @@ describeWithPostgres('explain plan with a real database', (postgres) => {
 
         await expect(queryRows(escapes, 'SELECT id FROM kept')).resolves.toEqual([{ id: 1 }]);
         expect(result).toBeInstanceOf(ExplainPlanArtifact);
-      } finally {
-        await escapes.conn?.close();
-        await sqlDriver.executeTable('DROP DATABASE explain_escapes WITH (FORCE)', { autocommit: true });
-      }
+      });
     }
   );
 
